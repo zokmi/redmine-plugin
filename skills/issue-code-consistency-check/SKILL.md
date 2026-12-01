@@ -67,17 +67,18 @@ commit」，其餘單號會另外列出來，供反向查核使用。
 ## 步驟 2：取得 git 事實
 
 ```bash
-node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --range master..HEAD
-node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --issues 94206
+node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --range master..HEAD --overview
+node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --issues 94206,94197
 node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --commits d1998e89 --with-diff
 ```
 
-輸出 JSON，依單號分組。範圍很大時先加
-`--max-commits 50` 探勘，確認範圍對了再跑完整的。
+預設輸出各單的提交與檔案明細。`--overview` 列出每單提交數、相異檔案數、累計增刪行數及首筆提交的 hash、Git 主旨。正式工單主題由 Redmine 取得。二進位檔只計檔數。未標號提交保留完整 hash、主旨和檔數。
+
+深入查核時保留原 `--range` 或 `--commits`，用 `--issues` 篩單，移除 `--overview` 或換成 `--with-diff`。`--max-commits 50` 在分支範圍內合計最多取 50 筆，僅按單號反查時則每單最多取 50 筆。
 
 輸出裡有三個欄位是**反向查核的主要線索**，不要跳過：
 
-- `unlabeled`——標題沒帶單號（或只寫 `#0000`）的 commit。這些程式一樣會進正式環境，
+- `unlabeled`——主旨與內文都沒帶單號（或只寫 `#0000`）的 commit。這些程式一樣會進正式環境，
   卻沒有任何單子可以對照，本身就是一個查核發現。
 - `out_of_scope_issues`——範圍內出現、但不在指定單號清單裡的單。可能是使用者漏講，
   也可能是不該混進這個分支的東西。
@@ -86,7 +87,7 @@ node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --commits d19
 
 **範圍一大就先收斂再深入。** 分支落後主線數百個 commit 是常態，`summary.issue_count`
 出現數十甚至數百張單時，逐張讀 Redmine 加逐張讀 diff 既跑不完、產出的報告也沒人看得完。
-這時先產出一張只有「單號｜主題｜異動檔數｜增刪行數」的清單交給使用者，說明規模，
+這時先用概覽列出「單號｜首筆 commit 主旨｜提交數｜異動檔數｜增刪行數」，說明規模，
 問他要深入查核哪一批（例如只查本次版更的單、只查改到後端 BLL 的單、或前 N 張）。
 先把規模講清楚再往下走，比自作主張挑幾張單卻不說明有用得多——後者會讓人誤以為全查過了。
 

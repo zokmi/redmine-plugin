@@ -139,7 +139,7 @@ export function bindToolRegistry(mcp: McpServer, redact: (text: string) => strin
     if (!tool) return failure(`Unknown tool: ${name}`);
     try {
       const result = await tool.run(params.arguments ?? {}, signal);
-      return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] };
     } catch (error) {
       if (error instanceof AdministratorsOwnedItemError) {
         return failure(`Error executing tool ${name}: ${AdministratorsOwnedItemError.diagnostic}`);

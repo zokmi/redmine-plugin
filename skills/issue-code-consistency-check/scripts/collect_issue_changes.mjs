@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 
 const options = Object.fromEntries(
@@ -7,6 +7,7 @@ const options = Object.fromEntries(
     .map((name) => [name, { type: 'string' }]),
 );
 options['with-diff'] = { type: 'boolean' };
+options.overview = { type: 'boolean' };
 options.pretty = { type: 'boolean' };
 options.help = { type: 'boolean', short: 'h' };
 
@@ -21,8 +22,8 @@ function decode(bytes) {
   return bytes.toString('utf8');
 }
 
-function git(repo, args, allowFailure = false) {
-  const result = spawnSync('git', ['-C', repo, ...args], { maxBuffer: Infinity, windowsHide: true });
+function git(repo, args, allowFailure = false, input) {
+  const result = spawnSync('git', ['-C', repo, ...args], { input, maxBuffer: Infinity, windowsHide: true });
   if (result.error) throw result.error;
   if (result.status === 0) return result.stdout;
   if (allowFailure) return Buffer.alloc(0);
@@ -63,17 +64,23 @@ function fileChanges(block) {
   }));
 }
 
-function listCommits(repo, revisions, limit) {
+function listCommits(repo, revisions, limit, { input, verifyHeaders = false } = {}) {
   const format = '\x1e' + ['%H', '%h', '%an', '%ad', '%s', '%b'].join('\x1f') + '\x1e';
   const bytes = git(repo, ['log', '--no-merges', '--pretty=format:' + format, '--date=short',
-    '--raw', '--numstat', '-M', ...(limit ? ['-n' + limit] : []), ...revisions]);
+    '--raw', '--numstat', '-M', ...(limit ? ['-n' + limit] : []), ...revisions], false, input);
   const commits = [];
   let start = bytes.indexOf(0x1e);
   while (start !== -1) {
     const separator = bytes.indexOf(0x1e, start + 1);
-    if (separator < 0) break;
+    if (separator < 0) {
+      if (verifyHeaders) return null;
+      break;
+    }
     const next = bytes.indexOf(0x1e, separator + 1);
     const header = decode(bytes.subarray(start + 1, separator)).split('\x1f');
+    // Control bytes in old messages can collide with the output delimiters.
+    // Only the original per-query parser can reproduce those results verbatim.
+    if (verifyHeaders && (header.length !== 6 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(header[0]))) return null;
     if (header.length >= 6) {
       const [full_hash, hash, author, date, subject, body] = header;
       commits.push({ hash, full_hash, author, date, subject, body: body.trim(), issues: issuesIn(subject, body),
@@ -84,7 +91,115 @@ function listCommits(repo, revisions, limit) {
   return commits;
 }
 
-function resolve(repo, args, wanted, limit) {
+function searchSeparately(repo, ids, limit) {
+  const commits = new Map();
+  for (const issue of ids) {
+    for (const commit of listCommits(repo, ['--all', '--grep=#' + issue], limit)) commits.set(commit.full_hash, commit);
+  }
+  return [...commits.values()];
+}
+
+function recordIssueHits(groups, message, hash, limit) {
+  let matched = false;
+  let filled = 0;
+  for (const [, digits] of message.matchAll(/#([0-9]{3,6})/g)) {
+    // Git grep uses prefix matching: #12345 is also a hit for #123.
+    for (let length = 3; length <= digits.length; length++) {
+      const group = groups.get(digits.slice(0, length));
+      if (!group) continue;
+      matched = true;
+      if (group.size < limit) {
+        group.add(hash);
+        if (group.size === limit) filled++;
+      }
+    }
+  }
+  return { matched, filled };
+}
+
+async function findLimitedIssueHashes(repo, queries, groups, limit) {
+  // NUL terminates both the hash and the raw message; ASCII issue markers can
+  // be matched on the bytes without re-decoding Big5 or mixed-encoding text.
+  const args = ['log', '--all', '--no-merges', ...queries, '-z', '--format=%H%x00%B'];
+  const child = spawn('git', ['-C', repo, ...args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const closed = new Promise(resolve => {
+    child.once('error', resolve);
+    child.once('close', resolve);
+  });
+  const errors = [];
+  child.stderr.on('data', bytes => errors.push(bytes));
+  child.stdout.setEncoding('latin1');
+  let pending = '', hash, remaining = groups.size;
+  let compatible = true;
+  try {
+    chunks: for await (const chunk of child.stdout) {
+      let start = 0;
+      for (let end = chunk.indexOf('\0'); end !== -1; end = chunk.indexOf('\0', start)) {
+        const field = pending + chunk.slice(start, end);
+        pending = '';
+        start = end + 1;
+        if (hash === undefined) {
+          if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(field)) {
+            compatible = false;
+            break chunks;
+          }
+          hash = field;
+        } else {
+          const hit = recordIssueHits(groups, field, hash, limit);
+          compatible = hit.matched && !/[\x1e\x1f]/.test(field);
+          hash = undefined;
+          remaining -= hit.filled;
+          if (!compatible || remaining === 0) break chunks;
+        }
+      }
+      pending += chunk.slice(start);
+    }
+  } finally {
+    if (!compatible || remaining === 0) child.kill();
+    const code = await closed;
+    if (code instanceof Error) throw code;
+    if (compatible && remaining && code !== 0) {
+      throw new Error('git ' + args.join(' ') + ' 失敗：' + decode(Buffer.concat(errors)).trim());
+    }
+  }
+  return compatible && !pending && hash === undefined;
+}
+
+async function searchIssues(repo, wanted, limit) {
+  const groups = new Map(wanted.map(issue => [issue, new Set()]));
+  const ids = [...groups.keys()];
+  const queries = ids.map(issue => '--grep=#' + issue);
+  // Git owns regexp, non-ASCII and unusual numeric-limit semantics. Avoid
+  // overlong Windows command lines for especially large input lists, too.
+  if (ids.length === 1 || ids.some(issue => !/^[0-9]{3,6}$/.test(issue)) ||
+      queries.join(' ').length >= 16000 || Math.abs(limit) > 2147483647) {
+    return searchSeparately(repo, ids, limit);
+  }
+  let details;
+  if (limit > 0) {
+    if (!await findLimitedIssueHashes(repo, queries, groups, limit)) return searchSeparately(repo, ids, limit);
+  } else {
+    details = listCommits(repo, ['--all', ...queries], undefined, { verifyHeaders: true });
+    if (!details) return searchSeparately(repo, ids, limit);
+    for (const commit of details) {
+      const hit = recordIssueHits(groups, commit.subject + '\n' + commit.body, commit.full_hash, Infinity);
+      if (!hit.matched) return searchSeparately(repo, ids, limit);
+    }
+  }
+  const selected = [...new Set([...groups.values()].flatMap(group => [...group]))];
+  if (!selected.length) return [];
+  // Only the per-issue winners need file stats. --stdin avoids Windows argv
+  // limits, and --no-walk reads these objects without traversing history again.
+  details ??= listCommits(repo, ['--no-walk=unsorted', '--stdin'], undefined, {
+    input: selected.join('\n') + '\n', verifyHeaders: true,
+  });
+  if (details?.length !== selected.length) return searchSeparately(repo, ids, limit);
+  const byHash = new Map(details.map(commit => [commit.full_hash, commit]));
+  if (selected.some(hash => !byHash.has(hash))) return searchSeparately(repo, ids, limit);
+  return selected.map(hash => byHash.get(hash));
+}
+
+async function resolve(repo, args, wanted, limit) {
   if (args.commits) {
     const refs = csv(args.commits);
     return { commits: refs.flatMap((ref) => {
@@ -101,11 +216,7 @@ function resolve(repo, args, wanted, limit) {
       spec: args.range + (wanted.length ? ' 限定單號 ' + wanted.join(',') : '') };
   }
   if (!wanted.length) throw new Error('請至少指定 --range、--issues 或 --commits 其中一種範圍');
-  const commits = new Map();
-  for (const issue of wanted) {
-    for (const commit of listCommits(repo, ['--all', '--grep=#' + issue], limit)) commits.set(commit.full_hash, commit);
-  }
-  return { commits: [...commits.values()], mode: 'issues', spec: wanted.join(','), merges: 0 };
+  return { commits: await searchIssues(repo, wanted, limit), mode: 'issues', spec: wanted.join(','), merges: 0 };
 }
 
 // Bound speculative work even when a commit contains a generated file or the
@@ -268,44 +379,65 @@ function addDiffs(repo, groups, limits) {
   return { max_total_lines: limits.totalLines, emitted_lines: lines, max_total_chars: limits.totalChars, emitted_chars: chars };
 }
 
+function issueOverview(commits) {
+  const paths = new Set();
+  let added = 0;
+  let deleted = 0;
+  for (const commit of commits) {
+    for (const file of commit.files) {
+      paths.add(file.path);
+      added += file.added ?? 0;
+      deleted += file.deleted ?? 0;
+    }
+  }
+  const first = commits[0];
+  return { commit_count: commits.length, file_count: paths.size, added, deleted,
+    first_commit: first ? { hash: first.hash, subject: first.subject } : null };
+}
+
+function issueDetail(commits) {
+  const merged = new Map();
+  for (const commit of commits) {
+    for (const file of commit.files) {
+      if (!merged.has(file.path)) merged.set(file.path, { path: file.path, status: file.status, added: 0, deleted: 0, commits: [] });
+      const row = merged.get(file.path);
+      row.added += file.added ?? 0;
+      row.deleted += file.deleted ?? 0;
+      if (!row.commits.includes(commit.hash)) row.commits.push(commit.hash);
+    }
+  }
+  return { commits, files: [...merged.values()].sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path))) };
+}
+
 function collect(repo, args, wanted, range, limits) {
-  const issues = new Map();
+  const groups = new Map();
   const outOfScope = new Map();
   const unlabeled = [];
   function group(issue) {
-    if (!issues.has(issue)) issues.set(issue, { commits: [], files: [] });
-    return issues.get(issue);
+    if (!groups.has(issue)) groups.set(issue, []);
+    return groups.get(issue);
   }
   for (const commit of range.commits) {
-    if (!commit.issues.length) unlabeled.push(commit);
+    if (!commit.issues.length) {
+      unlabeled.push(args.overview ? { full_hash: commit.full_hash, subject: commit.subject, file_count: commit.files.length } : commit);
+    }
     for (const issue of commit.issues) {
       if (wanted.length && !wanted.includes(issue)) {
         if (!outOfScope.has(issue)) outOfScope.set(issue, []);
         outOfScope.get(issue).push(commit.hash);
       } else {
         // A commit can appear in several output groups with different diff budgets.
-        group(issue).commits.push(args['with-diff'] ? structuredClone(commit) : commit);
+        group(issue).push(args['with-diff'] ? structuredClone(commit) : commit);
       }
     }
   }
   for (const issue of wanted) group(issue);
-  for (const entry of issues.values()) {
-    const merged = new Map();
-    for (const commit of entry.commits) {
-      for (const file of commit.files) {
-        if (!merged.has(file.path)) merged.set(file.path, { path: file.path, status: file.status, added: 0, deleted: 0, commits: [] });
-        const row = merged.get(file.path);
-        row.added += file.added ?? 0;
-        row.deleted += file.deleted ?? 0;
-        if (!row.commits.includes(commit.hash)) row.commits.push(commit.hash);
-      }
-    }
-    entry.files = [...merged.values()].sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
-  }
-  const output = { repo, mode: range.mode, spec: range.spec, merge_commits: range.merges, issues: Object.fromEntries(issues),
+  const formatGroup = args.overview ? issueOverview : issueDetail;
+  const issues = Object.fromEntries(Array.from(groups, ([key, commits]) => [key, formatGroup(commits)]));
+  const output = { repo, mode: range.mode, spec: range.spec, merge_commits: range.merges, ...(args.overview && { overview: true }), issues,
     unlabeled, out_of_scope_issues: Object.fromEntries(outOfScope),
-    summary: { issue_count: issues.size, commit_count: range.commits.length, unlabeled_count: unlabeled.length } };
-  if (args['with-diff']) output.diff_budget = addDiffs(repo, [...Array.from(issues.values(), (entry) => entry.commits), unlabeled], limits);
+    summary: { issue_count: groups.size, commit_count: range.commits.length, unlabeled_count: unlabeled.length } };
+  if (args['with-diff']) output.diff_budget = addDiffs(repo, [...groups.values(), unlabeled], limits);
   return output;
 }
 
@@ -318,15 +450,16 @@ function integer(raw, name, fallback) {
 try {
   const { values: args } = parseArgs({ options });
   if (args.help) {
-    console.log('node collect_issue_changes.mjs [--repo DIR] --range REV|--issues IDS|--commits REFS [--max-commits N] [--with-diff] [--max-diff-lines N] [--max-total-diff-lines N] [--max-total-diff-chars N] [--pretty]');
+    console.log('node collect_issue_changes.mjs [--repo DIR] --range REV|--issues IDS|--commits REFS [--max-commits N] [--overview | --with-diff] [--max-diff-lines N] [--max-total-diff-lines N] [--max-total-diff-chars N] [--pretty]');
   } else {
+    if (args.overview && args['with-diff']) throw new Error('--overview 與 --with-diff 請擇一使用');
     const repo = args.repo ?? '.';
     const wanted = csv(args.issues).map((id) => id.replace(/^#+/, ''));
     const limits = { lines: integer(args['max-diff-lines'], 'max-diff-lines', 400),
       totalLines: integer(args['max-total-diff-lines'], 'max-total-diff-lines', 1200),
       totalChars: integer(args['max-total-diff-chars'], 'max-total-diff-chars', 48000) };
     if (Math.min(...Object.values(limits)) < 1) throw new Error('diff 行數上限必須大於 0');
-    const range = resolve(repo, args, wanted, integer(args['max-commits'], 'max-commits'));
+    const range = await resolve(repo, args, wanted, integer(args['max-commits'], 'max-commits'));
     console.log(JSON.stringify(collect(repo, args, wanted, range, limits), null, args.pretty ? 2 : undefined));
   }
 } catch (error) {

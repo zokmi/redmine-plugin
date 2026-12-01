@@ -48,12 +48,14 @@ async function call(client, name, args = {}) {
   const result = await client.callTool({ name, arguments: args });
   assert.equal(result.isError ?? false, false, JSON.stringify(result));
   assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+  assert.equal(result.content[0].text, JSON.stringify(result.structuredContent), 'Text fallback should be compact JSON');
   return result.structuredContent;
 }
 
 async function error(client, name, args, pattern) {
   const result = await client.callTool({ name, arguments: args });
   assert.equal(result.isError, true, JSON.stringify(result));
+  assert.equal(result.structuredContent, undefined);
   assert.match(result.content[0].text, pattern);
   assert.ok(!JSON.stringify(result).includes(secret));
 }
