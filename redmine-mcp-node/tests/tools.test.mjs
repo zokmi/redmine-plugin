@@ -77,6 +77,10 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.deepEqual(tools.map((tool) => tool.name), expected.map((tool) => tool.name));
   // Check the additional optional inputs separately from the captured fixture.
   const current = withoutSchemaTitles(tools);
+  const listFields = current.find(({ name }) => name === 'list_issues').inputSchema.properties;
+  assert.equal(listFields.ids_only.type, 'boolean');
+  assert.equal(listFields.ids_only.default, false);
+  delete listFields.ids_only;
   const schema = current.find(({ name }) => name === 'get_issue').inputSchema;
   const { journals_snapshot: snapshot } = schema.properties;
   assert.deepEqual(snapshot?.anyOf, [{ type: 'string' }, { type: 'null' }]);
@@ -173,6 +177,36 @@ test('multi-site write requires site', async (t) => {
     await error(client, name, args, /已設定多個站台，寫入前請明寫 site（可用：north、south）/);
     await error(client, name, { ...args, site: 'absent' }, /沒有名為 'absent' 的站台/);
   }
+});
+
+test('list_issues ids_only selects IDs directly and preserves site errors, order and pagination', async (t) => {
+  let subjectReads = 0;
+  const client = await connect(t, ['north', 'south', 'empty', 'denied'], (site, method, path, { query }) => {
+    assert.equal(method, 'GET');
+    assert.equal(path, '/issues.json');
+    assert.deepEqual(query, { project_id: 'demo', offset: 12, limit: 50, subject: '~待測', cf_4: 'A' });
+    if (site === 'denied') throw new TransportError('auth', '此站台無權限', 403);
+    if (site === 'empty') return ok({ total_count: 10, offset: 12, limit: 50, issues: [] });
+    const ids = site === 'north' ? [42, 8] : [8, 81];
+    const issues = ids.map(id => ({ id, get subject() { subjectReads++; return '<待測>'; } }));
+    return ok({ total_count: site === 'north' ? 14 : 18, offset: 12, limit: 50, issues });
+  });
+  const query = { project_id: 'demo', offset: 12, limit: 100, subject_keyword: '待測', custom_field_filters: { 4: 'A' } };
+  const only = await call(client, 'list_issues', { ...query, ids_only: true });
+  assert.equal(subjectReads, 0);
+  assert.equal(only.ids_only, true);
+  assert.deepEqual(only.sites.north, { total_count: 14, offset: 12, limit: 50, issues: [{ id: 42 }, { id: 8 }] });
+  assert.deepEqual(only.sites.south, { total_count: 18, offset: 12, limit: 50, issues: [{ id: 8 }, { id: 81 }] });
+  assert.deepEqual(only.sites.empty, { total_count: 10, offset: 12, limit: 50, issues: [] });
+  assert.match(only.sites.denied.error, /HTTP 403/);
+  assert.equal(only.limit_reduced_for_multi_site, true);
+  assert.equal(only.limit_per_site, 50);
+  const full = await call(client, 'list_issues', query);
+  assert.deepEqual(await call(client, 'list_issues', { ...query, ids_only: false }), full);
+  assert.ok(!('ids_only' in full));
+  assert.deepEqual(only.sites.denied, full.sites.denied);
+  assert.equal(full.sites.north.issues[0].subject, wrapped('&lt;待測&gt;'));
+  assert.equal(only.hint, full.hint);
 });
 
 test('fanout preserves successful sites on timeout and runs at most eight at once', async (t) => {

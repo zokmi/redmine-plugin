@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -38,6 +39,85 @@ function run(repo, args, trace) {
 function events(trace) {
   return readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse);
 }
+
+test('explicit SHA lookups preserve order and duplicate patches in one history read', t => {
+  const repo = historyFixture(t, [
+    { message: '#1234 first' }, { message: '未標單號' }, { message: '#1234 newest' },
+  ]);
+  const [newest, unlabeled, first] = execFileSync('git', ['-C', repo, 'log', '--format=%H'], { encoding: 'utf8' }).trim().split('\n');
+  const refs = [first.slice(0, 9), newest, unlabeled.slice(0, 8), first.slice(0, 9), unlabeled.slice(0, 8)];
+  const trace = join(repo, '.git', 'explicit.jsonl');
+  const result = run(repo, ['--commits', refs.join(','), '--with-diff'], trace);
+  assert.equal(result.spec, refs.join(','));
+  assert.equal(result.summary.commit_count, 5);
+  const labeled = result.issues['1234'].commits;
+  assert.deepEqual(labeled.map(c => c.full_hash), [first, newest, first]);
+  assert.match(labeled[0].files[0].diff.patch, /\+ok/);
+  assert.equal(labeled[2].files[0].diff.omitted, 'duplicate');
+  assert.deepEqual(result.unlabeled.map(c => c.full_hash), [unlabeled, unlabeled]);
+  assert.match(result.unlabeled[0].files[0].diff.patch, /\+ok/);
+  assert.equal(result.unlabeled[1].files[0].diff.omitted, 'duplicate');
+  assert.equal(events(trace).filter(e => e.event === 'cmd_name' && e.name === 'log').length, 1);
+  const aliases = run(repo, ['--commits', [unlabeled, unlabeled.slice(0, 9)].join(','), '--with-diff']).unlabeled;
+  assert.match(aliases[0].files[0].diff.patch, /\+ok/);
+  assert.equal(aliases[1].files[0].diff.omitted, 'duplicate');
+});
+
+test('explicit merges, named revisions and ambiguous SHA spellings retain single-ref Git semantics', t => {
+  const repo = historyFixture(t, [
+    { message: 'base' }, { message: 'side', branch: 'side', from: 1 },
+    { message: 'main parent', from: 1 }, { message: 'merge', from: 3, merge: 2 },
+  ]);
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+  const base = git('rev-parse', 'HEAD~2'), main = git('rev-parse', 'HEAD^1'), merge = git('rev-parse', 'HEAD');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'tag', '-am', 'release', 'release', base);
+  const prefix = main.slice(0, 8);
+  git('config', 'core.warnAmbiguousRefs', 'false');
+  git('branch', prefix, base);
+  for (const refs of [[base, merge, main], ['release', 'HEAD^1', 'refs/heads/side'], [main, base, prefix],
+    [base.slice(0, 10), base, main]]) {
+    const expected = refs.map(ref => git('log', '--no-merges', '-1', '--format=%H', ref));
+    assert.deepEqual(run(repo, ['--commits', refs.join(',')]).unlabeled.map(c => c.full_hash), expected);
+  }
+  function failed(refs) {
+    const r = spawnSync(process.execPath, [collector, '--repo', repo, '--commits', refs.join(',')], { encoding: 'utf8' });
+    assert.equal(r.status, 1);
+    assert.equal(r.stdout, '');
+    return r.stderr;
+  }
+  const path = base.slice(0, 10);
+  writeFileSync(join(repo, path), 'filename that also identifies a revision');
+  assert.equal(failed([main, path]), failed([path]));
+  assert.equal(failed([main, 'deadbeef0000', path]), failed(['deadbeef0000']));
+
+  // Generate two real commit objects with an ambiguous four-digit prefix.
+  const contents = git('cat-file', 'commit', base);
+  const byPrefix = new Map();
+  for (let i = 0; ; i++) {
+    const data = Buffer.from(contents + i + '\n');
+    const hash = createHash(base.length === 40 ? 'sha1' : 'sha256').update('commit ' + data.length + '\0').update(data).digest('hex');
+    const short = hash.slice(0, 4);
+    if (byPrefix.has(short)) {
+      for (const input of [byPrefix.get(short), data]) execFileSync('git', ['-C', repo, 'hash-object', '-w', '-t', 'commit', '--stdin'], { input });
+      const error = failed([short]);
+      assert.equal(failed([main, short]), error);
+      break;
+    }
+    byPrefix.set(short, data);
+  }
+});
+
+test('long explicit SHA lists stay within Windows Git argument limits', t => {
+  const repo = historyFixture(t, Array.from({ length: 405 }, () => ({ message: '#1234 change' })));
+  const refs = execFileSync('git', ['-C', repo, 'log', '--format=%H'], { encoding: 'utf8' }).trim().split('\n');
+  const trace = join(repo, '.git', 'explicit-long.jsonl');
+  const result = run(repo, ['--commits', refs.join(','), '--overview'], trace);
+  assert.equal(result.issues['1234'].commit_count, refs.length);
+  assert.equal(result.issues['1234'].first_commit.hash, refs[0].slice(0, result.issues['1234'].first_commit.hash.length));
+  const logs = events(trace).filter(e => e.event === 'start' && e.argv.includes('log'));
+  assert.ok(logs.length > 1 && logs.length < 5);
+  assert.ok(logs.every(e => e.argv.join(' ').length < 16000));
+});
 
 test('multi-issue history preserves individual Git grep results, order and per-issue limits', t => {
   const repo = historyFixture(t, [

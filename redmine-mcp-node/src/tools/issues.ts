@@ -24,7 +24,7 @@ const createNextStep =
 export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeoutMs?: number): void {
   const snapshots = journalSnapshots(sites);
   tools.register(contracts.list_issues, async ({
-    site, limit, subject_keyword: subject, custom_field_filters: filters, ...queryFields
+    site, limit, ids_only, subject_keyword: subject, custom_field_filters: filters, ...queryFields
   }, signal) => {
     const targets = sites.resolve(site);
     const requested = clampLimit(limit);
@@ -37,10 +37,13 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     };
     const result = await fanOut(targets, async (target, signal) => {
       const raw = await requestObject(target, 'GET', '/issues.json', { signal, query });
-      return paginated(raw, 'issues', records(raw.issues).map(formatIssueRow));
+      const issues = records(raw.issues);
+      const rows = ids_only ? issues.map(({ id }) => ({ id: id ?? null })) : issues.map(formatIssueRow);
+      return paginated(raw, 'issues', rows);
     }, { signal, timeoutMs });
     return {
       sites: result.payload,
+      ...(ids_only && { ids_only: true }),
       ...(effective < requested && {
         limit_per_site: effective,
         limit_reduced_for_multi_site: true,

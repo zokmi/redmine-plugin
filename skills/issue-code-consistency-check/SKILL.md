@@ -69,7 +69,7 @@ commit」，其餘單號會另外列出來，供反向查核使用。
 ```bash
 node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --range master..HEAD --overview
 node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --issues 94206,94197
-node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --commits d1998e89 --with-diff
+node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --commits d1998e89,3321b58c --with-diff
 ```
 
 預設輸出各單的提交與檔案明細。`--overview` 列出每單提交數、相異檔案數、累計增刪行數及首筆提交的 hash、Git 主旨。正式工單主題由 Redmine 取得。二進位檔只計檔數。未標號提交保留完整 hash、主旨和檔數。

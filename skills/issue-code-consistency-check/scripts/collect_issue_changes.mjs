@@ -199,14 +199,46 @@ async function searchIssues(repo, wanted, limit) {
   return selected.map(hash => byHash.get(hash));
 }
 
+function explicitCommits(repo, refs, withDiff) {
+  function readOne(ref) {
+    const commits = listCommits(repo, ['-1', ref]);
+    if (!commits.length) throw new Error('找不到 commit：' + ref);
+    return commits;
+  }
+  if (refs.length < 2 || refs.some(ref => !/^[0-9a-f]{4,64}$/i.test(ref))) return refs.flatMap(readOne);
+
+  const unique = [...new Set(refs)];
+  const byRef = new Map();
+  // Keep refs on argv: Git checks ambiguity with worktree filenames here but
+  // not on --stdin. Even 200 full SHA-256 ids fit the Windows command line.
+  for (let start = 0; start < unique.length; start += 200) {
+    const batch = unique.slice(start, start + 200);
+    let rows;
+    if (batch.length > 1) {
+      try { rows = listCommits(repo, ['--no-walk=unsorted', ...batch], undefined, { verifyHeaders: true }); }
+      catch { /* Replay individual lookups to report the original Git error. */ }
+    }
+    // No-walk drops merges and duplicate objects. A hex-named ref can also
+    // resolve elsewhere. Use the original walk unless every input matches.
+    if (rows?.length === batch.length && rows.every((row, i) => row.full_hash.startsWith(batch[i].toLowerCase()))) {
+      batch.forEach((ref, i) => byRef.set(ref, [rows[i]]));
+    } else {
+      for (const ref of batch) byRef.set(ref, readOne(ref));
+    }
+  }
+  const duplicateDiffs = withDiff && unique.length < refs.length;
+  return refs.flatMap(ref => {
+    const commits = byRef.get(ref);
+    // Labeled commits are cloned per issue in collect. Unlabeled duplicates
+    // also need separate files so a duplicate marker cannot replace a patch.
+    return duplicateDiffs ? commits.map(c => c.issues.length ? c : structuredClone(c)) : commits;
+  });
+}
+
 async function resolve(repo, args, wanted, limit) {
   if (args.commits) {
     const refs = csv(args.commits);
-    return { commits: refs.flatMap((ref) => {
-      const found = listCommits(repo, ['-1', ref]);
-      if (!found.length) throw new Error('找不到 commit：' + ref);
-      return found;
-    }), mode: 'commits', spec: refs.join(','), merges: 0 };
+    return { commits: explicitCommits(repo, refs, args['with-diff']), mode: 'commits', spec: refs.join(','), merges: 0 };
   }
   if (args.range) {
     const commits = listCommits(repo, [args.range], limit);

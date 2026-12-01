@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -18,9 +18,13 @@ function write(repo, name, contents = name) {
   writeFileSync(path, contents);
 }
 
-function run(name, args, input) {
+function invoke(name, args, input, env = process.env) {
   const script = fileURLToPath(new URL(`../scripts/${name}.mjs`, import.meta.url));
-  const result = spawnSync(process.execPath, [script, ...args], { input, encoding: 'utf8' });
+  return spawnSync(process.execPath, [script, ...args], { input, env, encoding: 'utf8' });
+}
+
+function run(name, args, input, env) {
+  const result = invoke(name, args, input, env);
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout);
 }
@@ -55,6 +59,62 @@ test('Git range and history preserve grouping, status, renamed destinations and 
   assert.equal(history.range, null);
   assert.deepEqual(history.issues, result.issues.slice(0, 2));
   assert.deepEqual(run('collect_changes', ['--repo', repo, '--range=base..HEAD', '--issues', '456']).issues, [result.issues[1]]);
+});
+
+test('history ranks by the first matching query in the whole message and groups by subject', (t) => {
+  const repo = workspace(t);
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.name', 'Release Test');
+  git('config', 'user.email', 'test@example.invalid');
+  git('config', 'commit.gpgSign', 'false');
+  function commit(file, subject, body = '') {
+    write(repo, file);
+    git('add', file);
+    git('commit', '-qm', subject, '-m', body);
+  }
+  commit('old.sql', '#456 older', 'First line\n\x02A\tfake.sql #12345');
+  commit('new.sql', '#456 newer');
+  commit('both.md', '#123 and #456 and #456');
+  commit('misc.txt', 'body only', '#123');
+  commit('unicode.txt', '#１２３ digits');
+  const collect = (...args) => run('collect_changes', ['--repo', repo, ...args]);
+  function traced(label, ...args) {
+    const path = join(repo, '.git', label + '.jsonl');
+    const output = run('collect_changes', ['--repo', repo, ...args], undefined, { ...process.env, GIT_TRACE2_EVENT: path });
+    const logs = readFileSync(path, 'utf8').trim().split(/\r?\n/).map(line => JSON.parse(line))
+      .filter(event => event.event === 'start' && event.argv.includes('log'));
+    return { output, logs };
+  }
+  const history = traced('history', '--issues', '#456,123,123');
+  assert.equal(history.logs.length, 1);
+  assert.deepEqual(history.output.issues.map(i => i.issue), ['123', '456']);
+  const [, group] = history.output.issues;
+  assert.deepEqual(group.commits.map(line => line.slice(20)), ['#123 and #456 and #456', '#123 and #456 and #456', '#456 older', '#456 newer']);
+  assert.deepEqual(group.sql, ['A old.sql', 'A new.sql']);
+  assert.deepEqual(group.doc, ['A both.md']);
+  const range = traced('range', '--range', 'HEAD', '--issues', '123,456');
+  assert.equal(range.logs.length, 1);
+  assert.ok(range.logs[0].argv.includes('#123') && range.logs[0].argv.includes('#456'));
+  const full = collect('--range', 'HEAD');
+  assert.deepEqual(range.output.issues, full.issues.filter(i => ['123', '456'].includes(i.issue)));
+  const longIds = Array.from({ length: 1100 }, (_, index) => String(100000 + index)).concat('456');
+  const long = traced('long-argv', '--range', 'HEAD', '--issues', longIds.join(','));
+  assert.equal(long.logs.length, 1);
+  assert.ok(!long.logs[0].argv.includes('--grep'));
+  assert.deepEqual(long.output.issues, full.issues.filter(i => i.issue === '456'));
+  assert.deepEqual(collect('--range', 'HEAD', '--issues', '未標號,１２３').issues,
+    full.issues.filter(i => ['未標號', '１２３'].includes(i.issue)));
+  assert.deepEqual(collect('--issues', '１２３,456').issues.find(i => i.issue === '１２３'),
+    full.issues.find(i => i.issue === '１２３'));
+  assert.deepEqual(collect('--issues', '12[3],456').issues[0].sql, ['A old.sql', 'A new.sql']);
+  const badRange = ['--repo', repo, '--range', 'no-such-ref'];
+  const without = invoke('collect_changes', badRange);
+  const withIds = invoke('collect_changes', [...badRange, '--issues', '123,456']);
+  assert.notEqual(withIds.status, 0);
+  for (const field of ['status', 'stdout', 'stderr']) {
+    assert.equal(withIds[field], without[field]);
+  }
 });
 
 test('Angular routes use lazy prefixes, distinguish containers and consume JSON or file arguments', (t) => {

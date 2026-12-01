@@ -78,6 +78,7 @@ export const contracts = {
       sort: nullable(string('排序欄位，例如 updated_on:desc。')),
       offset: defaulted(integer('起始位置。'), 0),
       limit: defaulted(integer('每頁筆數，自動夾在 1–100。'), 25),
+      ids_only: defaulted(boolean('每站 issues 只回傳含 id 的列，保留排序與分頁。'), false),
       site: readSite,
     },
   },
