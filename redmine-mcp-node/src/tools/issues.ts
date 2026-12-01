@@ -54,6 +54,9 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     if (invalid.length) {
       throw new ToolError(`不支援的 include 值：${invalid.join(', ')}；可用值為 ${ALLOWED_INCLUDES.join(', ')}`);
     }
+    if (options.journals_only && !include?.includes('journals')) {
+      throw new ToolError('journals_only 需要 include 包含 journals');
+    }
     const query = include?.length ? { include: include.join(',') } : {};
     const targets = sites.resolve(site);
     if (token !== null && targets.size !== 1) throw new ToolError('跨站結果各有自己的歷程快照，續讀時請指定該快照的 site');

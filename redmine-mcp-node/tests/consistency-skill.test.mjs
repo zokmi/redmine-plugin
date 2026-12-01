@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -62,4 +62,148 @@ test('consistency selection and evidence gates retain their documented decisions
   }
   assert.equal(can_update_redmine({ ...evidence, screenshots: {} }), false);
   assert.equal(can_update_redmine({ ...evidence, consistency: 'UNVERIFIED' }), false);
+});
+
+test('batched patches match Git with a single path, preserve per-file encodings and reuse duplicate commits', (t) => {
+  const repo = mkdtempSync(join(tmpdir(), 'redmine-diff-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { windowsHide: true });
+  git('init', '-q');
+  git('config', 'user.name', 'Fixture');
+  git('config', 'user.email', 'fixture@example.invalid');
+  git('config', 'commit.gpgsign', 'false');
+  git('config', 'core.autocrlf', 'false');
+  git('config', 'core.quotepath', 'false');
+  for (const name of ['before.txt', 'removed.txt', 'pivot']) writeFileSync(join(repo, name), name + '\n');
+  git('add', '.'); git('commit', '-qm', 'baseline');
+  git('mv', 'before.txt', 'moved.txt');
+  git('rm', '-q', 'pivot', 'removed.txt');
+  mkdirSync(join(repo, 'pivot'));
+  writeFileSync(join(repo, 'pivot', 'child'), 'new child\n');
+  writeFileSync(join(repo, 'big5.txt'), Buffer.from([0xa4, 0xa4, 10]));
+  writeFileSync(join(repo, 'utf8.txt'), '各檔獨立解碼🙂\n');
+  writeFileSync(join(repo, '中文.txt'), 'non-ASCII filename\n');
+  writeFileSync(join(repo, 'binary.bin'), Buffer.from([0, 1, 2, 3]));
+  writeFileSync(join(repo, 'with space.txt'), 'another file\n');
+  git('add', '.');
+  git('update-index', '--add', '--cacheinfo', '160000,' + git('rev-parse', 'HEAD').toString().trim() + ',vendor/submodule');
+  git('commit', '-qm', '#1234 #2345 files');
+  const trace = join(repo, '.git', 'collector-trace.jsonl');
+  const result = JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, '--commits', 'HEAD,HEAD', '--with-diff'], {
+    encoding: 'utf8', env: { ...process.env, GIT_TRACE2_EVENT: trace },
+  }));
+  const [first, repeated] = result.issues['1234'].commits;
+  for (const { path, diff } of first.files) {
+    const bytes = git('show', '--format=', '-M', 'HEAD', '--', path);
+    const encoding = path === 'big5.txt' ? 'big5' : 'utf-8';
+    const lines = new TextDecoder(encoding).decode(bytes).trimEnd().split('\n');
+    const patch = bytes.length ? lines.join('\n') : '';
+    assert.deepEqual(diff, { patch, truncated: false, total_lines: bytes.length ? lines.length : 0 }, path);
+  }
+  assert.match(first.files.find(f => f.path === 'big5.txt').diff.patch, /\+中/);
+  assert.match(first.files.find(f => f.path === 'utf8.txt').diff.patch, /\+各檔獨立解碼🙂/);
+  assert.match(first.files.find(f => f.path === 'binary.bin').diff.patch, /Binary files/);
+  assert.match(first.files.find(f => f.path === 'vendor/submodule').diff.patch, /Subproject commit/);
+  assert.match(first.files.find(f => f.path === 'pivot').diff.patch, /pivot\/child/);
+  for (const commit of [repeated, ...result.issues['2345'].commits]) {
+    assert.ok(commit.files.every(f => f.diff.omitted === 'duplicate'));
+  }
+  const events = readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse);
+  const shows = events.filter(e => e.event === 'cmd_name' && e.name === 'show');
+  assert.ok(shows.length < first.files.length, 'ordinary files should share one git show');
+
+  git('config', 'diff.submodule', 'log');
+  const withSubmoduleLog = JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, '--commits', 'HEAD', '--with-diff'], { encoding: 'utf8' }));
+  for (const { path, diff } of withSubmoduleLog.issues['1234'].commits[0].files) {
+    const raw = git('show', '--format=', '-M', 'HEAD', '--', path);
+    assert.equal(diff.patch, new TextDecoder(path === 'big5.txt' ? 'big5' : 'utf-8').decode(raw).trimEnd(), path);
+  }
+  git('config', '--unset', 'diff.submodule');
+
+  git('config', 'diff.noprefix', 'true');
+  const configured = JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, '--commits', 'HEAD', '--with-diff'], { encoding: 'utf8' }));
+  assert.equal(configured.issues['1234'].commits[0].files.find(f => f.path === '中文.txt').diff.patch,
+    git('show', '--format=', '-M', 'HEAD', '--', '中文.txt').toString('utf8').trimEnd());
+  git('config', '--unset', 'diff.noprefix');
+
+  // The combined patch exceeds the speculative batch cap. Exact totals and
+  // the budget decision for the following file must survive the fallback.
+  writeFileSync(join(repo, 'a-large.txt'), 'x'.repeat(1024 * 1024 + 100) + '\n');
+  writeFileSync(join(repo, 'b-later.txt'), 'small file\n');
+  git('add', '.'); git('commit', '-qm', '#1234 large patch');
+  const limited = JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, '--commits', 'HEAD',
+    '--with-diff', '--max-total-diff-chars', '600'], { encoding: 'utf8' }));
+  const [large, later] = limited.issues['1234'].commits[0].files;
+  const raw = execFileSync('git', ['-C', repo, 'show', '--format=', '-M', 'HEAD', '--', large.path], { maxBuffer: 2 * 1024 * 1024 });
+  const text = raw.toString('utf8').trimEnd();
+  assert.deepEqual(large.diff, { patch: text.slice(0, 600), truncated: true, total_lines: text.split('\n').length });
+  assert.deepEqual(later.diff, { omitted: 'total_budget', truncated: true });
+});
+
+test('oversized commits split into bounded batches and stop reading at the global budget', (t) => {
+  const repo = mkdtempSync(join(tmpdir(), 'redmine-large-commit-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { windowsHide: true, maxBuffer: 3 * 1024 * 1024 });
+  git('init', '-q');
+  git('config', 'user.name', 'Fixture');
+  git('config', 'user.email', 'fixture@example.invalid');
+  git('config', 'commit.gpgsign', 'false');
+  git('config', 'core.autocrlf', 'false');
+  for (let i = 0; i < 50; i++) writeFileSync(join(repo, 'item-' + i), 'x'.repeat(34 * 1024) + i + '\n');
+  git('add', '.'); git('commit', '-qm', '#1234 large commit');
+  function collect(name, ...options) {
+    const trace = join(repo, '.git', name + '.jsonl');
+    const result = JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, '--commits', 'HEAD', '--with-diff', ...options], {
+      encoding: 'utf8', env: { ...process.env, GIT_TRACE2_EVENT: trace },
+    }));
+    const events = readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse);
+    return { files: result.issues['1234'].commits[0].files, shows: events.filter(e => e.event === 'cmd_name' && e.name === 'show').length };
+  }
+  const all = collect('all', '--max-diff-lines', '3', '--max-total-diff-lines', '150');
+  assert.equal(all.shows, 3, 'the 50-file request and two 25-file batches');
+  const patches = git('show', '--format=', '-M', 'HEAD').toString('utf8').trimEnd().split(/\n(?=diff --git )/);
+  assert.equal(patches.length, 50);
+  assert.equal(all.files.length, patches.length);
+  for (const [i, patch] of patches.entries()) {
+    const lines = patch.split('\n');
+    assert.deepEqual(all.files[i].diff, { patch: lines.slice(0, 3).join('\n'), truncated: true, total_lines: lines.length });
+  }
+  const first = collect('first', '--max-total-diff-chars', '180');
+  assert.equal(first.shows, 2, 'only the first half is needed after the initial overflow');
+  assert.equal(first.files[0].diff.patch.length, 180);
+  assert.ok(first.files.slice(1).every(file => file.diff.omitted === 'total_budget'));
+
+  for (let i = 0; i < 50; i++) writeFileSync(join(repo, 'item-' + i), (i ? 'small' : 'z'.repeat(2 * 1024 * 1024)) + '\n');
+  git('add', '.'); git('commit', '-qm', '#1234 oversized first file');
+  const oversizedFirst = collect('large-first', '--max-total-diff-chars', '1000');
+  assert.equal(oversizedFirst.shows, 2, 'one capped probe and one single-file show for the first patch');
+  assert.equal(oversizedFirst.files[0].diff.patch.length, 1000);
+  assert.ok(oversizedFirst.files.slice(1).every(file => file.diff.omitted === 'total_budget'));
+});
+
+test('speculative batches never run custom diff drivers for omitted paths', (t) => {
+  const repo = mkdtempSync(join(tmpdir(), 'redmine-diff-driver-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { windowsHide: true });
+  git('init', '-q');
+  git('config', 'user.name', 'Fixture');
+  git('config', 'user.email', 'fixture@example.invalid');
+  git('config', 'commit.gpgsign', 'false');
+  git('config', 'core.autocrlf', 'false');
+  writeFileSync(join(repo, '.gitattributes'), '*.dat diff=checksum\n');
+  git('add', '.'); git('commit', '-qm', 'attributes');
+  writeFileSync(join(repo, 'a.txt'), 'x'.repeat(1024) + '\n');
+  // Keep the expensive paths after the first plain-text patch in Git order.
+  for (let i = 0; i < 6; i++) writeFileSync(join(repo, 'z' + i + '.dat'), "console.log('converted fixture');\n");
+  git('add', '.'); git('commit', '-qm', '#1234 diff driver');
+  git('config', 'diff.checksum.textconv', 'node');
+  assert.match(git('show', '--format=', '-M', 'HEAD', '--', 'z0.dat').toString('utf8'), /\+converted fixture/);
+  const trace = join(repo, '.git', 'driver-trace.jsonl');
+  const result = JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, '--commits', 'HEAD', '--with-diff',
+    '--max-total-diff-chars', '300'], { encoding: 'utf8', env: { ...process.env, GIT_TRACE2_EVENT: trace } }));
+  const [first, ...rest] = result.issues['1234'].commits[0].files;
+  assert.equal(first.diff.patch, git('show', '--format=', '-M', 'HEAD', '--', 'a.txt').toString('utf8').slice(0, 300));
+  assert.ok(rest.every(file => file.diff.omitted === 'total_budget'));
+  const events = readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(events.filter(e => e.event === 'child_start' && e.argv?.[0] === 'node').length, 0);
 });

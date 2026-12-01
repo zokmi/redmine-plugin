@@ -73,13 +73,17 @@ test('MCP tools/list matches all sixteen migrated v0.17.4 tool contracts', async
   const { tools } = await client.listTools();
   const expected = fixture.tools;
   assert.deepEqual(tools.map((tool) => tool.name), expected.map((tool) => tool.name));
-  // v0.19 adds exactly one optional input. Preserve the captured fixture and compare every other field.
+  // Check the additional optional inputs separately from the captured fixture.
   const current = withoutSchemaTitles(tools);
   const schema = current.find(({ name }) => name === 'get_issue').inputSchema;
   const { journals_snapshot: snapshot } = schema.properties;
   assert.deepEqual(snapshot?.anyOf, [{ type: 'string' }, { type: 'null' }]);
   assert.equal(snapshot.default, null);
   assert.match(snapshot.description, /journals_next_offset/);
+  assert.equal(schema.properties.journals_only.type, 'boolean');
+  assert.equal(schema.properties.journals_only.default, false);
+  assert.match(schema.properties.journals_only.description, /include.*journals/);
+  delete schema.properties.journals_only;
   delete schema.properties.journals_snapshot;
   assert.deepEqual(current, withoutSchemaTitles(expected));
   assert.deepEqual(client.getServerVersion(), { name: 'redmine', version });
@@ -90,6 +94,48 @@ test('MCP tools/list matches all sixteen migrated v0.17.4 tool contracts', async
   ] });
   await client.close();
   assert.deepEqual(closed, ['north', 'south']);
+});
+
+test('journals_only pages preserve journal contents, cursors and snapshot scope', async (t) => {
+  let reads = 0;
+  const note = '<備註>'.repeat(200);
+  const issue = {
+    id: 42, updated_on: '2026-11-30', subject: '驗收', description: '概述',
+    attachments: [{ id: 1, filename: 'file.txt' }],
+    custom_fields: [{ id: 3, name: '欄位', value: '值' }],
+    journals: Array.from({ length: 5 }, (_, id) => ({
+      id, notes: note, details: [{ name: 'status_id', old_value: '1', new_value: '2' }],
+    })),
+  };
+  const client = await connect(t, ['north', 'south'], () => { reads++; return ok({ issue }); });
+  const args = { issue_id: 42, site: 'north', include: ['journals', 'attachments'], journals_limit: 2 };
+  const read = async (extra) => (await call(client, 'get_issue', { ...args, ...extra })).sites.north;
+  await error(client, 'get_issue', { issue_id: 42, journals_only: true }, /include.*journals/);
+  const first = await read({});
+  assert.equal(first.description, wrapped('概述'));
+  const continuation = { journals_snapshot: first.journals_snapshot, journals_offset: first.journals_next_offset };
+  const full = await read(continuation);
+  const page = await read({ ...continuation, journals_only: true });
+  assert.deepEqual(page, {
+    id: 42, updated_on: issue.updated_on, journals_only: true, journals: full.journals,
+    journals_total: 5, journals_truncated: true, journals_next_offset: 4, journals_snapshot: first.journals_snapshot,
+  });
+  assert.deepEqual(page.journals.map(journal => journal.id), [1, 2]);
+  assert.equal(page.journals[0].notes, wrapped('&lt;備註&gt;'.repeat(200)));
+  assert.deepEqual(page.journals[0].details, [{ 欄位: 'status_id', 原值: wrapped('1'), 新值: wrapped('2') }]);
+  const brief = await read({ ...continuation, journals_only: true, summary: true });
+  assert.equal(brief.summary, true);
+  assert.equal(brief.journals[0].notes.truncated, true);
+  assert.equal(brief.journals[0].notes.length, note.length);
+  const last = await read({ ...continuation, journals_offset: page.journals_next_offset, journals_only: true });
+  assert.deepEqual(last.journals.map(journal => journal.id), [0]);
+  assert.ok(!('journals_next_offset' in last) && !('journals_snapshot' in last));
+  const wrongSite = await call(client, 'get_issue', { ...args, ...continuation, site: 'south', journals_only: true });
+  assert.match(wrongSite.sites.south.error, /快照/);
+  assert.equal(reads, 1);
+  const live = await read({ journals_offset: 2, journals_only: true });
+  assert.deepEqual(live.journals, full.journals);
+  assert.equal(reads, 2);
 });
 
 test('multi-site write requires site', async (t) => {

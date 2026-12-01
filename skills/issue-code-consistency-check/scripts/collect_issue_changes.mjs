@@ -108,9 +108,98 @@ function resolve(repo, args, wanted, limit) {
   return { commits: [...commits.values()], mode: 'issues', spec: wanted.join(','), merges: 0 };
 }
 
-function boundedDiff(repo, commit, file, lineLimit, charLimit) {
-  const source = decode(git(repo, ['show', '--format=', '-M', commit.full_hash, '--', file.path], true));
-  const lines = splitLines(source);
+// Bound speculative work even when a commit contains a generated file or the
+// output budget only reaches its first few paths. Unusual Git pathspecs keep
+// the original single-path semantics (including renames and directory diffs).
+const BATCH_BYTES = 1024 * 1024;
+const PATCH_HEADER = Buffer.from('\ndiff --git ');
+const LARGE_FIRST_PATCH = Symbol('large first patch');
+
+function* batchDiffs(repo, commit, remainingLines, remainingChars, canBatch) {
+  // A budget smaller than one typical patch rarely repays a speculative read.
+  if (remainingLines < 8 || remainingChars < 128 || commit.files.length < 2 ||
+      process.env.GIT_ICASE_PATHSPECS || process.env.GIT_EXTERNAL_DIFF) return;
+  const remaining = Math.min(remainingLines, remainingChars);
+  const directories = new Set();
+  for (const { path } of commit.files) {
+    for (let end = path.indexOf('/'); end !== -1; end = path.indexOf('/', end + 1)) {
+      directories.add(path.slice(0, end));
+    }
+  }
+  let paths = [];
+  let argChars = 0;
+  for (const [index, { path }] of commit.files.entries()) {
+    // Git may spell renames as "old => new" in numstat. Quoted paths and
+    // wildcard pathspecs can select zero or multiple patches when requested.
+    if (directories.has(path) || /[\x00-\x1f\x7f*?\[\\":]/.test(path) || path.includes(' => ')) continue;
+    // Reserve room for Windows quoting, executable and repository arguments.
+    if (paths.length && (argChars + path.length + 3 > 16000 || paths.length >= remaining)) {
+      yield* readPatchBatches(repo, commit.full_hash, paths, paths.length > 1 && canBatch(paths));
+      paths = [];
+      argChars = 0;
+    }
+    paths.push({ path, index });
+    argChars += path.length + 3;
+  }
+  if (paths.length) yield* readPatchBatches(repo, commit.full_hash, paths, paths.length > 1 && canBatch(paths));
+}
+
+function* readPatchBatches(repo, hash, paths, batchable) {
+  while (paths.length > 1 && batchable) {
+    const patches = readPatches(repo, hash, paths);
+    if (patches === LARGE_FIRST_PATCH) {
+      // Retrying the same large first patch in progressively smaller groups
+      // cannot help. Read that path once, and defer every remaining path.
+      yield { lastIndex: paths[0].index, patches: new Map() };
+      paths = paths.slice(1);
+      continue;
+    }
+    if (patches === null) {
+      // Split only on overflow. The right half is read on demand.
+      const middle = Math.ceil(paths.length / 2);
+      yield* readPatchBatches(repo, hash, paths.slice(0, middle), batchable);
+      paths = paths.slice(middle);
+      continue;
+    }
+    yield { lastIndex: paths.at(-1).index, patches };
+    return;
+  }
+  yield { lastIndex: paths.at(-1).index, patches: new Map() };
+}
+
+function readPatches(repo, hash, paths) {
+  const headers = new Map(paths.map(({ path }) => ['diff --git a/' + path + ' b/' + path, path]));
+  const result = spawnSync('git', ['-C', repo, 'show', '--format=', '--no-renames',
+    hash, '--', ...headers.values()], { maxBuffer: BATCH_BYTES, windowsHide: true });
+  if (result.error?.code === 'ENOBUFS') {
+    const bytes = result.stdout;
+    const lineEnd = bytes?.indexOf(10) ?? -1;
+    if (lineEnd >= 0 && bytes.length >= BATCH_BYTES && bytes.indexOf(PATCH_HEADER, lineEnd) < 0 &&
+        headers.get(bytes.toString('utf8', 0, lineEnd)) === paths[0].path) return LARGE_FIRST_PATCH;
+    return null;
+  }
+  // If Git's configured patch format cannot be matched, use the original
+  // single-path commands. Never use partial or ambiguous output as evidence.
+  if (result.error || result.status !== 0) return new Map();
+  const patches = new Map();
+  const bytes = result.stdout;
+  for (let start = 0; start < bytes.length;) {
+    const lineEnd = bytes.indexOf(10, start);
+    if (lineEnd === -1) return new Map();
+    const path = headers.get(bytes.toString('utf8', start, lineEnd));
+    if (!path || patches.has(path)) return new Map();
+    const marker = bytes.indexOf(PATCH_HEADER, lineEnd);
+    const end = marker < 0 ? bytes.length : marker + 1;
+    patches.set(path, bytes.subarray(start, end));
+    start = end;
+  }
+  // diff.submodule=log, for example, can append a headerless submodule
+  // summary to the preceding file. Accept only a complete one-to-one match.
+  return patches.size === headers.size ? patches : new Map();
+}
+
+function boundedDiff(bytes, lineLimit, charLimit) {
+  const lines = splitLines(decode(bytes));
   const patch = lines.slice(0, lineLimit).join('\n');
   let chars = 0;
   let end = 0;
@@ -126,16 +215,48 @@ function boundedDiff(repo, commit, file, lineLimit, charLimit) {
 
 function addDiffs(repo, groups, limits) {
   const seen = new Set();
+  let drivers;
+  function canBatch(paths) {
+    if (drivers === undefined) {
+      // A byte limit cannot bound a configured external converter's cost or
+      // side effects. Invoke those drivers only for paths the caller consumes.
+      const config = spawnSync('git', ['-C', repo, 'config', '--name-only', '-z', '--get-regexp',
+        '^diff\\.(external|.+\\.(textconv|command))$'], { windowsHide: true, encoding: 'utf8', maxBuffer: 65536 });
+      drivers = new Set();
+      if (config.error || ![0, 1].includes(config.status)) drivers = null;
+      else for (const key of config.stdout.split('\0').filter(Boolean)) {
+        if (key === 'diff.external') { drivers = null; break; }
+        drivers.add(key.slice(5, key.lastIndexOf('.')));
+      }
+    }
+    if (!drivers || !drivers.size) return drivers !== null;
+    // Git for Windows configures astextplain globally. Query attributes for
+    // the candidate paths so unused drivers do not disable ordinary batches.
+    const attrs = spawnSync('git', ['-C', repo, 'check-attr', '-z', '--stdin', 'diff'], {
+      input: paths.map(({ path }) => path + '\0').join(''), encoding: 'utf8', maxBuffer: BATCH_BYTES, windowsHide: true,
+    });
+    if (attrs.error || attrs.status !== 0) return false;
+    const fields = attrs.stdout.split('\0');
+    return fields.length === paths.length * 3 + 1 && paths.every(({ path }, i) =>
+      fields[3 * i] === path && fields[3 * i + 1] === 'diff' && !drivers.has(fields[3 * i + 2]));
+  }
   let lines = 0;
   let chars = 0;
   for (const commits of groups) {
     for (const commit of commits) {
-      for (const file of commit.files) {
+      let batches;
+      let batch;
+      for (const [index, file] of commit.files.entries()) {
         const key = commit.full_hash + '\0' + file.path;
         if (seen.has(key)) file.diff = { omitted: 'duplicate', source_commit: commit.hash };
         else if (lines >= limits.totalLines || chars >= limits.totalChars) file.diff = { omitted: 'total_budget', truncated: true };
         else {
-          const part = boundedDiff(repo, commit, file, Math.min(limits.lines, limits.totalLines - lines), limits.totalChars - chars);
+          batches ??= batchDiffs(repo, commit, limits.totalLines - lines, limits.totalChars - chars, canBatch);
+          batch ??= batches.next();
+          while (!batch.done && index > batch.value.lastIndex) batch = batches.next();
+          const bytes = batch.value?.patches.get(file.path) ??
+            git(repo, ['show', '--format=', '-M', commit.full_hash, '--', file.path], true);
+          const part = boundedDiff(bytes, Math.min(limits.lines, limits.totalLines - lines), limits.totalChars - chars);
           file.diff = part.diff;
           chars += part.chars;
           lines += part.lines;

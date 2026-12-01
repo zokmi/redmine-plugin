@@ -54,10 +54,32 @@ function formatJournal(raw: JsonObject, summary: boolean): JsonObject {
 
 const relationKeys = ['id', 'issue_id', 'issue_to_id', 'relation_type', 'delay'];
 
+function journalPage(raw: JsonObject, summary: boolean, limit: number, offset: number): JsonObject {
+  const journals = records(raw.journals);
+  if (!journals.length) return {};
+  const end = Math.max(0, journals.length - offset);
+  const start = Math.max(0, end - limit);
+  const kept = journals.slice(start, end);
+  return {
+    journals: kept.map((journal) => formatJournal(journal, summary)),
+    ...(start > 0 && { journals_next_offset: offset + kept.length }),
+    ...(kept.length < journals.length && { journals_total: journals.length, journals_truncated: true }),
+  };
+}
+
 export function formatIssueDetail(
   raw: JsonObject,
-  { summary, journals_limit: limit, journals_offset: offset }: { summary: boolean; journals_limit: number; journals_offset: number },
+  { summary, journals_limit: limit, journals_offset: offset, journals_only }: {
+    summary: boolean; journals_limit: number; journals_offset: number; journals_only?: boolean;
+  },
 ): JsonObject {
+  const page = journalPage(raw, summary, limit, offset);
+  if (journals_only) {
+    return {
+      id: raw.id ?? null, updated_on: raw.updated_on ?? null, journals_only: true,
+      ...(summary && { summary: true }), journals: [], ...page,
+    };
+  }
   const detail: JsonObject = {
     id: raw.id ?? null,
     subject: wrapUntrusted(raw.subject),
@@ -85,18 +107,7 @@ export function formatIssueDetail(
       ])),
     });
   }
-  const journals = records(raw.journals);
-  if (journals.length) {
-    const end = Math.max(0, journals.length - offset);
-    const start = Math.max(0, end - limit);
-    const kept = journals.slice(start, end);
-    detail.journals = kept.map((journal) => formatJournal(journal, summary));
-    if (start > 0) detail.journals_next_offset = offset + kept.length;
-    if (kept.length < journals.length) {
-      detail.journals_total = journals.length;
-      detail.journals_truncated = true;
-    }
-  }
+  Object.assign(detail, page);
   const attachments = records(raw.attachments);
   if (attachments.length) detail.attachments = attachments.map(formatAttachment);
   const relations = records(raw.relations);

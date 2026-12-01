@@ -62,7 +62,7 @@ node <skill>/scripts/collect_changes.mjs --repo <repo路徑> --issues 4590,4432
 
 已知站台時明寫 `site`。對每個單號呼叫 `get_issue`（帶 `include: ["journals"]`，註解裡常有真正的規格討論）。
 
-若有 `journals_next_offset`，以它作為 `journals_offset`，指定原站與相同 `include`，並帶回該站的 `journals_snapshot`（若有），分批讀較早需求討論。未讀完的範圍須標待確認。
+若有 `journals_next_offset`，以它作為 `journals_offset`，指定原站與相同 `include`，帶回該站的 `journals_snapshot`（若有）。續頁加 `journals_only: true` 分批讀取較早的留言與欄位異動。未讀完的範圍須標待確認。
 
 站台處理：省略 `site` 會同時查所有站台。若某站回 403 之類的授權錯誤，
 那是該站 API key 沒權限，忽略它、用有查到的站台結果即可，不要因此中斷。

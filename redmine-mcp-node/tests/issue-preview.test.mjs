@@ -3,6 +3,15 @@ import assert from 'node:assert/strict';
 import { formatIssueDetail } from '../dist/issue-formatting.js';
 import { wrapUntrusted } from '../dist/formatting.js';
 
+test('journal-only response skips issue fields and represents an empty history explicitly', () => {
+  const detail = formatIssueDetail({
+    id: 42, updated_on: '2026-11-30', journals: [],
+    get description() { assert.fail('unrequested description was read'); },
+    get attachments() { assert.fail('unrequested attachments were read'); },
+  }, { journals_only: true, summary: false, journals_limit: 20, journals_offset: 0 });
+  assert.deepEqual(detail, { id: 42, updated_on: '2026-11-30', journals_only: true, journals: [] });
+});
+
 test('long previews retain Python code-point lengths and prefixes without a full character array', (t) => {
   const prefix = 'x'.repeat(198) + '<😀';
   const description = prefix + '𠮷'.repeat(400) + '\ud800' + '尾'.repeat(100_000);
