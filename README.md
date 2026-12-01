@@ -5,7 +5,7 @@
 ## 內容
 
 - `redmine-mcp-node/` 提供正式的 Node.js MCP 服務、16 個工具、多站台查詢與附件功能。
-- `skills/redmine-issue-writing/`：公司標準 Redmine 單子格式。
+- `skills/redmine-issue-writing/` 提供公司標準 Redmine 單子格式。[新需求模板](skills/redmine-issue-writing/references/feature_request/feature.md)預設用一張單記錄需求與驗收，有可獨立交付、需要分開追蹤的成果時再拆子單。
 - `skills/issue-code-consistency-check/`：需求與程式異動一致性查核。
 - `skills/release-change-items/`：版更項目與重大功能檢核彙整。
 

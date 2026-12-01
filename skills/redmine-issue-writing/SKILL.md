@@ -20,7 +20,7 @@ description: 當使用者要開單、撰寫或整理 Redmine 臭蟲（bug）、�
 | `change`（省略階段） | `references/change_request/change.md` | 概述 |
 | `change+assess` | `references/change_request/assess.md` | 新增註記 |
 | `feature`（省略階段） | `references/feature_request/feature.md` | 概述 |
-| `feature+assess` | `references/feature_request/assess.md` | DB 子單的概述（資料表與關聯兩章） |
+| `feature+assess` | `references/feature_request/assess.md` | 承辦資料異動的工單概述，預設為主單 |
 | BDD 階段回寫／最終回寫 | [驗證完成模板](references/bdd-verification-note.md) | 新增註記 |
 
 ## 判別與落點
@@ -29,8 +29,8 @@ description: 當使用者要開單、撰寫或整理 Redmine 臭蟲（bug）、�
 - bug 階段不可預設：撰寫現象用 report，明確要求撰寫已查證的診斷用 diagnose；change／feature 可省略 stage。
 - 概述＝description，註記＝notes，主題＝subject。整份概述不可拆散到自訂欄位。
 - bug／change 後段只追加註記，不覆寫回報者的現象與步驟；查出的驗收標準與待確認補進概述對應章節。
-- feature 概述是活文件：後續修正、範圍、相依與定案回頭更新母單 description，不堆註記。資料表、關聯與結構異動寫 DB 子單 description。
-- 新功能開發必建母單＋UI／API／DB 三張子單，以 parent_issue_id 掛母單；各層有自己的驗收標準。不動的層也開單註明原因。細則見 feature 骨架。
+- 新需求預設只開一張主單。概述（`description`）寫使用者可見的成果、需求與端到端驗收，簡述畫面（UI）、介面（API）及資料影響。共通需求定案或改動時，更新主單概述。
+- 交付成果可獨立驗收，且需要獨立指派、排程或驗收時，才考慮按成果拆子單。子單須獲授權，以 `parent_issue_id` 掛既有主單。資料表、關聯與結構異動的詳情只記一次。有資料交付子單時更新該子單概述，其餘情況寫主單。
 
 ## 資訊與寫入
 

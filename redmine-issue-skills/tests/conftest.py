@@ -1,10 +1,12 @@
 """測試共用：把 references/ 底下的六份骨架讀進來。"""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
-#: references/ 的根目錄。測試檔在 tests/ 底下，往上一層就是本子專案的根。
-REFERENCES = Path(__file__).resolve().parents[1] / "references"
+# 兩個客戶端都分發這份技能；相容副本另由 test_canonical_sync 驗證。
+SKILL_ROOT = Path(__file__).resolve().parents[2] / "skills" / "redmine-issue-writing"
+REFERENCES = SKILL_ROOT / "references"
 
 #: (kind, stage) → 相對於 references/ 的路徑。
 #: 這份對照表與 SKILL.md 的落點對照表是同一份事實的兩種寫法，兩者的一致性
@@ -19,21 +21,12 @@ GUIDE_PATHS: dict[tuple[str, str | None], str] = {
 }
 
 
-def guide(kind: str, stage: str | None = None) -> str:
-    """讀出指定單別／階段的骨架全文。
-
-    參數:
-        kind: 單別，bug／change／feature。
-        stage: 撰寫階段。bug 必填（report／diagnose）；change 與 feature 省略時
-            取概述骨架，給 assess 取評估模板（change 的落點是註記，feature 的落點
-            是 DB 子單的概述）。
-    回傳:
-        骨架的 Markdown 全文。
-    """
+def guide(kind: str, stage: str | None = None, *, with_details: bool = True) -> str:
+    """讀分發骨架；需要展開說明時，只跟隨骨架實際引用的同目錄 details。"""
     path = REFERENCES / GUIDE_PATHS[(kind, stage)]
     text = path.read_text(encoding="utf-8")
-    # Content contracts cover both the concise entry and its on-demand details.
-    details = path.with_name(path.stem + "-details.md")
-    if details.is_file():
-        text += "\n" + details.read_text(encoding="utf-8")
+    if with_details:
+        links = re.findall(r"(?:`|\]\()([\w-]+-details\.md)(?:`|\))", text)
+        for name in dict.fromkeys(links):
+            text += "\n" + path.with_name(name).read_text(encoding="utf-8")
     return text

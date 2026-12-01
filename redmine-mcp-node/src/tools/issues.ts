@@ -3,7 +3,7 @@ import { formatIssueDetail, formatIssueRow } from '../issue-formatting.js';
 import { attachUploads, issuePayload, uncheckedFields, verifyPayload, warningFor } from '../issue-writes.js';
 import { journalSnapshots } from '../journal-snapshots.js';
 import { clampLimit, fanOut, redactSiteSecret, requestJson, requestObject, type SiteRegistry } from '../sites.js';
-import { contracts } from '../tool-contracts.js';
+import { contracts, featureDataLocation } from '../tool-contracts.js';
 import { ToolError, type ToolRegistry } from '../tool-registry.js';
 import { TransportError } from '../transport.js';
 
@@ -18,8 +18,8 @@ const createNextStep =
   '沒有查得到的事實就不要追加註記。' +
   '驗收標準與待確認在取得更新授權後以 update_issue ' +
   '補進概述對應的章節，不寫進註記。' +
-  'kind=feature 沒有註記落點：概述是活文件，查到的事實與後續的需求修正一律以 ' +
-  'update_issue 回頭改寫概述，資料表與關聯（stage=assess）寫進 DB 子單的概述。';
+  '新需求（kind=feature）的評估結果與後續修正以 update_issue 更新概述。' +
+  featureDataLocation + '另建子單須明確授權。';
 
 export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeoutMs?: number): void {
   const snapshots = journalSnapshots(sites);

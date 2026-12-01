@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from tests.conftest import GUIDE_PATHS, guide
@@ -86,37 +88,22 @@ def test_概述骨架不含已移到註記的章節(kind: str, removed: tuple[st
     assert "assess" in text
 
 
-def test_新需求概述承載評估章節且維持最新():
-    # 新需求與調整單相反：評估內容留在概述，隨每次修改更新成最新狀態。少了這些
-    # 章節，查到的相依與排除事項就無處可寫，只會散回註記裡。
-    text = guide("feature")
-
-    for marker in ("## 影響範圍與相依", "## 結構異動", "## 不在範圍內", "## 待確認"):
-        assert marker in text, f"新需求的概述骨架缺少 {marker.strip()}"
-    # 「活文件」這條規則是這次改動的核心；掉了就會有人繼續用註記堆過程資訊。
-    assert "## 概述是活文件" in text, "新需求的概述骨架未說明概述要更新成最新狀態"
-    assert "回頭更新概述" in text, "新需求的概述骨架未要求異動時回頭更新概述"
+def test_新需求概述承載可驗收的需求及已知邊界():
+    text = guide("feature", with_details=False)
+    for heading in ("背景與目的", "需求內容", "驗收標準"):
+        assert f"## {heading}" in text
+    for topic in ("相依", "不在範圍", "待確認"):
+        assert topic in text
+    assert re.search(r"更新[^。\n]*概述|概述[^。\n]*更新", text)
 
 
-def test_新需求的資料表兩章落在_DB_子單的概述():
-    # DB 這一層已經有自己的子單，資料表的事全部落在那張單上。這份模板原本說它是
-    # 「註記」，與拆子單那節同一份內容有兩個落點——兩處遲早不同步，而讀的人不知道
-    # 哪一份算數。需求面的異動仍然回母單概述，不寫成註記。
-    text = guide("feature", "assess")
-
-    for marker in ("## 涉及的資料表", "## 資料表關聯"):
-        assert marker in text, f"新需求的資料表模板缺少 {marker.strip()}"
-    assert "DB 子單的概述" in text, "新需求的資料表模板未把落點指到 DB 子單的概述"
-    assert "新增註記" not in text, "新需求的資料表模板仍把落點寫成註記"
-    for banned in (
-        "\n## 結構異動\n",
-        "## 影響範圍與相依",
-        "## 不在範圍內",
-        "## 待確認",
-        "## 補充驗收標準",
-    ):
-        assert banned not in text, f"新需求的註記模板不該再有 {banned.strip()}"
-    assert "更新概述" in text, "新需求的註記模板未指出需求面異動要回頭更新概述"
+def test_新需求資料評估跟隨負責交付的單():
+    text = guide("feature", "assess", with_details=False)
+    for heading in ("涉及的資料表", "資料表關聯"):
+        assert f"## {heading}" in text
+    assert re.search(r"(?:資料|評估|查證)[^。；\n]*(?:主單|母單)概述", text)
+    assert re.search(r"(?:若|已|拆)[^。\n]*子單[^。\n]*概述", text)
+    assert re.search(r"(?:主單|母單)[^。；\n]*(?:只|僅)[^。；\n]*單號", text)
 
 
 def test_回報骨架不含改由優先權承載的章節():
@@ -253,78 +240,57 @@ def test_評估模板指出回寫概述的落點():
         assert expected in text, f"{kind} 的評估模板缺少〈{expected.strip('# ')}〉"
 
 
-def test_新需求概述要求新功能開發拆成三張子單():
-    # 新功能開發若只開一張單，UI、API、DB 三層的工作會混在同一份驗收裡，誰做完了
-    # 沒人分得出來。骨架必須明講：母單之外一律再開 UI／API／DB 三張子單。
-    text = guide("feature")
-
-    assert "## 新功能開發要拆子單" in text, "新需求的概述骨架未要求拆成子單"
-    for layer in ("（UI）", "（API）", "（DB）"):
-        assert layer in text, f"子單拆分那節缺少 {layer} 的主題格式"
-    # 三張是下限而非上限——工作量大時還能再往下拆，但不能少於三張。
-    assert "三張是下限" in text, "未說明三張子單是下限、可再往下拆"
-    # 某一層這次不動時仍要開單，否則單數會浮動，回頭盤點時分不出「不用做」與「忘了開」。
-    assert "本次不動" in text, "未交代某一層這次不動時該怎麼寫那張子單"
-    # 措辭要載體中立：只裝 skill 的人是在 Redmine 網頁上填「父任務」欄位。
-    assert "父任務" in text, "未交代子單要以父任務欄位掛在母單底下"
-    assert "parent_issue_id" not in text, "骨架不該點名只有 MCP 才有的參數名"
+def test_新需求在核心骨架即可決定是否拆單():
+    text = guide("feature", with_details=False)
+    assert re.search(r"(?:預設|通常|原則上|先)[^。\n]*(?:一張|單張)", text)
+    split_rule = next(line for line in text.splitlines() if "指派" in line and "排程" in line)
+    assert re.search(r"(?:獨立|分別|單獨).{0,8}驗收", split_rule)
+    assert "交付" in split_rule and "子單" in split_rule
+    for impact in (r"UI|畫面", r"API|介面", r"DB|資料"):
+        assert re.search(impact, text)
+    assert "](assess.md)" in text
+    assert "](feature-details.md)" in text
 
 
-def test_新需求母單不重述各層細節():
-    # 母單與子單各寫一份細節就會有兩處要同步，而驗收的人不知道哪一份算數。
-    # 母單留需求全貌與跨層驗收，各層細節只在該層子單。
-    text = guide("feature")
-
-    assert "跨層" in text, "未說明母單的驗收標準只留跨層條目"
-    # 〈結構異動〉是 DB 那一層的細節。母單留一份、DB 子單再留一份，兩處遲早不同步。
-    assert "〈結構異動〉整段移到 DB 子單" in text, "未說明結構異動要整段移到 DB 子單"
-
-
-def test_DB_子單要求純文字資料表關聯圖():
-    # 關聯只有條列時，讀的人要在腦裡拼出整張圖；但圖本身不精確，欄位對欄位仍得靠
-    # 條列。兩者並存，且圖用純文字畫——不能假設 Redmine 裝了會算圖的外掛。
-    text = guide("feature")
-
-    assert "關聯圖" in text, "DB 子單未要求畫資料表關聯圖"
-    assert "不可只有圖" in text, "未說明關聯圖不取代欄位對欄位的條列"
-    assert "mermaid" not in text, "關聯圖不可依賴 Redmine 外掛才畫得出來"
+def test_按需展開的範例沒有要求固定子單數():
+    entry = guide("feature", with_details=False)
+    text = guide("feature").removeprefix(entry)
+    assert re.search(r"一張(?:主)?單|單張", text)
+    assert re.search(r"交付成果|獨立驗收", text) and "子單" in text
+    for legacy in ("三張是下限", "一律再開三張子單", "三張都要開", "不動的層照開",
+                   "不動的那一層仍開了子單"):
+        assert legacy not in text
 
 
-def test_DB_子單以中文敘述描述結構而不貼_SQL():
-    # 兩個後果：SQL 條件式對 PM 與需求方是雜訊；而部分站台的 WAF 會把 SQL 樣式當成
-    # 注入攻擊攔掉，被攔時 Redmine 沒收到請求、工具只回一句 Error executing tool，
-    # 看不到 403 也看不到原因。規則只寫在骨架文字裡，日後有人重寫那節把它刪掉不會
-    # 有任何東西報錯——這條測試就是那個報錯的東西。
-    text = guide("feature")
-
-    assert "不要貼 SQL" in text, "DB 子單那節未要求改用中文敘述描述結構"
-    assert "WAF" in text, "未說明部分站台的 WAF 會攔 SQL 樣式"
-    # 對照表是這條規則唯一可照做的部分；只留一句「不要貼 SQL」，寫的人不知道改成什麼。
-    for pattern in ("ALTER TABLE", "sp_addextendedproperty", "identity(1,1)"):
-        assert pattern in text, f"改寫對照表缺少 {pattern} 這一列"
-    # 反引號欄位名與 Markdown 表格照常使用；不講會被讀成整篇不准出現程式字樣。
-    assert "都不受影響" in text, "未說明反引號欄位名與 Markdown 表格不受影響"
-    assert "沒有 SQL 條件式" in text, "自我檢查沒有這一條"
+def test_拆單後主單和子單分別保留驗收標準():
+    text = guide("feature", with_details=False)
+    assert re.search(r"[主母]單[^。\n]*(?:端到端|跨層|完整流程)[^。\n]*驗收", text)
+    assert re.search(r"子單[^。\n]*(?:自己的|各自|工作範圍)[^。\n]*驗收", text)
 
 
-def test_新需求資料表兩章不禁止關聯圖但條列仍是權威():
-    # 原本「不要只畫一張看不懂的圖」會被讀成不准畫圖，與 DB 子單要求關聯圖相衝突。
-    # 允許畫，但欄位對欄位的條列仍然是權威那一份。
+def test_資料設計以中文說明而不貼_SQL():
     text = guide("feature", "assess")
+    for topic in ("中文", "SQL", "DDL", "WAF"):
+        assert topic in text
+    assert re.search(r"(?:不|避免)[^。\n]*(?:SQL|DDL)", text)
+    for token in ("ALTER TABLE", "sp_addextendedproperty", "identity(1,1)"):
+        assert any(token in line and re.search(r"[\u4e00-\u9fff]", line) for line in text.splitlines())
 
-    assert "不要只畫一張看不懂的圖" not in text, "資料表模板仍在禁止畫圖，與 DB 子單的要求相衝突"
-    assert "條列" in text, "資料表模板未要求以條列寫出欄位對欄位的關聯"
+
+def test_純文字關聯圖保留欄位對應與方向():
+    text = guide("feature", "assess")
+    for topic in ("純文字", "關聯圖", "欄位對欄位"):
+        assert topic in text
+    assert re.search(r"條列|表格", text) and re.search(r"一對多|1\s*對多", text)
+    assert re.search(r"`\w+\.\w+`[^\n]*`\w+\.\w+`", text)
 
 
-def test_結構異動以表格逐欄位列出並帶中文說明():
-    # 條列寫欄位時，型別、可否為空、預設值、說明四件事的順序每個人各寫一套，漏一項
-    # 也看不出來。改成固定欄數的表格，缺格就是空白，一眼就發現。中文說明是給非 IT
-    # 讀者與日後接手的人看的：欄位名看不出它裝什麼。
-    text = guide("feature")
-
-    header = "| 欄位 | 型別 | 可否為空 | 預設值 | 中文說明 |"
-    assert header in text, "結構異動未改成逐欄位的表格"
-    assert text.count(header) >= 2, "表格只出現一次：骨架與展開說明的範例應各有一份"
-    assert "中文說明" in text, "表格未要求填中文欄位說明"
-    # 既有資料怎麼補不是欄位層級的事實，仍要在表格外寫一句。
-    assert "既有資料怎麼處理一定要寫" in text, "改成表格後漏掉既有資料的處理"
+def test_結構異動含可讀欄位表與既有資料處理():
+    text = guide("feature", "assess")
+    columns = ("欄位", "型別", "可否為空", "預設值", "中文說明")
+    assert any(
+        line.startswith("|") and all(column in line for column in columns)
+        for line in text.splitlines()
+    )
+    assert "既有資料" in text
+    assert re.search(r"回填|資料轉換|保留", text)

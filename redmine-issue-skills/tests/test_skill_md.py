@@ -2,15 +2,14 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 
 import pytest
 
-from tests.conftest import GUIDE_PATHS, REFERENCES
+from tests.conftest import GUIDE_PATHS, REFERENCES, SKILL_ROOT
 
 #: skill 的路由指示檔。
-SKILL_MD = Path(__file__).resolve().parents[1] / "SKILL.md"
-PLUGIN_ROOT = SKILL_MD.parents[1]
+SKILL_MD = SKILL_ROOT / "SKILL.md"
+PLUGIN_ROOT = SKILL_ROOT.parents[1]
 CONSISTENCY_SKILL_MD = PLUGIN_ROOT / "skills" / "issue-code-consistency-check" / "SKILL.md"
 CONSISTENCY_REPORT = PLUGIN_ROOT / "skills" / "issue-code-consistency-check" / "references" / "report-example.md"
 BDD_NOTE = PLUGIN_ROOT / "skills" / "redmine-issue-writing" / "references" / "bdd-verification-note.md"
@@ -61,7 +60,7 @@ def test_description_含口語觸發詞():
 def test_SKILL_MD_提到的每個路徑都存在():
     # 文字指路寫錯不會有 KeyError，只會讓模型讀不到檔案而默默瞎寫。
     text = SKILL_MD.read_text(encoding="utf-8")
-    mentioned = set(re.findall(r"references/([\w/]+\.md)", text))
+    mentioned = set(re.findall(r"references/([\w/-]+\.md)", text))
 
     assert mentioned, "SKILL.md 沒有提到任何 references/ 路徑"
     for rel in sorted(mentioned):
@@ -102,25 +101,19 @@ def test_明講沒有上傳能力():
     assert "需手動附檔" in text and "未完成上傳不宣稱完成" in text
 
 
-def test_指出新功能開發要拆子單並指路到骨架():
-    # 規則本體只寫在 feature.md 一處；SKILL.md 負責讓模型在判單別的當下就知道
-    # 「這件事要拆單」，並知道去哪裡讀怎麼拆。少了這一行，拆單規則不會被讀到。
+def test_建子單使用_Redmine_父任務欄位():
     text = SKILL_MD.read_text(encoding="utf-8")
-
-    assert "子單" in text, "SKILL.md 未提到新功能開發要拆子單"
-    for layer in ("UI", "API", "DB"):
-        assert layer in text, f"SKILL.md 的拆單指路缺少 {layer}"
-    assert "references/feature_request/feature.md" in text, "SKILL.md 未指路到拆單規則所在的骨架"
+    link_rule = next(line for line in text.splitlines() if "parent_issue_id" in line)
+    assert "子單" in link_rule and re.search(r"[主母]單|父任務", link_rule)
+    assert any("子單" in line and "授權" in line for line in text.splitlines())
 
 
-def test_落點交代新需求沒有註記落點():
-    # 新需求的每一種內容都有概述可去：需求面回母單，資料表與結構異動進 DB 子單。
-    # 只要落點表把 feature+assess 寫成「新增註記」，模型就會把反覆修正堆成一則
-    # 又一則註記，而概述停在第一版——這件事漏了不會有任何東西報錯。
+def test_路由表把資料評估導向負責交付的單的概述():
     text = SKILL_MD.read_text(encoding="utf-8")
-
-    assert "母單 description，不堆註記" in text
-    assert "DB 子單的概述" in text, "SKILL.md 未指出資料表與關聯要寫進 DB 子單的概述"
+    row = next(line for line in text.splitlines() if "| `feature+assess`" in line)
+    assert "references/feature_request/assess.md" in row
+    assert "概述" in row and re.search(r"[主母]單", row)
+    assert re.search(r"承辦|負責|子單", row)
 
 
 def test_一致性查核支援動態_skill_選擇與放行閘門():

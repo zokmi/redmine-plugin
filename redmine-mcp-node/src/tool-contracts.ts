@@ -1,6 +1,8 @@
 import { boolean, defaulted, dictionary, integer, list, nullable, readSite, string, writeSite, READ_ONLY, WRITE } from './tool-registry.js';
 
-// Keep the descriptions, defaults, and constraints aligned with the v0.17.4 tools/list contract.
+export const featureDataLocation = '資料表與關聯寫在資料工作的承辦單概述，未拆則寫在需求主單概述。';
+
+// The tools/list contract test covers both the captured legacy schema and its intentional revisions.
 export const contracts = {
   list_projects: {
     name: 'list_projects',
@@ -112,15 +114,14 @@ export const contracts = {
       due_date: string('預計完成日，格式 YYYY-MM-DD（必填）。由開單者決定，不知道就先問，不可自行推定。'),
       description: string('內文，Markdown 格式（必填），對應 Redmine 畫面上的「概述」欄位。至少 10 字，不接受 textile 標題語法；' +
         '請先取得該單別的骨架（redmine-issue-writing skill，或 ~/.redmine-issue-guides/SKILL.md），並把骨架整份填在這個欄位，不要拆散到自訂欄位。' +
-        '本欄位是給非 IT 人員看的；' +
-        '有 stage 後段的內容都不寫這裡——臭蟲單的診斷（stage=diagnose）與調整單的評估（stage=assess）經授權發布時使用 add_issue_note；' +
-        '新需求單沒有註記落點，見指示詞。'),
+        '本欄位是給非 IT 人員看的。臭蟲單的診斷（stage=diagnose）與調整單的評估（stage=assess）經授權發布時使用 add_issue_note。' +
+        '新需求的評估內容寫入概述。'),
       site: writeSite,
       tracker_id: nullable(integer('追蹤標籤 id：名稱（臭蟲／調整／新需求）先用 list_trackers 換成該站的 id，不可沿用別站的。')),
       status_id: nullable(integer('狀態 id，可先用 list_issue_statuses 查詢。')),
       priority_id: nullable(integer('優先權 id，可先用 list_priorities 查詢。')),
       assigned_to_id: nullable(integer('負責人 user id。')),
-      parent_issue_id: nullable(integer('父單編號。新功能開發的 UI／API／DB 子單以此指向母單。')),
+      parent_issue_id: nullable(integer('父單編號。新需求預設一張。成果可獨立交付且需分開追蹤時，經使用者明確授權才建子單並填主單編號。')),
       start_date: nullable(string('開始日期，格式 YYYY-MM-DD。')),
       custom_fields: nullable(dictionary('自訂欄位，key 為欄位 id 字串、value 為欄位值。' +
         '欄位 id 可從 get_issue 回傳的 custom_fields[名稱].id 取得，不需管理員權限；' +
@@ -140,7 +141,7 @@ export const contracts = {
       description: nullable(string('內文，對應 Redmine 畫面上的「概述」欄位，未提供則不異動。改寫內文時請依該單別的概述骨架（bug 用 stage=report；' +
         'change／feature 省略 stage）整份填入這個欄位。' +
         'bug 的 stage=diagnose 診斷內容、change 的 stage=assess 評估內容經授權發布時使用 add_issue_note；' +
-        'feature 相反，需求後續的修正與查到的事實一律回頭改寫這個欄位（資料表與關聯改寫 DB 子單的這個欄位）。')),
+        '新需求後續的修正與查到的事實寫入概述。' + featureDataLocation)),
       tracker_id: nullable(integer('追蹤標籤 id，可先用 list_trackers 查詢。')),
       status_id: nullable(integer('狀態 id，可先用 list_issue_statuses 查詢。')),
       priority_id: nullable(integer('優先權 id，可先用 list_priorities 查詢。')),
@@ -164,7 +165,7 @@ export const contracts = {
       issue_id: integer('issue 編號。'),
       notes: string('註解內容，不可空白。依工單實作、除錯或測試時，只有使用者授權回覆才追加註記，內容只列實際驗證結果與未驗證項目。預期結果與驗收標準以工單概述為準。' +
         '問題摘要、根因與實作細節留在開發報告。使用者另有授權發布診斷（stage=diagnose）或評估（stage=assess）時，依對應格式撰寫。' +
-        '新需求單（kind=feature）沒有註記落點：資料表與關聯寫進 DB 子單的概述，其餘評估內容與後續的需求修正改用 update_issue 改寫概述。'),
+        '新需求的評估內容與後續修正以 update_issue 更新概述。' + featureDataLocation),
       site: writeSite,
       private_notes: defaulted(boolean('設為 true 時建立私有註解，僅特定角色可見。'), false),
       uploads: nullable(list(dictionary('', string()), '要隨註解附加的檔案，每筆為 {token, filename, content_type, description}，token 需先用 upload_attachment 取得。')),

@@ -67,11 +67,11 @@ function withoutSchemaTitles(value) {
     .map(([key, field]) => [key, withoutSchemaTitles(field)]));
 }
 
-test('MCP tools/list matches all sixteen migrated v0.17.4 tool contracts', async (t) => {
+test('MCP tools/list preserves the sixteen migrated contracts with the current journal inputs and feature guidance', async (t) => {
   const closed = [];
   const client = await connect(t, ['north', 'south'], () => assert.fail('Unexpected network request'), { closed });
   const { tools } = await client.listTools();
-  const expected = fixture.tools;
+  const expected = withoutSchemaTitles(fixture.tools);
   assert.deepEqual(tools.map((tool) => tool.name), expected.map((tool) => tool.name));
   // Check the additional optional inputs separately from the captured fixture.
   const current = withoutSchemaTitles(tools);
@@ -85,9 +85,31 @@ test('MCP tools/list matches all sixteen migrated v0.17.4 tool contracts', async
   assert.match(schema.properties.journals_only.description, /include.*journals/);
   delete schema.properties.journals_only;
   delete schema.properties.journals_snapshot;
-  assert.deepEqual(current, withoutSchemaTitles(expected));
+  // Update just the changed text in the expected contracts. All remaining
+  // wording, field types, defaults and constraints still match the capture.
+  const location = '資料表與關聯寫在資料工作的承辦單概述，未拆則寫在需求主單概述。';
+  const create = expected.find(({ name }) => name === 'create_issue');
+  const update = expected.find(({ name }) => name === 'update_issue');
+  const note = expected.find(({ name }) => name === 'add_issue_note');
+  const createFields = create.inputSchema.properties;
+  createFields.parent_issue_id.description = '父單編號。新需求預設一張。成果可獨立交付且需分開追蹤時，經使用者明確授權才建子單並填主單編號。';
+  createFields.description.description = createFields.description.description
+    .replace('本欄位是給非 IT 人員看的；有 stage 後段的內容都不寫這裡——', '本欄位是給非 IT 人員看的。')
+    .replace('add_issue_note；新需求單沒有註記落點，見指示詞。', 'add_issue_note。新需求的評估內容寫入概述。');
+  const updateField = update.inputSchema.properties.description;
+  updateField.description = updateField.description.replace(
+    'feature 相反，需求後續的修正與查到的事實一律回頭改寫這個欄位（資料表與關聯改寫 DB 子單的這個欄位）。',
+    '新需求後續的修正與查到的事實寫入概述。' + location,
+  );
+  const notes = note.inputSchema.properties.notes;
+  notes.description = notes.description.replace(
+    '新需求單（kind=feature）沒有註記落點：資料表與關聯寫進 DB 子單的概述，其餘評估內容與後續的需求修正改用 update_issue 改寫概述。',
+    '新需求的評估內容與後續修正以 update_issue 更新概述。' + location,
+  );
+  assert.deepEqual(current, expected);
   assert.deepEqual(client.getServerVersion(), { name: 'redmine', version });
   assert.match(client.getInstructions(), /已設定多個站台：north、south/);
+  assert.match(client.getInstructions(), /redmine-issue-writing/);
   assert.deepEqual(await call(client, 'list_sites'), { configured_sites: [
     { name: 'north', url: 'https://north.invalid/redmine', description: null },
     { name: 'south', url: 'https://south.invalid/redmine', description: null },
@@ -387,6 +409,25 @@ test('issue writes preserve validation and payload', async (t) => {
   assert.equal(calls[4].body.issue.notes, '見 `x.png`。\n\n![](x.png)');
   assert.equal(calls[4].body.issue.private_notes, true);
   assert.deepEqual(note, { site: 'north', issue_id: 11, note_added: true, uploads: 3 });
+});
+
+test('issue creation sends one request per requested issue and links an optional child with parent_issue_id', async (t) => {
+  const bodies = [];
+  const client = await connect(t, ['north'], (_site, method, path, { body }) => {
+    assert.equal(method, 'POST');
+    assert.equal(path, '/issues.json');
+    bodies.push(body.issue);
+    return ok({ issue: { id: bodies.length, ...body.issue } });
+  });
+  const main = await call(client, 'create_issue', { ...baselineIssue, assigned_to_id: 9 });
+  assert.equal(bodies.length, 1);
+  assert.ok(!Object.hasOwn(bodies[0], 'parent_issue_id'));
+  assert.match(main.next_step, /新需求（kind=feature）的評估結果與後續修正以 update_issue 更新概述/);
+  assert.match(main.next_step, /資料表與關聯寫在資料工作的承辦單概述，未拆則寫在需求主單概述/);
+  assert.match(main.next_step, /另建子單須明確授權/);
+  await call(client, 'create_issue', { ...baselineIssue, assigned_to_id: 9, parent_issue_id: main.id });
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[1].parent_issue_id, main.id);
 });
 
 test('issue creation assigns the current user of the selected site by default', async (t) => {
