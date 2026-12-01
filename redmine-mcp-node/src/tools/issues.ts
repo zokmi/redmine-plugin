@@ -1,9 +1,10 @@
 import { isObject, neutralizeUntrustedMarkers, object, paginated, records, wrapUntrusted, type JsonObject } from '../formatting.js';
 import { formatIssueDetail, formatIssueRow } from '../issue-formatting.js';
+import { formatIssueSection } from '../issue-section.js';
 import { attachUploads, issuePayload, uncheckedFields, verifyPayload, warningFor } from '../issue-writes.js';
 import { journalSnapshots } from '../journal-snapshots.js';
 import { clampLimit, fanOut, redactSiteSecret, requestJson, requestObject, type SiteRegistry } from '../sites.js';
-import { contracts, featureDataLocation } from '../tool-contracts.js';
+import { contracts, defaultJournalLimit, featureDataLocation } from '../tool-contracts.js';
 import { ToolError, type ToolRegistry } from '../tool-registry.js';
 import { TransportError } from '../transport.js';
 
@@ -52,7 +53,15 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     };
   });
 
-  tools.register(contracts.get_issue, async ({ issue_id, site, include, journals_snapshot: token, ...options }, signal) => {
+  tools.register(contracts.get_issue, async ({ issue_id, site, include, description_section, journals_snapshot: token, ...options }, signal) => {
+    const section = description_section?.trim();
+    if (description_section != null) {
+      if (!section || /[\r\n]/.test(description_section)) throw new ToolError('description_section 須為單行非空白標題');
+      if (include?.length || options.summary || options.journals_only || token !== null ||
+          options.journals_offset !== 0 || options.journals_limit !== defaultJournalLimit) {
+        throw new ToolError('description_section 不可併用 summary、include 或歷程分頁');
+      }
+    }
     const invalid = (include ?? []).filter((name) => !ALLOWED_INCLUDES.includes(name)).map(neutralizeUntrustedMarkers);
     if (invalid.length) {
       throw new ToolError(`不支援的 include 值：${invalid.join(', ')}；可用值為 ${ALLOWED_INCLUDES.join(', ')}`);
@@ -70,6 +79,7 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
         if (!isObject(raw.issue)) throw new Error('Invalid issue response');
         return raw.issue;
       };
+      if (section) return formatIssueSection(await load(), section);
       const format = (issue: JsonObject) => formatIssueDetail(issue, options);
       if (token === null && !include?.includes('journals')) return format(await load());
       return snapshots.page({ site: target, issueId: issue_id, includes }, token, signal, load, format);

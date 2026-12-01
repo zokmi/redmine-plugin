@@ -7,6 +7,7 @@ const options = Object.fromEntries(
     .map((name) => [name, { type: 'string' }]),
 );
 options['with-diff'] = { type: 'boolean' };
+options['scoped-file-stats'] = { type: 'boolean' };
 options.overview = { type: 'boolean' };
 options.pretty = { type: 'boolean' };
 options.help = { type: 'boolean', short: 'h' };
@@ -64,12 +65,16 @@ function fileChanges(block) {
   }));
 }
 
-function listCommits(repo, revisions, limit, { input, verifyHeaders = false } = {}) {
-  const format = '\x1e' + ['%H', '%h', '%an', '%ad', '%s', '%b'].join('\x1f') + '\x1e';
-  const bytes = git(repo, ['log', '--no-merges', '--pretty=format:' + format, '--date=short',
-    '--raw', '--numstat', '-M', ...(limit ? ['-n' + limit] : []), ...revisions], false, input);
+function readCommitLog(repo, revisions, limit, { input, verifyHeaders = false, rangeHeaders = false } = {}) {
+  const fields = ['%H', '%h', '%an', '%ad', '%s', '%b'];
+  if (rangeHeaders) fields.push('%P');
+  const format = '\x1e' + fields.join('\x1f') + '\x1e';
+  const bytes = git(repo, ['log', ...(rangeHeaders ? ['--no-patch'] : ['--no-merges']), '--pretty=format:' + format, '--date=short',
+    ...(rangeHeaders ? [] : ['--raw', '--numstat', '-M']), ...(limit ? ['-n' + limit] : []), ...revisions], false, input);
   const commits = [];
+  let merges = 0;
   let start = bytes.indexOf(0x1e);
+  if (rangeHeaders && bytes.length && start !== 0) return null;
   while (start !== -1) {
     const separator = bytes.indexOf(0x1e, start + 1);
     if (separator < 0) {
@@ -77,18 +82,28 @@ function listCommits(repo, revisions, limit, { input, verifyHeaders = false } = 
       break;
     }
     const next = bytes.indexOf(0x1e, separator + 1);
+    const changes = bytes.subarray(separator + 1, next < 0 ? bytes.length : next);
     const header = decode(bytes.subarray(start + 1, separator)).split('\x1f');
     // Control bytes in old messages can collide with the output delimiters.
     // Only the original per-query parser can reproduce those results verbatim.
-    if (verifyHeaders && (header.length !== 6 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(header[0]))) return null;
-    if (header.length >= 6) {
+    if (verifyHeaders && (header.length !== fields.length || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(header[0]))) return null;
+    // Signatures and other extra output can also affect the original merge count.
+    if (rangeHeaders && changes.some(byte => byte !== 10 && byte !== 13)) return null;
+    if (rangeHeaders && header[6].includes(' ')) {
+      merges++;
+    } else if (header.length >= 6) {
       const [full_hash, hash, author, date, subject, body] = header;
-      commits.push({ hash, full_hash, author, date, subject, body: body.trim(), issues: issuesIn(subject, body),
-        files: fileChanges(decode(bytes.subarray(separator + 1, next < 0 ? bytes.length : next))) });
+      const issues = issuesIn(subject, body);
+      commits.push(rangeHeaders ? { hash, full_hash, issues } :
+        { hash, full_hash, author, date, subject, body: body.trim(), issues, files: fileChanges(decode(changes)) });
     }
     start = next;
   }
-  return commits;
+  return { commits, merges };
+}
+
+function listCommits(repo, revisions, limit, options) {
+  return readCommitLog(repo, revisions, limit, options)?.commits ?? null;
 }
 
 function searchSeparately(repo, ids, limit) {
@@ -235,16 +250,59 @@ function explicitCommits(repo, refs, withDiff) {
   });
 }
 
+function scopedRange(repo, range, wanted) {
+  // On argv Git diagnoses names shared with worktree files. Also pass the
+  // revision on stdin so a path-only argument cannot select partial commits.
+  let summary;
+  try {
+    summary = readCommitLog(repo, ['--stdin', range], undefined, {
+      input: range + '\n', verifyHeaders: true, rangeHeaders: true,
+    });
+  } catch { return null; }
+  if (!summary) return null;
+  const ids = new Set(wanted);
+  const needed = [];
+  for (const [index, c] of summary.commits.entries()) {
+    if (!c.issues.length || c.issues.some(id => ids.has(id))) needed.push(index);
+  }
+  if (!needed.length) return summary;
+  // This first walk already counted every merge. For a dense selection keep
+  // Git's original range walk instead of sending a large list of object ids.
+  if (needed.length * 2 >= summary.commits.length) {
+    const commits = listCommits(repo, [range]);
+    if (commits.length !== summary.commits.length || commits.some((c, i) => c.full_hash !== summary.commits[i].full_hash)) return null;
+    return { commits, merges: summary.merges };
+  }
+  let details;
+  try {
+    details = listCommits(repo, ['--no-walk=unsorted', '--stdin'], undefined, {
+      input: needed.map(i => summary.commits[i].full_hash).join('\n') + '\n', verifyHeaders: true,
+    });
+  } catch { return null; }
+  if (details?.length !== needed.length || details.some((c, i) => c.full_hash !== summary.commits[needed[i]].full_hash)) return null;
+  details.forEach((c, i) => { summary.commits[needed[i]] = c; });
+  return summary;
+}
+
 async function resolve(repo, args, wanted, limit) {
   if (args.commits) {
     const refs = csv(args.commits);
     return { commits: explicitCommits(repo, refs, args['with-diff']), mode: 'commits', spec: refs.join(','), merges: 0 };
   }
   if (args.range) {
-    const commits = listCommits(repo, [args.range], limit);
-    const merges = splitLines(decode(git(repo, ['log', '--merges', '--pretty=format:%h', args.range], true)))
-      .filter((line) => line.trim()).length;
-    return { commits, merges, mode: wanted.length ? 'range+issues' : 'range',
+    // Capped walks can finish before most range headers are read. Git also
+    // owns the meaning of options and other nonliteral revision expressions.
+    let range;
+    if (args['scoped-file-stats'] && !limit && /^[\p{L}\p{N}_./~^][\p{L}\p{N}_./~^-]*$/u.test(args.range)) {
+      range = scopedRange(repo, args.range, wanted);
+    }
+    if (!range) {
+      const commits = listCommits(repo, [args.range], limit);
+      const merges = splitLines(decode(git(repo, ['log', '--merges', '--pretty=format:%h', args.range], true)))
+        .filter((line) => line.trim()).length;
+      range = { commits, merges };
+    }
+    return { ...range, mode: wanted.length ? 'range+issues' : 'range',
       spec: args.range + (wanted.length ? ' 限定單號 ' + wanted.join(',') : '') };
   }
   if (!wanted.length) throw new Error('請至少指定 --range、--issues 或 --commits 其中一種範圍');
@@ -482,11 +540,14 @@ function integer(raw, name, fallback) {
 try {
   const { values: args } = parseArgs({ options });
   if (args.help) {
-    console.log('node collect_issue_changes.mjs [--repo DIR] --range REV|--issues IDS|--commits REFS [--max-commits N] [--overview | --with-diff] [--max-diff-lines N] [--max-total-diff-lines N] [--max-total-diff-chars N] [--pretty]');
+    console.log('node collect_issue_changes.mjs [--repo DIR] --range REV|--issues IDS|--commits REFS [--scoped-file-stats] [--max-commits N] [--overview | --with-diff] [--max-diff-lines N] [--max-total-diff-lines N] [--max-total-diff-chars N] [--pretty]');
   } else {
     if (args.overview && args['with-diff']) throw new Error('--overview 與 --with-diff 請擇一使用');
     const repo = args.repo ?? '.';
     const wanted = csv(args.issues).map((id) => id.replace(/^#+/, ''));
+    if (args['scoped-file-stats'] && (!args.range || !wanted.length || args.commits)) {
+      throw new Error('--scoped-file-stats 需要同時指定 --range 與 --issues');
+    }
     const limits = { lines: integer(args['max-diff-lines'], 'max-diff-lines', 400),
       totalLines: integer(args['max-total-diff-lines'], 'max-total-diff-lines', 1200),
       totalChars: integer(args['max-total-diff-chars'], 'max-total-diff-chars', 48000) };

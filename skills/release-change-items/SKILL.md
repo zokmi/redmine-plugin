@@ -46,13 +46,15 @@ SQL 或設定值。填錯會讓人漏執行、漏檢核，比留白危險得多�
 
 ### 2. 蒐集 git 異動
 
+需 Node.js 22+ 與 Git。`$skill`、`$repo` 填絕對路徑，只帶步驟 1 指定的 `--range`、`--issues` 或兩者。以下適用 Bash，PowerShell 用[對應範例](references/powershell-capture.md)。
+
 ```bash
-node <skill>/scripts/collect_changes.mjs --repo <repo路徑> --range main..HEAD
-node <skill>/scripts/collect_changes.mjs --repo <repo路徑> --issues 4590,4432
+changes=$(mktemp /tmp/release-changes.XXXXXXXX) &&
+  node "$skill/scripts/collect_changes.mjs" --repo "$repo" --range main..release --issues '4590,4432' > "$changes" &&
+  printf '%s\n' "$changes" && cat "$changes" || { unset changes; false; }
 ```
 
-這兩個工具使用 Node.js 22 以上，蒐集異動時需可執行 Git。腳本輸出 JSON，把 commit 依單號分組，
-並把檔案分成 `sql` / `config` / `code` / `doc` / `build` 五桶。
+記下成功時顯示的暫存檔路徑。JSON 依單號分列 `sql` / `config` / `code` / `doc` / `build`。
 
 注意輸出裡的 `未標號` 群組：那是 commit 標題沒帶單號（或只寫 `#0000`）的異動。
 這些程式一樣會進正式環境，**不能省略**——把它們併成一列，Redmine編號欄寫「無單號」，
@@ -83,11 +85,10 @@ node <skill>/scripts/collect_changes.mjs --repo <repo路徑> --issues 4590,4432
 拿到該文件實際存在的 M 編號與功能模組。只能從這裡面挑——寫了清單裡沒有的名稱，
 複檢人員找不到對應編號可以核，這格就白填了。使用者若已指定文件就沿用，不必重查。
 
-**再把異動對應到功能頁：**
+**再把異動對應到功能頁。** 沿用步驟 2 的 repo 與同一份 `$changes`。
 
 ```bash
-node <skill>/scripts/collect_changes.mjs --repo <repo> --range <範圍> > changes.json
-node <skill>/scripts/map_features.mjs --repo <repo> --files-from changes.json
+node "$skill/scripts/map_features.mjs" --repo "$repo" --files-from "$changes"
 ```
 
 輸出的 `routes` 是異動檔案對應到的前台路由（例如 `/report/report9`、`/login`），

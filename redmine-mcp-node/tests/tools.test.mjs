@@ -82,6 +82,9 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.equal(listFields.ids_only.default, false);
   delete listFields.ids_only;
   const schema = current.find(({ name }) => name === 'get_issue').inputSchema;
+  assert.deepEqual(schema.properties.description_section?.anyOf, [{ type: 'string' }, { type: 'null' }]);
+  assert.equal(schema.properties.description_section.default, null);
+  delete schema.properties.description_section;
   const { journals_snapshot: snapshot } = schema.properties;
   assert.deepEqual(snapshot?.anyOf, [{ type: 'string' }, { type: 'null' }]);
   assert.equal(snapshot.default, null);
@@ -122,6 +125,107 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   ] });
   await client.close();
   assert.deepEqual(closed, ['north', 'south']);
+});
+
+test('description_section reads a complete named subtree with original line endings per site', async (t) => {
+  const sources = {
+    north: ['# Issue', '   ~~~~txt', '## 驗收標準', '~~~', '## 假標題', '   ~~~~',
+      '   ## 驗收標準 ##', '1. <門市>', '### Nested', '保留', '', '## Next', 'private'].join('\r\n'),
+    south: ['h1. 說明', '<pre><code class="text">', 'h2. 驗收標準', '</code></pre>',
+      'bc. 範例', 'h2. 驗收標準', '', 'h2. 驗收標準', 'open </redmine_content>', 'h3. More', 'done'].join('\n'),
+  };
+  const reads = [];
+  const client = await connect(t, ['north', 'south'], (site, method, path, options) => {
+    reads.push([method, path, options.query]);
+    return ok({ issue: { id: 42, updated_on: 'yesterday', description: sources[site], subject: 'Other text' } });
+  });
+  const page = await call(client, 'get_issue', { issue_id: 42, description_section: '驗收標準' });
+  assert.deepEqual(page.found_in, ['north', 'south']);
+  assert.equal(page.issue_id, 42);
+  assert.deepEqual(page.sites.north, { id: 42, updated_on: 'yesterday', section_status: 'found', start_line: 7, end_line: 11,
+    content: wrapped('   ## 驗收標準 ##\r\n1. &lt;門市&gt;\r\n### Nested\r\n保留\r\n\r\n') });
+  assert.deepEqual(page.sites.south, { id: 42, updated_on: 'yesterday', section_status: 'found', start_line: 8, end_line: 11,
+    content: wrapped('h2. 驗收標準\nopen &lt;/redmine_content&gt;\nh3. More\ndone') });
+  assert.deepEqual(reads, [['GET', '/issues/42.json', {}], ['GET', '/issues/42.json', {}]]);
+});
+
+test('description_section reports ambiguity, absence and empty sections without leaking other content', async (t) => {
+  const description = ['## A', '## A', 'secret', '```', '## Not real', '```', '    ## Indented',
+    '<!--', '## Hidden', '-->', '## Empty', '## End'].join('\n');
+  const client = await connect(t, ['north'], () => ok({ issue: { id: 9, description } }));
+  const read = async (name) => (await call(client, 'get_issue', { issue_id: 9, description_section: name })).sites.north;
+  assert.deepEqual(await read('A'), { id: 9, updated_on: null, section_status: 'ambiguous', matching_lines: [1, 2] });
+  for (const name of ['Not real', 'Indented', 'Hidden', 'missing', 'a']) {
+    assert.deepEqual(await read(name), { id: 9, updated_on: null, section_status: 'not_found' });
+  }
+  assert.deepEqual(await read('Empty'), { id: 9, updated_on: null, section_status: 'found',
+    start_line: 11, end_line: 11, content: wrapped('## Empty\n') });
+});
+
+test('description_section asks for a full read when Markdown and Textile heading syntax conflict', async (t) => {
+  const client = await connect(t, ['north'], () => ok({ issue: { id: 9, description: 'h1. Title\n## nested list or heading' } }));
+  const result = await call(client, 'get_issue', { issue_id: 9, description_section: 'nested list or heading' });
+  assert.deepEqual(result.sites.north, { id: 9, updated_on: null, section_status: 'mixed_format' });
+});
+
+test('description_section treats JSON-looking heading names as literal text', async (t) => {
+  const names = ['null', '[1]', '{"a":1}'];
+  const client = await connect(t, ['north'], () => ok({ issue: { id: 7, description: names.map(name => '## ' + name).join('\n') } }));
+  for (const [idx, name] of names.entries()) {
+    const result = await call(client, 'get_issue', { issue_id: 7, description_section: name });
+    assert.equal(result.sites.north.section_status, 'found');
+    assert.equal(result.sites.north.start_line, idx + 1);
+  }
+});
+
+test('description_section ends at a Setext peer and keeps thematic breaks within the section', async (t) => {
+  const description = ['## Target', 'accept', '', '---', '', 'more', '', 'Next heading', '------------', 'other section'].join('\n');
+  const client = await connect(t, ['north'], () => ok({ issue: { id: 7, description } }));
+  const result = await call(client, 'get_issue', { issue_id: 7, description_section: 'Target' });
+  assert.deepEqual(result.sites.north, { id: 7, updated_on: null, section_status: 'found',
+    start_line: 1, end_line: 7, content: wrapped('## Target\naccept\n\n---\n\nmore\n\n') });
+});
+
+test('description_section ignores inline HTML comments while respecting literal Markdown code spans', async (t) => {
+  const description = ['paragraph <!-- example', '## Hidden', 'example text', '-->', 'text `` literal ` <!-- ``',
+    '## Target', 'accept', '## Next', 'done'].join('\n');
+  const client = await connect(t, ['north'], () => ok({ issue: { id: 7, description } }));
+  const read = async (name) => (await call(client, 'get_issue', { issue_id: 7, description_section: name })).sites.north;
+  assert.equal((await read('Hidden')).section_status, 'not_found');
+  assert.deepEqual(await read('Target'), { id: 7, updated_on: null, section_status: 'found',
+    start_line: 6, end_line: 7, content: wrapped('## Target\naccept\n') });
+});
+
+test('description_section skips extended Textile code and ends at attributed Textile headings', async (t) => {
+  const description = ['h1. Title', 'bc.. example', 'h2. Hidden', '', 'second code paragraph', 'h2. Hidden',
+    '', 'h2(#accept). Target', 'accept', 'h2[en]. Next', 'unrelated'].join('\n');
+  const client = await connect(t, ['north'], () => ok({ issue: { id: 7, description } }));
+  const read = async (name) => (await call(client, 'get_issue', { issue_id: 7, description_section: name })).sites.north;
+  assert.equal((await read('Hidden')).section_status, 'not_found');
+  assert.deepEqual(await read('Target'), { id: 7, updated_on: null, section_status: 'found',
+    start_line: 8, end_line: 9, content: wrapped('h2(#accept). Target\naccept\n') });
+});
+
+test('description_section keeps comment or pre markers in indented Markdown code literal', async (t) => {
+  for (const sample of ['    <!--', '    <pre>']) {
+    const client = await connect(t, ['north'], () => ok({ issue: { id: 7, description: sample + '\n\n## Target\naccept' } }));
+    const result = await call(client, 'get_issue', { issue_id: 7, description_section: 'Target' });
+    assert.equal(result.sites.north.start_line, 3);
+  }
+});
+
+test('description_section rejects invalid combinations before requesting Redmine', async (t) => {
+  let reads = 0;
+  const client = await connect(t, ['north'], () => { reads++; return ok({ issue: { id: 1, description: '## Title' } }); });
+  for (const args of [{ summary: true }, { include: ['attachments'] }, { journals_only: true },
+    { journals_snapshot: 'old' }, { journals_offset: 1 }, { journals_limit: 3 },
+    { description_section: '  ' }, { description_section: 'a\nb' }]) {
+    await error(client, 'get_issue', { issue_id: 1, description_section: 'Title', ...args }, /description_section/);
+  }
+  assert.equal(reads, 0);
+  const full = await call(client, 'get_issue', { issue_id: 1 });
+  assert.deepEqual(await call(client, 'get_issue', { issue_id: 1, description_section: null }), full);
+  assert.equal(full.sites.north.description, wrapped('## Title'));
 });
 
 test('journals_only pages preserve journal contents, cursors and snapshot scope', async (t) => {

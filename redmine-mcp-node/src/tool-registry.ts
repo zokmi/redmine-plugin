@@ -13,6 +13,7 @@ export class ToolError extends Error {}
 
 interface Field<T> {
   readonly schema: JsonObject;
+  readonly parseJsonStrings?: boolean;
   readonly read: (value: unknown, path: string) => T;
 }
 
@@ -55,9 +56,10 @@ export function boolean(description: string): Field<boolean> {
   };
 }
 
-export function nullable<T>(field: Field<T>): Field<T | null> {
+export function nullable<T>(field: Field<T>, options?: { parseJsonStrings: false }): Field<T | null> {
   const { description, ...schema } = field.schema;
   return {
+    ...options,
     schema: { anyOf: [schema, { type: 'null' }], default: null, description },
     read: (value, path) => value === null || value === undefined ? null : field.read(value, path),
   };
@@ -107,7 +109,7 @@ export interface ToolRegistry {
 
 function preParseValue(value: unknown, field: Field<unknown>): unknown {
   // The Python MCP SDK accepts arrays and objects that desktop clients sent as JSON strings.
-  if (typeof value !== 'string' || field.schema.type === 'string') return value;
+  if (typeof value !== 'string' || field.schema.type === 'string' || field.parseJsonStrings === false) return value;
   const trimmed = value.trim();
   if (trimmed === 'null') return null;
   if (trimmed.startsWith('[') || trimmed.startsWith('{')) {

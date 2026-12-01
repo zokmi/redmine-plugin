@@ -1,6 +1,7 @@
 import { boolean, defaulted, dictionary, integer, list, nullable, readSite, string, writeSite, READ_ONLY, WRITE } from './tool-registry.js';
 
 export const featureDataLocation = '資料表與關聯寫在資料工作的承辦單概述，未拆則寫在需求主單概述。';
+export const defaultJournalLimit = 20;
 
 // The tools/list contract test covers both the captured legacy schema and its intentional revisions.
 export const contracts = {
@@ -93,8 +94,9 @@ export const contracts = {
       site: readSite,
       include: nullable(list(string(), '額外帶出的關聯資料，可用 journals、attachments、relations、children、watchers。需要查閱異動紀錄時才加入 journals。')),
       journals_limit: defaulted(integer('最多帶出幾筆註解／異動紀錄（取最近的），預設 20。僅在 include 包含 journals 時使用，並限制工具輸出筆數。' +
-        '回應出現 journals_truncated 時代表還有更早的紀錄，確有需要再調高，數值過大會佔用大量對話空間。', { maximum: 200, minimum: 1 }), 20),
+        '回應出現 journals_truncated 時代表還有更早的紀錄，確有需要再調高，數值過大會佔用大量對話空間。', { maximum: 200, minimum: 1 }), defaultJournalLimit),
       summary: defaulted(boolean('摘要模式：省略次要欄位，內文與留言各最多 600 字；編輯或判定前用 false 讀全文。'), false),
+      description_section: nullable(string('唯讀單一概述章節，填 Markdown ATX 或 Textile 的完整標題文字。重名、未找到或混用格式時改讀全文；不可併用摘要、關聯或歷程分頁。'), { parseJsonStrings: false }),
       journals_only: defaulted(boolean('只回傳歷程頁與工單識別，include 須含 journals。'), false),
       journals_offset: defaulted(integer('從最新紀錄跳過幾筆；以 journals_next_offset 讀較早一批。', { minimum: 0 }), 0),
       journals_snapshot: nullable(string('續讀時帶入該站的快照，把 journals_next_offset 填入 journals_offset，' +

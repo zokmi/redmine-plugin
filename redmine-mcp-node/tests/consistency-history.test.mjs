@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -39,6 +39,108 @@ function run(repo, args, trace) {
 function events(trace) {
   return readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse);
 }
+
+test('scoped range stats read sparse matches and unlabeled files while counting every merge', t => {
+  const repo = historyFixture(t, [
+    { message: 'base' }, { message: '#8000 side', branch: 'side', from: 1 },
+    { message: '#8000 main', from: 1 }, { message: '#1234 ignored merge', from: 3, merge: 2 },
+    { message: '#8000 shared\n\n#１２３４', from: 4 }, { message: '#0000 unlabeled' },
+    { message: '#8000 repeat' }, { message: '#8000 tail' }, { message: '#8000 end' },
+  ]);
+  const range = ['--range', 'HEAD~6..HEAD'];
+  for (const [i, opts] of [
+    ['--issues', '１２３４,9999', '--with-diff', '--max-total-diff-chars', '80'],
+    ['--issues', '１２３４', '--overview'], ['--issues', '8000'],
+    ['--issues', '１２３４', '--max-commits', '1'], ['--issues', '9999', '--max-commits', '0'],
+  ].entries()) {
+    const args = [...range, ...opts];
+    const expected = run(repo, args);
+    const trace = join(repo, '.git', 'scoped-' + i + '.jsonl');
+    const actual = run(repo, [...args, '--scoped-file-stats'], trace);
+    assert.deepEqual(actual, expected);
+    assert.equal(actual.merge_commits, 1);
+    const logs = events(trace).filter(e => e.event === 'start' && e.argv.includes('log'));
+    assert.equal(logs.length, 2);
+    if (i <= 1) {
+      assert.ok(logs.some(e => e.argv.includes('--no-walk=unsorted') && e.argv.includes('--numstat')));
+      assert.ok(!logs.some(e => e.argv.includes('HEAD~6..HEAD') && e.argv.includes('--numstat')));
+    } else if (i === 2) assert.ok(logs.some(e => e.argv.includes('HEAD~6..HEAD') && e.argv.includes('--numstat')));
+  }
+  const empty = ['--range', 'HEAD..HEAD', '--issues', '9999'];
+  assert.deepEqual(run(repo, [...empty, '--scoped-file-stats']), run(repo, empty));
+  const none = ['--range', 'HEAD~2..HEAD', '--issues', '9999'];
+  const trace = join(repo, '.git', 'none.jsonl');
+  assert.deepEqual(run(repo, [...none, '--scoped-file-stats'], trace), run(repo, none));
+  assert.ok(!events(trace).some(e => e.event === 'start' && e.argv.includes('--numstat')));
+  const unlabeled = ['--range', 'HEAD~4..HEAD~3', '--issues', '8000', '--with-diff'];
+  const onlyUnlabeled = run(repo, [...unlabeled, '--scoped-file-stats']);
+  assert.equal(onlyUnlabeled.summary.unlabeled_count, 1);
+  assert.deepEqual(onlyUnlabeled, run(repo, unlabeled));
+  writeFileSync(join(repo, 'file-7.txt'), 'ok\n');
+  const pathRange = ['--range', 'file-7.txt', '--issues', '8000'];
+  assert.deepEqual(run(repo, [...pathRange, '--scoped-file-stats']), run(repo, pathRange));
+  for (const spec of ['side...HEAD', '--all']) {
+    const args = ['--range=' + spec, '--issues', '１２３４'];
+    assert.deepEqual(run(repo, [...args, '--scoped-file-stats']), run(repo, args));
+  }
+});
+
+test('a moving dense range rechecks its merge count and commits together', t => {
+  const repo = historyFixture(t, [
+    { message: '#1234 base' }, { message: '#1234 old', branch: 'old', from: 1 },
+    { message: '#1234 side', branch: 'side', from: 1 }, { message: '#1234 new', branch: 'new', from: 1 },
+    { message: 'merge', branch: 'new', from: 4, merge: 3 },
+  ]);
+  execFileSync('git', ['-C', repo, 'branch', 'moving', 'old']);
+  // Advance the real ref immediately after Git returns the first range walk.
+  const hook = `
+    import childProcess from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    const spawn = childProcess.spawnSync;
+    childProcess.spawnSync = (file, args, opts) => {
+      const result = spawn(file, args, opts);
+      if (file === 'git' && args.includes('--no-patch') && args.includes('main..moving')) {
+        childProcess.execFileSync('git', ['-C', args[1], 'update-ref', 'refs/heads/moving', 'new']);
+      }
+      return result;
+    };
+    syncBuiltinESMExports();`;
+  const args = ['--range', 'main..moving', '--issues', '1234'];
+  const got = JSON.parse(execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(hook),
+    collector, '--repo', repo, ...args, '--scoped-file-stats'], { encoding: 'utf8' }));
+  assert.equal(got.summary.commit_count, 2);
+  assert.equal(got.merge_commits, 1);
+  assert.deepEqual(got, run(repo, args));
+});
+
+test('only explicit scoped stats can skip an unreadable out-of-scope blob', t => {
+  const repo = historyFixture(t, Array.from({ length: 3 }, () => ({ message: '#1111 base' })));
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+  git('read-tree', 'HEAD');
+  writeFileSync(join(repo, 'outside'), 'unique loose blob for outside issue\n');
+  git('add', 'outside');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=f@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', '#2222 outside');
+  const oid = git('rev-parse', 'HEAD:outside');
+  unlinkSync(join(repo, '.git', 'objects', oid.slice(0, 2), oid.slice(2)));
+  const args = ['--range', 'HEAD~1..HEAD', '--issues'];
+  const invoke = (...args) => spawnSync(process.execPath, [collector, '--repo', repo, ...args], { encoding: 'utf8' });
+  const failure = invoke(...args, '1111');
+  assert.equal(failure.status, 1);
+  const scoped = run(repo, [...args, '1111', '--scoped-file-stats']);
+  assert.deepEqual(scoped.out_of_scope_issues, { 2222: [git('rev-parse', '--short', 'HEAD')] });
+  const needed = invoke(...args, '2222', '--scoped-file-stats');
+  assert.equal(needed.status, 1);
+  assert.equal(needed.stderr, failure.stderr);
+  const sparse = ['--range', 'HEAD', '--issues', '2222'];
+  assert.equal(invoke(...sparse, '--scoped-file-stats').stderr, invoke(...sparse).stderr);
+  const unknown = ['--range', 'missing..HEAD', '--issues', '1111'];
+  assert.equal(invoke(...unknown, '--scoped-file-stats').stderr, invoke(...unknown).stderr);
+  for (const incomplete of [['--range', 'HEAD'], ['--issues', '1111'], [...args, '1111', '--commits', 'HEAD']]) {
+    const result = invoke(...incomplete, '--scoped-file-stats');
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /--scoped-file-stats.*--range.*--issues/);
+  }
+});
 
 test('explicit SHA lookups preserve order and duplicate patches in one history read', t => {
   const repo = historyFixture(t, [

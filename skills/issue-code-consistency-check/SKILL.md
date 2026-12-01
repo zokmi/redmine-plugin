@@ -68,11 +68,14 @@ commit」，其餘單號會另外列出來，供反向查核使用。
 
 ```bash
 node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --range master..HEAD --overview
+node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --range master..HEAD --issues 94206 --scoped-file-stats
 node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --issues 94206,94197
 node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --commits d1998e89,3321b58c --with-diff
 ```
 
 預設輸出各單的提交與檔案明細。`--overview` 列出每單提交數、相異檔案數、累計增刪行數及首筆提交的 hash、Git 主旨。正式工單主題由 Redmine 取得。二進位檔只計檔數。未標號提交保留完整 hash、主旨和檔數。
+
+大範圍只查少數單號時可加 `--scoped-file-stats`。腳本先讀提交紀錄，為命中單號及未標號的提交補檔案統計，其餘單號仍列出 commit hash。需讀檔的提交達半數，或設定提交數上限時，沿用整批查詢。略過的檔案不會觸發 Git 讀取物件或轉換內容的錯誤。需要完整 Git 診斷時使用預設指令。
 
 深入查核時保留原 `--range` 或 `--commits`，用 `--issues` 篩單，移除 `--overview` 或換成 `--with-diff`。`--max-commits 50` 在分支範圍內合計最多取 50 筆，僅按單號反查時則每單最多取 50 筆。
 
