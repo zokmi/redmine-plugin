@@ -16,13 +16,16 @@ interface CustomField {
 
 function embedImages(text: string, uploads: Upload[]): string {
   if (!text.trim() || !uploads.length) return text;
-  const prose = text.replace(fencedBlock, '').replace(inlineCode, '');
+  let prose: string | undefined;
   const names = new Set<string>();
   for (const { filename, content_type: mime } of uploads) {
-    if (!filename || prose.includes(filename)) continue;
+    if (!filename) continue;
     const contentType = mime?.trim().toLowerCase();
     const extension = filename.includes('.') ? filename.split('.').at(-1)?.toLowerCase() : undefined;
-    if (contentType ? contentType.startsWith('image/') : extension && imageExtensions.has(extension)) names.add(filename);
+    const isImage = contentType ? contentType.startsWith('image/') : extension && imageExtensions.has(extension);
+    if (!isImage) continue;
+    prose ??= text.replace(fencedBlock, '').replace(inlineCode, '');
+    if (!prose.includes(filename)) names.add(filename);
   }
   if (!names.size) return text;
   const heading = evidenceHeading.exec(text);
@@ -78,10 +81,13 @@ function validateDescription(value: string | null): void {
   if (value === null) return;
   const trimmed = value.trim();
   if (!trimmed) throw new ToolError('description 不可為空白；請說明哪個功能、什麼情況下、發生什麼事');
-  const length = Array.from(trimmed).length;
-  if (length < 10) {
-    throw new ToolError(`description 太短（去除空白後 ${length} 字，至少需 10 字）；請先取得該單別的骨架` +
-      '（redmine-issue-writing skill，或 ~/.redmine-issue-guides/SKILL.md）並逐個章節補齊');
+  // Twenty UTF-16 units contain at least ten code points.
+  if (trimmed.length < 20) {
+    const length = Array.from(trimmed).length;
+    if (length < 10) {
+      throw new ToolError(`description 太短（去除空白後 ${length} 字，至少需 10 字）；請先取得該單別的骨架` +
+        '（redmine-issue-writing skill，或 ~/.redmine-issue-guides/SKILL.md）並逐個章節補齊');
+    }
   }
   if (/(?:^|\n)h[1-6]\.[ \t]/.test(value)) {
     throw new ToolError('description 使用了 textile 語法（行首的 h1.～h6. 標題），' +

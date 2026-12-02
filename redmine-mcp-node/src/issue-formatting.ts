@@ -27,6 +27,10 @@ function wrapFieldValue(value: unknown): unknown {
 function preview(value: string, limit: number, prefix: number) {
   // Count and slice Unicode code points, like Python's str.
   if (value.length <= limit) return wrapUntrusted(value);
+  // Without a surrogate pair, each UTF-16 unit is one code point.
+  if (!/[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(value)) {
+    return { length: value.length, preview: wrapUntrusted(value.slice(0, prefix)), truncated: true };
+  }
   let length = 0, prefixEnd = 0;
   for (let i = 0; i < value.length;) {
     i += value.codePointAt(i)! > 0xffff ? 2 : 1;
