@@ -57,7 +57,7 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     const section = description_section?.trim();
     if (description_section != null) {
       if (!section || /[\r\n]/.test(description_section)) throw new ToolError('description_section 須為單行非空白標題');
-      if (include?.length || options.summary || options.journals_only || token !== null ||
+      if (include?.length || options.summary || options.journals_only || options.compact_journal_values || token !== null ||
           options.journals_offset !== 0 || options.journals_limit !== defaultJournalLimit) {
         throw new ToolError('description_section 不可併用 summary、include 或歷程分頁');
       }
@@ -68,6 +68,9 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     }
     if (options.journals_only && !include?.includes('journals')) {
       throw new ToolError('journals_only 需要 include 包含 journals');
+    }
+    if (options.compact_journal_values && !include?.includes('journals')) {
+      throw new ToolError('compact_journal_values 需要 include 包含 journals');
     }
     const query = include?.length ? { include: include.join(',') } : {};
     const targets = sites.resolve(site);

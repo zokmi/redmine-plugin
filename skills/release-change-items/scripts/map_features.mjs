@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, posix, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
-const help = '用法：node map_features.mjs [--repo 目錄] [--files 路徑 ...] [--files-from changes.json | -] [--list-all]';
+const help = '用法：node map_features.mjs [--repo 目錄] [--files 路徑 ...] [--files-from changes.json | -] [--list-all] [--compact]';
 const skip = new Set(['node_modules', 'dist', '.git', 'bin', 'obj', '.angular']);
 const routingFile = /(routing\.module\.ts|(^|[/\\])routes\.ts)$/i;
 const normalize = path => path.replaceAll('\\', '/').replace(/^[./]+/, '');
@@ -58,7 +58,7 @@ function buildIndex(repo) {
   return index;
 }
 
-function mapFiles(index, paths) {
+function mapFiles(index, paths, compact) {
   const containers = new Set();
   for (const dir of index.keys()) {
     for (let parent = posix.dirname(dir); parent !== '.'; parent = posix.dirname(parent)) {
@@ -66,6 +66,7 @@ function mapFiles(index, paths) {
     }
   }
   const groups = new Map(), missing = new Set();
+  const filesKey = compact ? 'relative_files' : 'files';
   for (const raw of paths) {
     const path = normalize(raw), dir = posix.dirname(path);
     let probe = dir;
@@ -73,8 +74,8 @@ function mapFiles(index, paths) {
       probe = posix.dirname(probe);
     }
     if (probe === '.') { missing.add(path); continue; }
-    if (!groups.has(probe)) groups.set(probe, { app: path.split('/')[0], dir: probe, routes: index.get(probe), files: [] });
-    groups.get(probe).files.push(path);
+    if (!groups.has(probe)) groups.set(probe, { app: path.split('/')[0], dir: probe, routes: index.get(probe), [filesKey]: [] });
+    groups.get(probe)[filesKey].push(compact ? path.slice(probe.length + 1) : path);
   }
   return {
     routes: [...groups.values()].sort((a, b) => compare(a.app, b.app) || compare(a.dir, b.dir)),
@@ -95,13 +96,14 @@ function main() {
   }
   const { values: opts } = parseArgs({ args: other, options: {
     repo: { type: 'string', default: '.' }, 'files-from': { type: 'string' },
-    'list-all': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    'list-all': { type: 'boolean' }, compact: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   } });
   if (opts.help) { console.log(help); return; }
+  const indent = opts.compact ? 0 : 1;
   const index = buildIndex(opts.repo);
   if (opts['list-all']) {
     const route_count = [...index.values()].reduce((sum, routes) => sum + routes.length, 0);
-    console.log(JSON.stringify({ route_count, index: Object.fromEntries(index) }, null, 1));
+    console.log(JSON.stringify({ route_count, index: Object.fromEntries(index) }, null, indent));
     return;
   }
   if (opts['files-from']) {
@@ -113,7 +115,7 @@ function main() {
     }
   }
   if (!files.length) throw new Error('請提供 --files 或 --files-from，或改用 --list-all。');
-  console.log(JSON.stringify({ repo: opts.repo, ...mapFiles(index, files) }, null, 1));
+  console.log(JSON.stringify({ repo: opts.repo, ...mapFiles(index, files, opts.compact) }, null, indent));
 }
 
 try { main(); } catch (error) { console.error(error.message); process.exitCode = 1; }

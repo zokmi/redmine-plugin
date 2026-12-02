@@ -101,6 +101,7 @@ node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --commits d19
 ## 步驟 3：讀 Redmine 單
 
 已知站台時明寫 `site`，避免查遍所有站台。對每個單號呼叫 `get_issue`，帶 `include: ["journals"]`。
+欄位異動多時可加 `compact_journal_values: true`。`原值_ref`、`新值_ref` 是同站當頁 `journal_detail_values` 的零起始索引。
 先讀目前概述與最近紀錄。若有 `journals_next_offset`，以它作為 `journals_offset`，指定原站與相同 `include`，帶回該站的 `journals_snapshot`（若有）。續頁加 `journals_only: true` 分批讀取留言與欄位異動。
 摘要或截斷內容不足以判定；相關原文讀完前標「待確認」，不可宣稱完整查核。
 

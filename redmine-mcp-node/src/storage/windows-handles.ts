@@ -91,9 +91,16 @@ const readFile = kernel?.func('int __stdcall ReadFile(void *, _Out_ void *, uint
 const writeFile = kernel?.func('int __stdcall WriteFile(void *, const void *, uint32, _Out_ uint32 *, void *)');
 const flushFile = kernel?.func('int __stdcall FlushFileBuffers(void *)');
 const setFilePointer = kernel?.func('int __stdcall SetFilePointerEx(void *, int64, _Out_ int64 *, uint32)');
-function verifyRegularFile(handle: Handle): void {
-  const details: {attributes?: number, links?: number} = {};
+function verifyRegularFile(handle: Handle) {
+  const details: {attributes?: number, links?: number, sizeHigh?: number, sizeLow?: number} = {};
   if (!info || !getType || !info(handle, details) || getType(handle) !== 1 || (details.attributes! & (0x10 | 0x400)) || details.links !== 1) throw new Error('Unsafe file handle');
+  return details;
+}
+export function fileSize(handle: Handle): number {
+  const { sizeHigh, sizeLow } = verifyRegularFile(handle);
+  const size = sizeHigh! * 2 ** 32 + sizeLow!;
+  if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid file size');
+  return size;
 }
 function relative(parent: Handle, name: string, access: number, disposition: number, directory: boolean, descriptor: unknown = null, share = 3, writeThrough = false): Handle {
   if (!ntCreate || !info || !getType || !name || name === '.' || name === '..' || /[/\\\0:]/.test(name)) throw new Error('Invalid component');

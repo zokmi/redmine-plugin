@@ -63,6 +63,7 @@ changes=$(mktemp /tmp/release-changes.XXXXXXXX) &&
 ### 3. 讀 Redmine 單
 
 已知站台時明寫 `site`。對每個單號呼叫 `get_issue`（帶 `include: ["journals"]`，註解裡常有真正的規格討論）。
+欄位異動多時可加 `compact_journal_values: true`。`原值_ref`、`新值_ref` 是同站當頁 `journal_detail_values` 的零起始索引。
 
 若有 `journals_next_offset`，以它作為 `journals_offset`，指定原站與相同 `include`，帶回該站的 `journals_snapshot`（若有）。續頁加 `journals_only: true` 分批讀取較早的留言與欄位異動。未讀完的範圍須標待確認。
 
@@ -95,7 +96,9 @@ node "$skill/scripts/map_features.mjs" --repo "$repo" --files-from "$changes"
 這是判斷影響面最直接的證據——使用者實際會點到的畫面。`unmapped` 則是對應不到路由的檔案：
 共用元件、service、helper、後端與設定檔，需要另外判斷。
 
-想盤點系統總共有哪些功能頁時，用 `--list-all`。
+大量版更可加 `--compact` 產生單行 JSON。各群組的 `relative_files` 以該群 `dir` 為基準，逐筆用 `dir + '/' + relative_file` 還原為預設 `files` 的 repo 相對路徑。`unmapped` 仍使用 repo 相對路徑。
+
+想盤點系統總共有哪些功能頁時，用 `--list-all`。搭配 `--compact` 可取得相同路由索引的單行 JSON。
 
 **處理 unmapped 的檔案。** 這些往往才是風險所在，因為共用程式壞掉會波及沒人想到的地方：
 

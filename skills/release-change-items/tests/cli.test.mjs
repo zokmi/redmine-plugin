@@ -140,3 +140,40 @@ test('Angular routes use lazy prefixes, distinguish containers and consume JSON 
   write(repo, 'changes.json', JSON.stringify(changes));
   assert.deepEqual(run('map_features', ['--files-from', join(repo, 'changes.json'), '--files', source, '--repo', repo]), expected);
 });
+
+test('compact route groups preserve file order, duplicates and the exact repo-relative spelling', t => {
+  const repo = workspace(t);
+  write(repo, 'Portal/routes.ts', `
+    import { AComponent } from './alpha/index';
+    import { BComponent } from './訂單/index';
+    const routes = [{path:'a',component:AComponent},{path:'查詢',component:BComponent}];
+  `);
+  const dir = 'Portal/訂單';
+  const nested = '明細//sub/../列 🙂.ts';
+  const args = ['--repo', repo, '--files', 'Portal\\訂單\\頁.ts', 'zz.cs', '--files-from', '-'];
+  const input = JSON.stringify({ issues: [{ code: [
+    'M Portal/alpha/a.ts', 'M ' + dir + '/' + nested, 'M ' + dir + '/頁.ts', 'A aa.cs', 'M zz.cs',
+  ] }] });
+  const expected = { repo, routes: [
+    { app: 'Portal', dir: 'Portal/alpha', routes: ['/a'], files: ['Portal/alpha/a.ts'] },
+    { app: 'Portal', dir, routes: ['/查詢'], files: [dir + '/頁.ts', dir + '/' + nested, dir + '/頁.ts'] },
+  ], unmapped: ['aa.cs', 'zz.cs'] };
+  assert.equal(invoke('map_features', args, input).stdout, JSON.stringify(expected, null, 1) + '\n');
+  const compact = invoke('map_features', [...args, '--compact'], input);
+  assert.equal(compact.status, 0, compact.stderr);
+  const actual = JSON.parse(compact.stdout);
+  assert.equal(compact.stdout, JSON.stringify(actual) + '\n');
+  assert.deepEqual(actual.routes.map(group => group.relative_files), [['a.ts'], ['頁.ts', nested, '頁.ts']]);
+  for (const group of actual.routes) {
+    assert.ok(!Object.hasOwn(group, 'files'));
+    group.files = group.relative_files.map(file => group.dir + '/' + file);
+    delete group.relative_files;
+  }
+  assert.deepEqual(actual, expected);
+
+  const all = ['--repo', repo, '--list-all'];
+  const index = run('map_features', all);
+  assert.equal(invoke('map_features', [...all, '--compact']).stdout, JSON.stringify(index) + '\n');
+  const unmapped = ['--repo', repo, '--files', 'zz.cs', 'aa.cs', 'zz.cs', '--compact'];
+  assert.deepEqual(run('map_features', unmapped), { repo, routes: [], unmapped: ['aa.cs', 'zz.cs'] });
+});

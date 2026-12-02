@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 let inject = false, renamed = new Set(), recoveryHandle, directoryHandle, mode = process.argv[2];
 mock.module(new URL('../dist/storage/windows-handles.js', import.meta.url), { namedExports: {
   ...real,
+  fileSize(handle) { if (inject && mode === 'size') throw new Error('injected archive size failure'); return real.fileSize(handle); },
   verifyNtfs(handle) { if (inject && mode === 'volume') throw new Error('unsupported filesystem'); return real.verifyNtfs(handle); },
   openDurableDirectory(parent, name) { const h = real.openDurableDirectory(parent, name); if (inject && mode === 'directory') directoryHandle = h; return h; },
   openDurableFile(parent, name, operation) { const h = real.openDurableFile(parent, name, operation); if (inject && mode === 'recovery' && name.endsWith('.zip')) recoveryHandle = h; return h; },

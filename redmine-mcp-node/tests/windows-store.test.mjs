@@ -4,6 +4,7 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
 import { once } from 'node:events';
+import zlib from 'node:zlib';
 import { openDirectory, createPrivateDirectory, openFile, writeHandle, closeHandle } from '../dist/storage/windows-handles.js';
 
 // Crash/upload fixtures must have the same user ownership as files created by the store.
@@ -12,6 +13,46 @@ function writeOwnedFixture(file, data) {
   let handle;
   try { handle = openFile(parent, basename(file), 'create'); writeHandle(handle, Buffer.from(data)); }
   finally { if (handle) closeHandle(handle); closeHandle(parent); }
+}
+
+for (const mode of ['native', 'fallback']) {
+  test(`ZIP verification checks every member chunk with ${mode} CRC32`, {
+    skip: process.platform !== 'win32' || (mode === 'native' && typeof zlib.crc32 !== 'function'),
+  }, async () => {
+    const { writeFile } = await import('node:fs/promises');
+    const original = zlib.crc32;
+    const seeds = [];
+    const base = await mkdtemp(join(tmpdir(), 'rm-zip-crc-'));
+    try {
+      zlib.crc32 = mode === 'native' ? (chunk, seed) => {
+        seeds.push(seed); return original(chunk, seed);
+      } : undefined;
+      const { createWindowsAttachmentStore } = await import(`../dist/storage/windows-store.js?crc=${mode}`);
+      const parent = openDirectory(base);
+      try { closeHandle(createPrivateDirectory(parent, 'cache')); } finally { closeHandle(parent); }
+      let now = new Date('2026-01-01T00:00:00Z');
+      const store = createWindowsAttachmentStore({root: join(base, 'cache'), clock: () => now});
+      const stage = await store.stageDownload('https://example.test', 'member.bin');
+      stage.writer.end(Buffer.alloc(256 * 1024, 123)); await once(stage.writer, 'finish');
+      const item = dirname(await store.publish(stage)), id = basename(item), site = dirname(dirname(item));
+      const archive = join(site, 'archives', id + '.zip'), record = join(site, 'records', id + '.json');
+      now = new Date('2026-01-09T00:00:00Z');
+      await store.sweep();
+      assert.equal(JSON.parse(await readFile(record)).state, 'archived');
+      if (mode === 'native') assert.ok(seeds.some(seed => seed > 0), 'the native checksum must continue from the preceding chunk');
+      const zip = await readFile(archive), bad = Buffer.from(zip);
+      const directory = bad.lastIndexOf(Buffer.from('504b0102', 'hex'));
+      assert.ok(directory >= 0);
+      bad[directory + 16] ^= 1; // Change only the stored CRC, leaving the content and its SHA intact.
+      await writeFile(archive, bad);
+      now = new Date('2026-02-09T00:00:00Z');
+      await store.sweep();
+      assert.deepEqual(await readFile(archive), bad);
+      await writeFile(archive, zip);
+      await store.sweep();
+      await assert.rejects(readFile(archive), {code:'ENOENT'});
+    } finally { zlib.crc32 = original; await rm(base, {recursive:true, force:true}); }
+  });
 }
 
 test('Windows store stages, publishes and borrows a Python-compatible item', { skip: process.platform !== 'win32' }, async () => {
@@ -230,9 +271,9 @@ test('sweep filters fresh records before taking their locks and rechecks a refre
   execFileSync(process.execPath, ['--experimental-test-module-mocks', 'test-support/sweep-candidates-fixture.mjs']);
 });
 
-test('sweep keeps original when a post-rename barrier fails', {skip:process.platform !== 'win32'}, async () => {
+test('sweep keeps the original when archive size or a durability barrier cannot be verified', {skip:process.platform !== 'win32'}, async () => {
   const {spawnSync} = await import('node:child_process');
-  for (const mode of ['zip','record','recovery','directory','volume']) {
+  for (const mode of ['zip','record','recovery','directory','volume','size']) {
     const result = spawnSync(process.execPath, ['--experimental-test-module-mocks','test-support/sweep-barrier-fixture.mjs',mode], {encoding:'utf8'});
     assert.equal(result.status, 0, result.stderr);
   }

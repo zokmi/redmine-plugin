@@ -82,6 +82,11 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.equal(listFields.ids_only.default, false);
   delete listFields.ids_only;
   const schema = current.find(({ name }) => name === 'get_issue').inputSchema;
+  const compactValues = schema.properties.compact_journal_values;
+  assert.equal(compactValues?.type, 'boolean');
+  assert.equal(compactValues.default, false);
+  assert.match(compactValues.description, /原值_ref.*新值_ref.*journal_detail_values/);
+  delete schema.properties.compact_journal_values;
   assert.deepEqual(schema.properties.description_section?.anyOf, [{ type: 'string' }, { type: 'null' }]);
   assert.equal(schema.properties.description_section.default, null);
   delete schema.properties.description_section;
@@ -268,6 +273,89 @@ test('journals_only pages preserve journal contents, cursors and snapshot scope'
   const live = await read({ journals_offset: 2, journals_only: true });
   assert.deepEqual(live.journals, full.journals);
   assert.equal(reads, 2);
+});
+
+function expandJournalValues(view) {
+  const result = structuredClone(view);
+  const table = result.journal_detail_values;
+  delete result.journal_detail_values;
+  for (const journal of result.journals) {
+    if (!journal.details) continue;
+    journal.details = journal.details.map(detail => Object.fromEntries(Object.entries(detail).map(([key, value]) => {
+      if (key !== '原值_ref' && key !== '新值_ref') return [key, value];
+      assert.ok(Number.isInteger(value) && value >= 0 && value < table.length);
+      return [key.slice(0, -4), table[value]];
+    })));
+  }
+  return result;
+}
+
+test('compact_journal_values round trips full and summary pages including native values and identical previews', async (t) => {
+  const prefix = '🙂'.repeat(200);
+  const textA = prefix + 'A'.repeat(400), textB = prefix + 'B'.repeat(400);
+  const nativePreview = { length: 600, preview: wrapped(prefix), truncated: true };
+  const reads = [];
+  const client = await connect(t, ['north', 'south'], (site, method, path, options) => {
+    assert.deepEqual([method, path, options.query], ['GET', '/issues/42.json', { include: 'journals' }]);
+    reads.push(site);
+    const journals = Array.from({ length: 4 }, (_, i) => ({
+      id: 10 + i, notes: '<回覆>'.repeat(200), created_on: '2026-11-12', user: { id: i, name: 'QA' },
+      details: [
+        { name: 'description', old_value: textA, new_value: textB },
+        { name: 'native', old_value: nativePreview, new_value: ['<literal>', null, i < 2 ? 'early' : 'late'] },
+        { name: 'status_id', old_value: site + (i < 2 ? '舊' : '新'), new_value: 1 },
+        { name: 'flag', old_value: null, new_value: false },
+      ],
+    }));
+    return ok({ issue: { id: 42, subject: 'Monthly', description: 'Full description', updated_on: '2026-11-12', journals } });
+  });
+  const args = { issue_id: 42, include: ['journals'], journals_limit: 2 };
+  const first = await call(client, 'get_issue', { ...args, compact_journal_values: true });
+  assert.deepEqual(first.found_in, ['north', 'south']);
+  for (const [site, front] of Object.entries(first.sites)) {
+    assert.equal(front.description, wrapped('Full description'));
+    assert.ok(front.journal_detail_values.includes(wrapped(site + '新')));
+    assert.ok(!front.journal_detail_values.includes(wrapped(site + '舊')));
+    const details = front.journals[0].details;
+    assert.notEqual(details[0].原值_ref, details[0].新值_ref);
+    assert.deepEqual(front.journal_detail_values[details[0].原值_ref], nativePreview);
+    assert.deepEqual(front.journal_detail_values[details[0].新值_ref], nativePreview);
+    assert.deepEqual(details[1].原值, nativePreview);
+    assert.deepEqual(details[1].新值, [wrapped('&lt;literal&gt;'), null, wrapped('late')]);
+    const read = async extra => (await call(client, 'get_issue', { ...args, site, journals_snapshot: front.journals_snapshot, ...extra })).sites[site];
+    assert.equal(JSON.stringify(expandJournalValues(front)), JSON.stringify(await read({})));
+    const continuation = { journals_only: true, summary: true, journals_offset: front.journals_next_offset };
+    const compact = await read({ ...continuation, compact_journal_values: true });
+    const plain = await read({ ...continuation, compact_journal_values: false });
+    assert.equal(JSON.stringify(expandJournalValues(compact)), JSON.stringify(plain));
+    assert.equal(compact.journals[0].notes.preview, wrapped('&lt;回覆&gt;'.repeat(150)));
+    assert.deepEqual(compact.journals.map(j => j.id), [10, 11]);
+    assert.ok(compact.journal_detail_values.includes(wrapped(site + '舊')));
+    assert.ok(!compact.journal_detail_values.includes(wrapped(site + '新')));
+  }
+  assert.deepEqual(reads.sort(), ['north', 'south']);
+});
+
+test('compact_journal_values leaves empty, unique and uneconomical values in the original representation', async (t) => {
+  let journals = [];
+  const client = await connect(t, ['north'], () => ok({ issue: { id: 7, journals } }));
+  const args = { issue_id: 7, include: ['journals'], journals_only: true };
+  for (const details of [[], [{ name: 'subject', old_value: 'Once', new_value: 'Another' }],
+    [{ name: 'small', old_value: { x: 0 }, new_value: { x: 0 } }],
+    [{ name: 'padding', old_value: { x: ' '.repeat(128) }, new_value: { x: ' '.repeat(128) } }]]) {
+    journals = details.length ? [{ id: 1, details }] : [];
+    const expected = await call(client, 'get_issue', args);
+    assert.deepEqual(await call(client, 'get_issue', { ...args, compact_journal_values: true }), expected);
+  }
+});
+
+test('compact_journal_values validates journals and description_section before making requests', async (t) => {
+  let reads = 0;
+  const client = await connect(t, ['north'], () => { reads++; return ok({ issue: {} }); });
+  const args = { issue_id: 7, compact_journal_values: true };
+  for (const include of [null, [], ['attachments']]) await error(client, 'get_issue', { ...args, include }, /compact_journal_values.*journals/);
+  await error(client, 'get_issue', { ...args, description_section: 'Title' }, /description_section/);
+  assert.equal(reads, 0);
 });
 
 test('multi-site write requires site', async (t) => {

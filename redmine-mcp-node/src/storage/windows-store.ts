@@ -123,11 +123,13 @@ export function createWindowsAttachmentStore(options: {root: string; clock?: () 
 import { readdir } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import zlib from 'node:zlib';
 import { ZipFile as ZipWriter } from 'yazl';
 import { RandomAccessReader, fromRandomAccessReaderPromise } from 'yauzl';
 import { createRequire } from 'node:module';
-import { OpenRecordReaderError, openGuardedFile, openReplaceableReadFile, openDurableFile, openDurableDirectory, verifyNtfs, seekHandle } from './windows-handles.js';
-const crc32 = createRequire(import.meta.url)('buffer-crc32') as { unsigned(data: Buffer, previous: number): number };
+import { OpenRecordReaderError, openGuardedFile, openReplaceableReadFile, openDurableFile, openDurableDirectory, verifyNtfs, seekHandle, fileSize } from './windows-handles.js';
+// Node 22.0 and 22.1 still need the incremental JavaScript implementation.
+const crc32: typeof zlib.crc32 = zlib.crc32 ?? createRequire(import.meta.url)('buffer-crc32').unsigned;
 
 function guarded(parent: H, name: string, handles: H[]): H {
   const h = openGuardedFile(parent, name); handles.push(h); verifyPrivateHandle(h); return h;
@@ -160,7 +162,7 @@ class HandleReader extends RandomAccessReader {
   close(callback: (error: Error | null) => void): void { callback(null); }
 }
 async function verifyZip(h: H, r: ItemRecord): Promise<void> {
-  const size = fingerprint(h).size;
+  const size = fileSize(h);
   const zip = await fromRandomAccessReaderPromise(new HandleReader(h), size, {lazyEntries:true, autoClose:false, strictFileNames:true});
   try {
     if (zip.entryCount !== 1) throw new Error('Archive entry count mismatch');
@@ -169,7 +171,13 @@ async function verifyZip(h: H, r: ItemRecord): Promise<void> {
       count++;
       if (entry.fileName !== r.filename || entry.uncompressedSize !== r.size) throw new Error('Archive member mismatch');
       const stream = await zip.openReadStreamPromise(entry); const hash = createHash('sha256'); let size = 0, crc = 0;
-      for await (const raw of stream) { const chunk = Buffer.from(raw); size += chunk.length; if (size > r.size) throw new Error('Archive size exceeded'); hash.update(chunk); crc = crc32.unsigned(chunk, crc); }
+      for await (const raw of stream) {
+        const chunk = Buffer.from(raw);
+        size += chunk.length;
+        if (size > r.size) throw new Error('Archive size exceeded');
+        hash.update(chunk);
+        crc = crc32(chunk, crc);
+      }
       if (size !== r.size || hash.digest('hex') !== r.sha256 || crc !== entry.crc32) throw new Error('Archive content mismatch');
     }
     if (count !== 1) throw new Error('Archive entry missing');

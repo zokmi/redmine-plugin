@@ -155,6 +155,23 @@ test('guarded file pins verified bytes and permits rereading before deletion', {
   } finally { if (guard) closeHandle(guard); closeHandle(parent); await rm(root, {recursive:true, force:true}); }
 });
 
+test('file size uses the guarded handle without moving its read position', {skip: process.platform !== 'win32'}, async () => {
+  const { writeFile } = await import('node:fs/promises');
+  const { openGuardedFile, fileSize } = await import('../dist/storage/windows-handles.js');
+  const root = await mkdtemp(join(tmpdir(), 'rm-size-'));
+  const parent = openDirectory(root);
+  let handle;
+  try {
+    await writeFile(join(root, 'item'), 'one two');
+    handle = openGuardedFile(parent, 'item');
+    assert.equal(readHandle(handle, 3).toString(), 'one');
+    assert.equal(typeof fileSize, 'function', 'Windows file size must be available from an open handle');
+    assert.equal(fileSize(handle), 7);
+    assert.equal(readHandle(handle, 4).toString(), ' two');
+    assert.throws(() => fileSize(parent), /Unsafe file handle/);
+  } finally { if (handle) closeHandle(handle); closeHandle(parent); await rm(root, {recursive:true, force:true}); }
+});
+
 test('rejects a temporary directory with a null DACL', {skip: process.platform !== 'win32'}, async () => {
   const { default: koffi } = await import('koffi');
   const { verifyPrivateHandle } = await import('../dist/storage/windows-handles.js');

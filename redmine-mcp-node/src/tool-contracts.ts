@@ -98,6 +98,7 @@ export const contracts = {
       summary: defaulted(boolean('摘要模式：省略次要欄位，內文與留言各最多 600 字；編輯或判定前用 false 讀全文。'), false),
       description_section: nullable(string('唯讀單一概述章節，填 Markdown ATX 或 Textile 的完整標題文字。重名、未找到或混用格式時改讀全文；不可併用摘要、關聯或歷程分頁。'), { parseJsonStrings: false }),
       journals_only: defaulted(boolean('只回傳歷程頁與工單識別，include 須含 journals。'), false),
+      compact_journal_values: defaulted(boolean('include 須含 journals。原值_ref／新值_ref 是該站本頁 journal_detail_values 的零起算索引，其餘原值／新值直接讀取。'), false),
       journals_offset: defaulted(integer('從最新紀錄跳過幾筆；以 journals_next_offset 讀較早一批。', { minimum: 0 }), 0),
       journals_snapshot: nullable(string('續讀時帶入該站的快照，把 journals_next_offset 填入 journals_offset，' +
         '並沿用該站的 site、issue_id 與 include。失效時從首頁重查；省略快照即時查詢。')),
