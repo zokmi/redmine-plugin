@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { configureFixtureIdentity } from '../test-support/git-fixture-identity.mjs';
 import { select_skill, can_update_redmine } from '../../skills/issue-code-consistency-check/scripts/consistency_gate.mjs';
 
 const tool = fileURLToPath(new URL('../../skills/issue-code-consistency-check/scripts/collect_issue_changes.mjs', import.meta.url));
@@ -19,9 +20,7 @@ test('consistency collector resolves branches, issues and explicit commits, with
     return JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, ...args], { encoding: 'utf8' }));
   }
   git('init', '-q');
-  git('config', 'user.name', 'Fixture');
-  git('config', 'user.email', 'fixture@example.invalid');
-  git('config', 'commit.gpgsign', 'false');
+  configureFixtureIdentity(repo);
   git('commit', '--allow-empty', '-qm', 'baseline');
   const base = git('rev-parse', 'HEAD');
   writeFileSync(join(repo, 'entry.txt'), '資料🙂\n');
@@ -69,9 +68,7 @@ test('batched patches match Git with a single path, preserve per-file encodings 
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { windowsHide: true });
   git('init', '-q');
-  git('config', 'user.name', 'Fixture');
-  git('config', 'user.email', 'fixture@example.invalid');
-  git('config', 'commit.gpgsign', 'false');
+  configureFixtureIdentity(repo);
   git('config', 'core.autocrlf', 'false');
   git('config', 'core.quotepath', 'false');
   for (const name of ['before.txt', 'removed.txt', 'pivot']) writeFileSync(join(repo, name), name + '\n');
@@ -174,9 +171,7 @@ test('oversized commits split into bounded batches and stop reading at the globa
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { windowsHide: true, maxBuffer: 3 * 1024 * 1024 });
   git('init', '-q');
-  git('config', 'user.name', 'Fixture');
-  git('config', 'user.email', 'fixture@example.invalid');
-  git('config', 'commit.gpgsign', 'false');
+  configureFixtureIdentity(repo);
   git('config', 'core.autocrlf', 'false');
   for (let i = 0; i < 50; i++) writeFileSync(join(repo, 'item-' + i), 'x'.repeat(34 * 1024) + i + '\n');
   git('add', '.'); git('commit', '-qm', '#1234 large commit');
@@ -215,9 +210,7 @@ test('speculative batches never run custom diff drivers for omitted paths', (t) 
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { windowsHide: true });
   git('init', '-q');
-  git('config', 'user.name', 'Fixture');
-  git('config', 'user.email', 'fixture@example.invalid');
-  git('config', 'commit.gpgsign', 'false');
+  configureFixtureIdentity(repo);
   git('config', 'core.autocrlf', 'false');
   writeFileSync(join(repo, '.gitattributes'), '*.dat diff=checksum\n');
   git('add', '.'); git('commit', '-qm', 'attributes');

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { configureFixtureIdentity } from '../test-support/git-fixture-identity.mjs';
 
 const tool = fileURLToPath(new URL('../../skills/issue-code-consistency-check/scripts/collect_issue_changes.mjs', import.meta.url));
 
@@ -17,9 +18,7 @@ test('overview preserves range, history and explicit-ref scope with compact tota
     encoding: 'utf8', env: { ...process.env, GIT_TRACE2_EVENT: trace },
   }));
   git('init', '-qb', 'main');
-  git('config', 'user.name', 'Fixture');
-  git('config', 'user.email', 'fixture@example.invalid');
-  git('config', 'commit.gpgsign', 'false');
+  configureFixtureIdentity(repo);
   git('config', 'core.autocrlf', 'false');
   writeFileSync(join(repo, 'entry.txt'), 'first\n');
   git('add', '.'); git('commit', '-qm', 'baseline'); git('tag', 'base');

@@ -15,12 +15,11 @@ const environmentFixture = resolve('tests/fixtures/installer-environment.ps1');
 
 for (const shell of ['pwsh.exe', 'powershell.exe']) {
   test(`${shell} preserves PYTHONUTF8 during installer configuration probes`, {skip:process.platform !== 'win32'}, async t => {
-    for (const [state, value] of [['absent', undefined], ['empty', ''], ['nonempty', '0']]) {
-      await t.test(state, () => {
-        const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(PYTHONUTF8|REDMINE_CONFIG)$/i.test(name)));
-        if (value !== undefined) env.PYTHONUTF8 = value;
-        execFileSync(shell, ['-NoProfile', '-File', environmentFixture, sourceScript, state], {env, encoding:'utf8'});
-      });
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(PYTHONUTF8|REDMINE_CONFIG)$/i.test(name)));
+    env.PYTHONUTF8 = ''; // Both shell versions must receive a genuinely empty inherited value.
+    const result = JSON.parse(execFileSync(shell, ['-NoProfile', '-File', environmentFixture, sourceScript, 'all-states'], {env, encoding:'utf8'}));
+    for (const state of ['absent', 'empty', 'nonempty']) {
+      await t.test(state, () => assert.equal(result[state], 'pass', result[state]));
     }
   });
 }
@@ -101,6 +100,8 @@ function npm.cmd {
         $script:LASTEXITCODE = 0
     } elseif ($args[0] -eq 'prune') {
         $script:LASTEXITCODE = 0
+    } elseif ($args.Count -eq 2 -and $args[0] -eq 'run' -and $args[1] -eq 'build') {
+        & node.exe $env:INSTALL_FIXTURE_BUILD_HELPER (Join-Path $env:LOCALAPPDATA 'fixture-build-cache')
     } else {
         & (Get-Command npm.cmd -CommandType Application | Select-Object -First 1).Source @args
     }
@@ -114,6 +115,8 @@ function npm.cmd {
   const env = {...process.env};
   for (const name of Object.keys(env)) if (/^redmine_/i.test(name) || /^path$/i.test(name) || /^(pythonpath|pythonhome|node_options|node_path|node_extra_ca_certs|ssl_cert_file|ssl_cert_dir|requests_ca_bundle|curl_ca_bundle|https_proxy|http_proxy|all_proxy|no_proxy)$/i.test(name)) delete env[name];
   const systemPath = [join(process.env.SystemRoot, 'System32'), process.env.SystemRoot].join(';');
+  env.INSTALL_FIXTURE_BUILD_HELPER = resolve('test-support/installer-build.mjs');
+  const buildEvents = [];
   Object.assign(env, {PATH:[dirname(process.execPath), systemPath].join(';'), LOCALAPPDATA:root, INSTALL_FIXTURE_USER_TOKEN:'a'.repeat(32), INSTALL_FIXTURE_NODE_MODULES:join(sourceNode, 'node_modules'), REDMINE_CONFIG:config});
   const run = async (program, args, expected = 0, extra = {}) => {
     const log = join(root, 'installer.log');
@@ -123,6 +126,9 @@ function npm.cmd {
     const child = spawn(program, args, {env:childEnv, stdio:['ignore',fd,fd]});
     const [code] = await once(child, 'exit'); closeSync(fd);
     const output = await readFile(log, 'utf8');
+    for (const [, action, deployment] of output.matchAll(/^Fixture build (built|restored) ([a-f0-9]{32})\r?$/gm)) {
+      buildEvents.push({action, deployment});
+    }
     assert.equal(code, expected, output);
     return output;
   };
@@ -217,6 +223,9 @@ await import('./dist/cli.js');
   state = JSON.parse((await readFile(manifest, 'utf8')).replace(/^\uFEFF/, ''));
   assert.equal(state.engine, 'node'); assert.notEqual(state.deployment, oldDeployment); pid = state.pid;
   await access(oldPython);
+  assert.deepEqual(buildEvents.map(event => event.action), ['built', 'restored', 'restored', 'restored']);
+  assert.equal(new Set(buildEvents.map(event => event.deployment)).size, 4);
+  t.diagnostic('Four independent deployments: one npm build, three verified dist copies');
   assert.equal(await readFile(config, 'utf8'), updatedFixture); assert.equal(await readFile(attachment, 'utf8'), 'attachment fixture');
   const initialized = await initialize(); assert.equal(initialized.status, 200); assert.match(await initialized.text(), /serverInfo/);
   assert.equal((await fetch(`http://127.0.0.1:${port}/mcp`)).status, 401);

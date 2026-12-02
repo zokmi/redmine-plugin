@@ -1,5 +1,19 @@
-param([string]$Installer, [ValidateSet('absent','empty','nonempty','launch-restore-failure')][string]$Scenario)
+param([string]$Installer, [ValidateSet('absent','empty','nonempty','all-states','launch-restore-failure')][string]$Scenario)
 $ErrorActionPreference = 'Stop'
+
+if ($Scenario -eq 'all-states') {
+    $results = @{}
+    foreach ($state in 'empty','absent','nonempty') {
+        if ($state -eq 'absent') { Remove-Item -LiteralPath Env:PYTHONUTF8 -ErrorAction SilentlyContinue }
+        if ($state -eq 'nonempty') { $env:PYTHONUTF8 = '0' }
+        try {
+            $null = & $PSCommandPath $Installer $state
+            $results[$state] = 'pass'
+        } catch { $results[$state] = $_.Exception.Message }
+    }
+    $results | ConvertTo-Json -Compress
+    return
+}
 
 function Assert-EnvironmentState([string]$phase) {
     $environment = [Environment]::GetEnvironmentVariables('Process')
