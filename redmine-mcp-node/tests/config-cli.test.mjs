@@ -52,7 +52,7 @@ test('config set-site updates description without altering other fields', async 
   const dir = await mkdtemp(join(tmpdir(), 'redmine-cli-'));
   try {
     const file = join(dir, 'config.toml');
-    await writeFile(file, '[sites.main]\nurl = "https://example.test"\napi_key = "secret-value"\ndescription = "old" # comment\n');
+    await writeFile(file, '[sites.main]\nurl = "https://example.test"\napi_key = "secret-value"\ndescription = "old#key#fragment" # comment\n');
     const result = spawnSync(process.execPath, ['dist/cli.js', 'config', 'set-site', 'main', '--description', 'new', '--yes'], {env:{...process.env, REDMINE_CONFIG:file},encoding:'utf8'});
     assert.equal(result.status, 0, result.stderr);
     const text = await (await import('node:fs/promises')).readFile(file, 'utf8');
@@ -189,9 +189,10 @@ test('private config creation creates missing parent without inheriting an open 
 
 test('legacy conversion preserves unrelated multiline settings and moves site fields', async () => {
   const { convertLegacy } = await import('../dist/config-cli.js');
-  const source = '# keep\nnote = """line\nurl = fake\n"""\nurl = "https://example.test" # endpoint\napi_key = "secret-value"\nmax_attachment_mb = 10\n';
+  const source = '# keep\nnote = """line\n[table.inside.string]\nurl = fake\n"""\nurl = "https://example.test" # endpoint\napi_key = "secret-value"\nmax_attachment_mb = 10\n[archive]\napi_key = "nested" # retained\n';
   const actual = convertLegacy(source);
-  assert.match(actual, /note = """line\nurl = fake\n"""/);
+  assert.match(actual, /note = """line\n\[table\.inside\.string\]\nurl = fake\n"""/);
+  assert.ok(actual.includes('[archive]\napi_key = "nested" # retained\n'));
   assert.match(actual, /max_attachment_mb = 10/);
   assert.match(actual, /\[sites.default\]\nurl = "https:\/\/example.test" # endpoint\napi_key = "secret-value"/);
 });

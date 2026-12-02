@@ -44,21 +44,10 @@ function parsed(text: string): Record<string, any> {
   try { return parse(text, {joiner:'\n', bigint:true}) as Record<string, any>; }
   catch { throw new ConfigError('參數檔格式錯誤，未修改'); }
 }
-function inlineComment(statement: string): string | null {
-  const body = statement.replace(/\r?\n$/, '');
-  for (let i = 0; i < body.length; i++) {
-    if (body[i] !== '#') continue;
-    const prefix = body.slice(0, i);
-    try {
-      parsed(prefix);
-      if (!prefix.trim()) continue;
-      return body.slice(i).split(/\r?\n/, 1)[0];
-    } catch { /* A hash within a string is not a comment. */ }
-  }
-  return null;
-}
-function collectStatementComments(text: string): string[] {
-  const comments: string[] = [];
+// The source has already passed TOML parsing. Walk string delimiters only when
+// a hash is present, so hashes inside quoted values never become comments.
+function* statementComments(text: string): Generator<string> {
+  if (!text.includes('#')) return;
   let quote: '' | 'basic' | 'literal' | 'multi-basic' | 'multi-literal' = '';
   for (let i = 0; i < text.length; i++) {
     const char = text[i];
@@ -66,7 +55,8 @@ function collectStatementComments(text: string): string[] {
       if (char === '#') {
         let end = text.indexOf('\n', i);
         if (end < 0) end = text.length;
-        comments.push(text.slice(i, end).replace(/\r$/, '') + '\n'); i = end; continue;
+        yield text.slice(i, end);
+        i = end; continue;
       }
       if (char === '"' || char === "'") {
         const triple = text.slice(i, i + 3) === char.repeat(3);
@@ -86,32 +76,40 @@ function collectStatementComments(text: string): string[] {
       quote = '';
     }
   }
-  return comments;
 }
+function inlineComment(line: string): string | undefined {
+  const body = line.replace(/\r?\n$/, '');
+  return statementComments(body).next().value;
+}
+
 function editLines(text: string, section: string | null, changes: Record<string, string | number | null>, remove = false): string {
   const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
-  function statements(): {start: number, end: number, header: boolean}[] {
-    const result: {start: number, end: number, header: boolean}[] = [];
-    for (let i = 0; i < lines.length;) {
-      if (!lines[i].trim() || lines[i].trimStart().startsWith('#')) { i++; continue; }
-      const start = i; let body = ''; let complete = false;
-      while (i < lines.length) {
-        body += lines[i++];
-        try { parsed(body); complete = true; break; } catch { /* more lines may complete the statement */ }
-      }
-      if (!complete) throw new ConfigError('無法安全辨識 TOML 敘述，請手動修改');
-      result.push({start, end:i, header:body.trimStart().startsWith('[')});
-    }
-    return result;
-  }
-  const spans = statements();
+  // Ordinary scalars in a valid document end on their own line. Leave
+  // multiline arrays, escaped strings, dotted keys, etc. to the TOML parser.
+  const scalar = /^[ \t]*[\w-]+[ \t]*=[ \t]*(?:"[^"\\\r\n]*"|'[^'\r\n]*'|[+-]?\d+|true|false)[ \t]*(?:#[^\r\n]*)?\r?\n?$/;
+  const spans: {start: number; end: number; header: boolean}[] = [];
   let found = section === null, start = -1, end = lines.length;
-  for (const item of spans) {
-    if (!item.header) continue;
-    if (section === null) { end = item.start; break; }
-    if (start >= 0) { end = item.start; break; }
-    const match = /^\[sites\.([A-Za-z0-9_-]+)\]\s*(?:#.*)?$/.exec(lines[item.start].trim());
-    if (match?.[1] === section) { found = true; start = item.start; }
+  for (let i = 0; i < lines.length;) {
+    const begin = i;
+    const line = lines[i++];
+    const trimmed = line.trimStart();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const header = trimmed.startsWith('[');
+    if (header && found) { end = begin; break; }
+    if (header && /^\[sites\.([A-Za-z0-9_-]+)\]\s*(?:#.*)?$/.exec(line.trim())?.[1] === section) {
+      found = true;
+      start = begin;
+    }
+    if (!scalar.test(line)) {
+      let body = line;
+      for (;;) {
+        try { parsed(body); break; } catch {
+          if (i === lines.length) throw new ConfigError('無法安全辨識 TOML 敘述，請手動修改');
+          body += lines[i++];
+        }
+      }
+    }
+    if (found) spans.push({start:begin, end:i, header});
   }
   if (!found) throw new ConfigError('找不到可安全編輯的站台區塊');
   if (remove) {
@@ -125,7 +123,7 @@ function editLines(text: string, section: string | null, changes: Record<string,
         if (lines[line].trimStart().startsWith('#')) comments.push(lines[line]);
         line++;
       }
-      for (const comment of collectStatementComments(lines.slice(span.start, span.end).join(''))) comments.push(comment);
+      for (const comment of statementComments(lines.slice(span.start, span.end).join(''))) comments.push(comment.replace(/\r$/, '') + '\n');
       line = span.end;
     }
     return lines.slice(0, start).join('') + comments.join('') + lines.slice(end).join('');
@@ -150,11 +148,8 @@ function editLines(text: string, section: string | null, changes: Record<string,
       else {
         const original = lines[index];
         const assignment = /^(\s*[A-Za-z0-9_-]+\s*=)\s*/.exec(original)!;
-        const rest = original.slice(assignment[0].length).replace(/\r?\n$/, '');
-        let comment = '';
-        for (let i = 0; i < rest.length; i++) if (rest[i] === '#') {
-          try { parsed(`x = ${rest.slice(0, i)}`); comment = rest.slice(i).replace(/^/, ' '); break; } catch { /* inside value */ }
-        }
+        const originalComment = inlineComment(original);
+        const comment = originalComment ? ' ' + originalComment : '';
         lines[index] = `${assignment[1]} ${typeof value === 'number' ? value : JSON.stringify(value)}${comment}\n`;
       }
     } else if (value !== null) { additions.push(`${key} = ${typeof value === 'number' ? value : JSON.stringify(value)}\n`); }
@@ -284,19 +279,26 @@ export async function editConfig(args: string[], env: NodeJS.ProcessEnv): Promis
 
 
 export function convertLegacy(text: string): string {
-  const raw = parsed(text);
+  return convertLegacyDocument(text, parsed(text)).text;
+}
+
+function convertLegacyDocument(text: string, raw: Record<string, any>) {
   if (raw.sites !== undefined || (raw.url === undefined && raw.api_key === undefined)) throw new ConfigError('不是可轉換的舊格式');
   const keys = new Set(['url','api_key','description','allow_insecure_http','attachment_upload_root']);
   const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const keep: string[] = [], moved: string[] = [];
-  let root = true;
   for (let i = 0; i < lines.length;) {
     if (!lines[i].trim() || lines[i].trimStart().startsWith('#')) { keep.push(lines[i++]); continue; }
+    if (lines[i].trimStart().startsWith('[')) {
+      // All subsequent assignments belong to tables. A prior multiline
+      // assignment has already been consumed as a complete statement.
+      keep.push(lines.slice(i).join(''));
+      break;
+    }
     let body = '', statement: Record<string, unknown> | undefined;
     while (i < lines.length) { body += lines[i++]; try { statement = parsed(body); break; } catch { /* wait for complete statement */ } }
     if (!statement) throw new ConfigError('無法安全辨識 TOML 敘述');
-    if (body.trimStart().startsWith('[')) root = false;
-    if (root && Object.keys(statement).some(key => keys.has(key))) {
+    if (Object.keys(statement).some(key => keys.has(key))) {
       if (Object.keys(statement).length !== 1) throw new ConfigError('舊設定欄位不明確');
       moved.push(body.endsWith('\n') ? body : body + '\n');
     } else keep.push(body);
@@ -306,8 +308,9 @@ export function convertLegacy(text: string): string {
   const expected = raw, site: Record<string, unknown> = {};
   for (const key of keys) if (Object.hasOwn(expected, key)) { site[key] = expected[key]; delete expected[key]; }
   expected.sites = {default:site};
-  if (!same(parsed(result), expected)) throw new ConfigError('舊設定轉換結果不符，未修改');
-  return result;
+  const verified = parsed(result);
+  if (!same(verified, expected)) throw new ConfigError('舊設定轉換結果不符，未修改');
+  return {text:result, raw:verified};
 }
 export async function setupConfig(env: NodeJS.ProcessEnv): Promise<void> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new ConfigError('設定精靈需要互動式終端');
@@ -324,7 +327,9 @@ export async function setupConfig(env: NodeJS.ProcessEnv): Promise<void> {
   };
   if (raw.url !== undefined || raw.api_key !== undefined) {
     if (!/^y(?:es)?$/i.test(await ask('偵測到舊格式，轉換成 sites.default？ [y/N] '))) throw new ConfigError('已取消，參數檔未修改');
-    source = convertLegacy(source); raw = parsed(source);
+    const converted = convertLegacyDocument(source, raw);
+    source = converted.text;
+    raw = converted.raw;
   }
   const name = (await ask('站台代號（預設 main）：')) || 'main';
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) throw new ConfigError('站台代號無效');
@@ -334,12 +339,12 @@ export async function setupConfig(env: NodeJS.ProcessEnv): Promise<void> {
   let key: string;
   if (old?.api_key && /^y(?:es)?$/i.test(await ask('沿用現有金鑰？ [y/N] '))) key = old.api_key;
   else key = await readSecret(process.stdin, process.stdout);
-  const expected = parsed(source);
+  if (old?.allow_insecure_http === true && url.replace(/\/+$/, '') !== String(old.url).replace(/\/+$/, '')) throw new ConfigError('變更網址時不可沿用 HTTP 例外');
+  const expected = raw;
   if (!expected.sites) expected.sites = {};
   if (old) {
     expected.sites[name].url = url; expected.sites[name].api_key = key;
   } else expected.sites[name] = {url, api_key:key};
-  if (old?.allow_insecure_http === true && url.replace(/\/+$/, '') !== String(old.url).replace(/\/+$/, '')) throw new ConfigError('變更網址時不可沿用 HTTP 例外');
   const site = (await loadSettings({}, expected)).sites.get(name)!;
   const { createTransport } = await import('./transport.js');
   const client = createTransport(site);
