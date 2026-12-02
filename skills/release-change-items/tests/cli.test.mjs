@@ -6,6 +6,8 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { importFixtureHistory } from '../../../redmine-mcp-node/test-support/git-fixture-history.mjs';
+
 function workspace(t) {
   const repo = mkdtempSync(join(tmpdir(), 'release changes '));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
@@ -163,20 +165,14 @@ test('body-only matches skip path parsing and release serialization visits file 
 
 test('Git range and history preserve grouping, status, renamed destinations and merge exclusion', (t) => {
   const repo = workspace(t);
-  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
-  git('init', '-q', '-b', 'main');
-  git('config', 'user.name', 'Release Test');
-  git('config', 'user.email', 'test@example.invalid');
-  git('config', 'commit.gpgSign', 'false');
-  write(repo, 'old.txt');
-  git('add', '.'); git('commit', '-qm', 'baseline'); git('tag', 'base');
-  git('switch', '-qc', 'topic');
-  git('mv', 'old.txt', 'renamed file.txt');
-  for (const name of ['schema.sql', 'appsettings.Prod.json', 'docs/readme.md', 'api.csproj', 'lib.cs']) write(repo, name);
-  git('add', '.'); git('commit', '-qm', '#321 and #456 變更');
-  git('switch', '-q', 'main');
-  git('merge', '-q', '--no-ff', 'topic', '-m', '#999 merge');
-  write(repo, 'misc.ts'); git('add', '.'); git('commit', '-qm', '#0000 misc');
+  const changes = { 'old.txt': null, 'renamed file.txt': 'old.txt' };
+  for (const name of ['schema.sql', 'appsettings.Prod.json', 'docs/readme.md', 'api.csproj', 'lib.cs']) changes[name] = name;
+  importFixtureHistory(repo, [
+    {message: 'baseline', files: {'old.txt': 'old.txt'}},
+    {branch: 'topic', from: 1, message: '#321 and #456 變更', files: changes},
+    {from: 1, merge: 2, message: '#999 merge', files: changes},
+    {message: '#0000 misc', files: {'misc.ts': 'misc.ts'}},
+  ], {base: 1});
   const result = run('collect_changes', ['--repo', repo, '--range', 'base..HEAD', '--pretty']);
   assert.deepEqual(result.issues.map(i => i.issue), ['321', '456', '未標號']);
   assert.equal(result.issue_count, 3);
@@ -196,21 +192,13 @@ test('Git range and history preserve grouping, status, renamed destinations and 
 
 test('history ranks by the first matching query in the whole message and groups by subject', (t) => {
   const repo = workspace(t);
-  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
-  git('init', '-q', '-b', 'main');
-  git('config', 'user.name', 'Release Test');
-  git('config', 'user.email', 'test@example.invalid');
-  git('config', 'commit.gpgSign', 'false');
-  function commit(file, subject, body = '') {
-    write(repo, file);
-    git('add', file);
-    git('commit', '-qm', subject, '-m', body);
-  }
-  commit('old.sql', '#456 older', 'First line\n\x02A\tfake.sql #12345');
-  commit('new.sql', '#456 newer');
-  commit('both.md', '#123 and #456 and #456');
-  commit('misc.txt', 'body only', '#123');
-  commit('unicode.txt', '#１２３ digits');
+  importFixtureHistory(repo, [
+    {message: '#456 older\n\nFirst line\n\x02A\tfake.sql #12345', files: {'old.sql': 'old.sql'}},
+    {message: '#456 newer', files: {'new.sql': 'new.sql'}},
+    {message: '#123 and #456 and #456', files: {'both.md': 'both.md'}},
+    {message: 'body only\n\n#123', files: {'misc.txt': 'misc.txt'}},
+    {message: '#１２３ digits', files: {'unicode.txt': 'unicode.txt'}},
+  ]);
   const collect = (...args) => run('collect_changes', ['--repo', repo, ...args]);
   function traced(label, ...args) {
     const path = join(repo, '.git', label + '.jsonl');

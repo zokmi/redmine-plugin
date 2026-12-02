@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { importFixtureHistory } from '../test-support/git-fixture-history.mjs';
 import { configureFixtureIdentity } from '../test-support/git-fixture-identity.mjs';
 import { select_skill, can_update_redmine } from '../../skills/issue-code-consistency-check/scripts/consistency_gate.mjs';
 
@@ -19,17 +20,12 @@ test('consistency collector resolves branches, issues and explicit commits, with
   function collect(...args) {
     return JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, ...args], { encoding: 'utf8' }));
   }
-  git('init', '-q');
-  configureFixtureIdentity(repo);
-  git('commit', '--allow-empty', '-qm', 'baseline');
-  const base = git('rev-parse', 'HEAD');
-  writeFileSync(join(repo, 'entry.txt'), '資料🙂\n');
-  git('add', 'entry.txt');
-  git('commit', '-qm', '#9000 shared', '-m', '涉及 #3010');
-  const id = git('rev-parse', 'HEAD');
-  writeFileSync(join(repo, 'entry.txt'), 'updated\n');
-  git('add', 'entry.txt');
-  git('commit', '-qm', '#0000 unrelated');
+  importFixtureHistory(repo, [
+    {message: 'baseline'},
+    {message: '#9000 shared\n\n涉及 #3010', files: {'entry.txt': '資料🙂\n'}},
+    {message: '#0000 unrelated', files: {'entry.txt': 'updated\n'}},
+  ]);
+  const [base, id] = git('rev-parse', 'HEAD~2', 'HEAD~1').split(/\r?\n/);
 
   const data = collect('--range', base + '..HEAD', '--with-diff', '--pretty');
   assert.deepEqual(data.summary, { issue_count: 2, commit_count: 2, unlabeled_count: 1 });
@@ -176,36 +172,38 @@ test('oversized commits split into bounded batches and stop reading at the globa
   const repo = mkdtempSync(join(tmpdir(), 'redmine-large-commit-'));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { windowsHide: true, maxBuffer: 3 * 1024 * 1024 });
-  git('init', '-q');
-  configureFixtureIdentity(repo);
-  git('config', 'core.autocrlf', 'false');
-  for (let i = 0; i < 50; i++) writeFileSync(join(repo, 'item-' + i), 'x'.repeat(34 * 1024) + i + '\n');
-  git('add', '.'); git('commit', '-qm', '#1234 large commit');
-  function collect(name, ...options) {
+  const wide = {}, oversized = {};
+  for (let i = 0; i < 50; i++) {
+    wide['item-' + i] = 'x'.repeat(34 * 1024) + i + '\n';
+    oversized['item-' + i] = (i ? 'small' : 'z'.repeat(2 * 1024 * 1024)) + '\n';
+  }
+  importFixtureHistory(repo, [
+    {message: '#1234 large commit', files: wide},
+    {message: '#1234 oversized first file', files: oversized},
+  ]);
+  function collect(name, ref, ...options) {
     const trace = join(repo, '.git', name + '.jsonl');
-    const result = JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, '--commits', 'HEAD', '--with-diff', ...options], {
+    const result = JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, '--commits', ref, '--with-diff', ...options], {
       encoding: 'utf8', env: { ...process.env, GIT_TRACE2_EVENT: trace },
     }));
     const events = readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse);
     return { files: result.issues['1234'].commits[0].files, shows: events.filter(e => e.event === 'cmd_name' && e.name === 'show').length };
   }
-  const all = collect('all', '--max-diff-lines', '3', '--max-total-diff-lines', '150');
+  const all = collect('all', 'HEAD~1', '--max-diff-lines', '3', '--max-total-diff-lines', '150');
   assert.equal(all.shows, 3, 'the 50-file request and two 25-file batches');
-  const patches = git('show', '--format=', '-M', 'HEAD').toString('utf8').trimEnd().split(/\n(?=diff --git )/);
+  const patches = git('show', '--format=', '-M', 'HEAD~1').toString('utf8').trimEnd().split(/\n(?=diff --git )/);
   assert.equal(patches.length, 50);
   assert.equal(all.files.length, patches.length);
   for (const [i, patch] of patches.entries()) {
     const lines = patch.split('\n');
     assert.deepEqual(all.files[i].diff, { patch: lines.slice(0, 3).join('\n'), truncated: true, total_lines: lines.length });
   }
-  const first = collect('first', '--max-total-diff-chars', '180');
+  const first = collect('first', 'HEAD~1', '--max-total-diff-chars', '180');
   assert.equal(first.shows, 2, 'only the first half is needed after the initial overflow');
   assert.equal(first.files[0].diff.patch.length, 180);
   assert.ok(first.files.slice(1).every(file => file.diff.omitted === 'total_budget'));
 
-  for (let i = 0; i < 50; i++) writeFileSync(join(repo, 'item-' + i), (i ? 'small' : 'z'.repeat(2 * 1024 * 1024)) + '\n');
-  git('add', '.'); git('commit', '-qm', '#1234 oversized first file');
-  const oversizedFirst = collect('large-first', '--max-total-diff-chars', '1000');
+  const oversizedFirst = collect('large-first', 'HEAD', '--max-total-diff-chars', '1000');
   assert.equal(oversizedFirst.shows, 2, 'one capped probe and one single-file show for the first patch');
   assert.equal(oversizedFirst.files[0].diff.patch.length, 1000);
   assert.ok(oversizedFirst.files.slice(1).every(file => file.diff.omitted === 'total_budget'));
@@ -215,16 +213,17 @@ test('speculative batches never run custom diff drivers for omitted paths', (t) 
   const repo = mkdtempSync(join(tmpdir(), 'redmine-diff-driver-'));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { windowsHide: true });
-  git('init', '-q');
-  configureFixtureIdentity(repo);
-  git('config', 'core.autocrlf', 'false');
-  writeFileSync(join(repo, '.gitattributes'), '*.dat diff=checksum\n');
-  git('add', '.'); git('commit', '-qm', 'attributes');
-  writeFileSync(join(repo, 'a.txt'), 'x'.repeat(1024) + '\n');
+  const attributes = '*.dat diff=checksum\n';
+  const files = {'a.txt': 'x'.repeat(1024) + '\n'};
   // Keep the expensive paths after the first plain-text patch in Git order.
-  for (let i = 0; i < 6; i++) writeFileSync(join(repo, 'z' + i + '.dat'), "console.log('converted fixture');\n");
-  git('add', '.'); git('commit', '-qm', '#1234 diff driver');
-  git('config', 'diff.checksum.textconv', 'node');
+  for (let i = 0; i < 6; i++) files['z' + i + '.dat'] = "console.log('converted fixture');\n";
+  importFixtureHistory(repo, [
+    {message: 'attributes', files: {'.gitattributes': attributes}},
+    {message: '#1234 diff driver', files},
+  ]);
+  // Git reads the working-tree attributes when selecting the external diff driver.
+  writeFileSync(join(repo, '.gitattributes'), attributes);
+  appendFileSync(join(repo, '.git', 'config'), '\n[core]\n\tautocrlf = false\n[diff "checksum"]\n\ttextconv = node\n');
   assert.match(git('show', '--format=', '-M', 'HEAD', '--', 'z0.dat').toString('utf8'), /\+converted fixture/);
   const trace = join(repo, '.git', 'driver-trace.jsonl');
   const result = JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, '--commits', 'HEAD', '--with-diff',
