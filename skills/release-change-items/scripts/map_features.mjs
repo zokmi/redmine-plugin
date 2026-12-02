@@ -10,6 +10,14 @@ const normalize = path => path.replaceAll('\\', '/').replace(/^[./]+/, '');
 // UTF-8 byte order gives the same Unicode code point ordering as Python's sorted().
 const compare = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
 
+function sortPaths(paths) {
+  // UTF-16 and UTF-8 order agree throughout the BMP except for surrogate units.
+  if (!paths.some(path => /[\ud800-\udfff]/.test(path))) return paths.sort();
+  const keys = paths.map(path => ({ path, bytes: Buffer.from(path) }));
+  keys.sort((a, b) => Buffer.compare(a.bytes, b.bytes));
+  return keys.map(entry => entry.path);
+}
+
 function* routingFiles(directory) {
   let entries;
   try { entries = readdirSync(directory, { withFileTypes: true }); } catch { return; }
@@ -56,7 +64,7 @@ function buildIndex(repo) {
       parent = parent.slice(0, slash);
       prefix = prefixes.get(parent);
     }
-    index.set(dir, [...routes].map(route => prefix ? ('/' + prefix + '/' + route).replaceAll('//', '/') : '/' + route).sort(compare));
+    index.set(dir, sortPaths([...routes].map(route => prefix ? ('/' + prefix + '/' + route).replaceAll('//', '/') : '/' + route)));
   }
   return index;
 }
@@ -70,19 +78,27 @@ function mapFiles(index, paths, compact) {
   }
   const groups = new Map(), missing = new Set();
   const filesKey = compact ? 'relative_files' : 'files';
+  const owners = new Map();
+  function routeDirectory(dir) {
+    if (dir === '.' || index.has(dir)) return dir;
+    let parent = owners.get(dir);
+    if (parent !== undefined) return parent;
+    parent = posix.dirname(dir);
+    while (parent !== '.' && (!index.has(parent) || containers.has(parent))) parent = posix.dirname(parent);
+    // A release may contain thousands of directories that are only visited once.
+    if (owners.size >= 4096) owners.clear();
+    owners.set(dir, parent);
+    return parent;
+  }
   for (const raw of paths) {
-    const path = normalize(raw), dir = posix.dirname(path);
-    let probe = dir;
-    while (probe !== '.' && (!index.has(probe) || (probe !== dir && containers.has(probe)))) {
-      probe = posix.dirname(probe);
-    }
+    const path = normalize(raw), probe = index.size ? routeDirectory(posix.dirname(path)) : '.';
     if (probe === '.') { missing.add(path); continue; }
     if (!groups.has(probe)) groups.set(probe, { app: path.split('/')[0], dir: probe, routes: index.get(probe), [filesKey]: [] });
     groups.get(probe)[filesKey].push(compact ? path.slice(probe.length + 1) : path);
   }
   return {
     routes: [...groups.values()].sort((a, b) => compare(a.app, b.app) || compare(a.dir, b.dir)),
-    unmapped: [...missing].sort(compare),
+    unmapped: sortPaths([...missing]),
   };
 }
 

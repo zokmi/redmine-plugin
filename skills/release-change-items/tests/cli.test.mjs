@@ -29,6 +29,75 @@ function run(name, args, input, env) {
   return JSON.parse(result.stdout);
 }
 
+function runWithHook(name, hook, args, input) {
+  const script = fileURLToPath(new URL(`../scripts/${name}.mjs`, import.meta.url));
+  const result = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(hook),
+    script, ...args], { input, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+test('release logs consume Git lines without asynchronous iteration per file', t => {
+  const repo = workspace(t);
+  execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+  const message = '#123 實際變更';
+  const files = Array.from({length: 64}, (_, i) => 'source-' + String(i).padStart(2, '0') + '.ts');
+  const empty = 'commit refs/heads/main\ncommitter Test <t@example.invalid> 1599999999 +0000\ndata 10\n#999 empty\n\n';
+  const stream = empty + 'commit refs/heads/main\ncommitter Test <t@example.invalid> 1600000000 +0000\ndata ' +
+    Buffer.byteLength(message) + '\n' + message + '\n' + files.map(file => 'M 100644 inline ' + file + '\ndata 3\nok\n\n').join('') + '\ndone\n';
+  execFileSync('git', ['-C', repo, 'fast-import', '--quiet'], { input: stream });
+  const hook = `
+    import readline from 'node:readline'; import {syncBuiltinESMExports} from 'node:module';
+    const create = readline.createInterface;
+    readline.createInterface = (...args) => {
+      const lines = create(...args);
+      lines[Symbol.asyncIterator] = () => { throw Error('allocated an asynchronous iterator for Git lines'); };
+      return lines;
+    }; syncBuiltinESMExports();`;
+  const result = runWithHook('collect_changes', hook, ['--repo', repo, '--range', 'main']);
+  assert.deepEqual(result.issues[0].code, files.map(name => 'A ' + name));
+  assert.ok(result.issues[0].commits[0].endsWith(message));
+  assert.ok(result.issues[1].commits[0].endsWith('#999 empty'));
+  assert.deepEqual(result.issues[1].code, []);
+});
+
+test('repeated nested file directories reuse the same route resolution across groups', t => {
+  const repo = workspace(t);
+  write(repo, 'app/routes.ts', "import { PageComponent } from './page/index'; const r = {path:'page',component:PageComponent};");
+  const probe = 'app/page/shared/deep';
+  const files = Array.from({length: 27}, (_, i) => (i % 2 ? probe : 'api/no/route') + '/' + i + '.ts');
+  const hook = `
+    import path from 'node:path';
+    const dirname = path.posix.dirname;
+    let calls = 0;
+    path.posix.dirname = function(value) {
+      if (value === 'app/page/shared/deep' && ++calls > 1) throw Error('walked the same directory again');
+      return dirname(value);
+    };`;
+  const result = runWithHook('map_features', hook, ['--repo', repo, '--files-from', '-', '--compact'],
+    JSON.stringify({ issues: [{ code: files.map(file => 'M ' + file) }] }));
+  assert.deepEqual(result.routes[0].relative_files, files.filter(f => f.startsWith('app/')).map(f => f.slice('app/page/'.length)));
+  assert.deepEqual(result.unmapped, files.filter(f => f.startsWith('api/')).sort());
+});
+
+test('unmapped path ordering preserves UTF-8 ties without encoding paths for every comparison', t => {
+  const repo = workspace(t);
+  const bmp = Array.from({length: 60}, (_, i) => 'sort-文件' + (i * 37 % 101));
+  for (const files of [bmp, [...bmp, 'sort-\ufffd', 'sort-\ud800', 'sort-\ue001', 'sort-𐀀', 'sort-\udfff']]) {
+    const limit = files === bmp ? 0 : files.length;
+    const hook = `
+      const from = Buffer.from;
+      let encodings = 0;
+      Buffer.from = function(value, ...rest) {
+        if (typeof value === 'string' && value.startsWith('sort-') && ++encodings > ${limit}) throw Error('re-encoded sort paths');
+        return from.call(this, value, ...rest);
+      };`;
+    const result = runWithHook('map_features', hook, ['--repo', repo, '--files-from', '-', '--compact'],
+      JSON.stringify({ issues: [{ code: files.map(f => 'M ' + f) }] }));
+    assert.deepEqual(result.unmapped, [...files].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))));
+  }
+});
+
 test('Git range and history preserve grouping, status, renamed destinations and merge exclusion', (t) => {
   const repo = workspace(t);
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();

@@ -40,9 +40,8 @@ async function readLog(repo, range, ids, consume, { ranks, tentative = false } =
     }
     if (!inMessage && (end !== line.length - 1 || !Number.isFinite(commit.rank))) retry = true;
   }
-  child.stdout.setEncoding('utf8');
-  for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
-    if (retry) continue;
+  function readLine(line) {
+    if (retry) return;
     if (inMessage) {
       readMessage(line);
     } else if (line.startsWith('\x02')) {
@@ -51,7 +50,7 @@ async function readLog(repo, range, ids, consume, { ranks, tentative = false } =
       const [sha, subject, , date] = line.slice(1, start).split('\x01');
       commit = date === undefined ? undefined : { sha: sha.slice(0, 8), subject, date, files: [] };
       if (ranks) {
-        if (start < 0 || !commit) { retry = true; continue; }
+        if (start < 0 || !commit) { retry = true; return; }
         commit.rank = Infinity;
         readMessage(line.slice(start + 1));
       }
@@ -60,6 +59,22 @@ async function readLog(repo, range, ids, consume, { ranks, tentative = false } =
       if (columns.length >= 2) commit.files.push([columns[0], columns.at(-1)]);
     }
   }
+  child.stdout.setEncoding('utf8');
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  // Git can emit one line per changed file. Consume each batch of lines as the pipe delivers it.
+  await new Promise((resolve, reject) => {
+    lines.once('close', resolve);
+    lines.once('error', reject);
+    lines.on('line', line => {
+      try { readLine(line); }
+      catch (error) {
+        retry = true;
+        reject(error);
+        lines.close();
+        child.kill();
+      }
+    });
+  });
   const result = await outcome;
   if (tentative && (result !== 0 || retry || inMessage)) return false;
   if (result instanceof Error) throw result;
