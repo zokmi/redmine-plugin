@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
-import { isObject, type JsonObject } from './formatting.js';
+import { isObject, records, type JsonObject } from './formatting.js';
 import type { Site, SiteRegistry } from './sites.js';
 import { TransportError } from './transport.js';
 
@@ -18,7 +18,7 @@ interface Read {
   issue?: JsonObject;
 }
 interface Entry extends Read {
-  issue: JsonObject;
+  issue: JsonObject & { journals: JsonObject[] };
   size: number;
   expires: number;
   timer: NodeJS.Timeout;
@@ -85,7 +85,7 @@ class JournalSnapshots {
 
   async page(
     query: Query, token: string | null, signal: AbortSignal,
-    load: () => Promise<JsonObject>, format: (raw: JsonObject) => JsonObject,
+    load: () => Promise<JsonObject>, format: (raw: JsonObject, journals: JsonObject[]) => JsonObject,
   ): Promise<JsonObject> {
     if (token !== null) {
       const entry = this.entries.get(token);
@@ -93,7 +93,7 @@ class JournalSnapshots {
           entry.query.issueId !== query.issueId || entry.query.includes !== query.includes) {
         throw new TransportError('invalid_request', '歷程快照已失效或查詢條件不同，請不帶快照從首頁重新查詢');
       }
-      const detail = format(entry.issue);
+      const detail = format(entry.issue, entry.issue.journals);
       if ('journals_next_offset' in detail) detail.journals_snapshot = token;
       return detail;
     }
@@ -102,11 +102,13 @@ class JournalSnapshots {
     const release = () => { this.pending.delete(read); };
     signal.addEventListener('abort', release, { once: true });
     try {
-      const issue = await load();
-      read.issue = issue;
-      const detail = format(issue);
+      const raw = await load();
+      read.issue = raw;
+      const journals = records(raw.journals);
+      const detail = format(raw, journals);
       if (!('journals_next_offset' in detail) || !this.pending.has(read)) return detail;
-      const size = await retainedSize(issue, signal);
+      // Keep the original byte budget even when malformed entries are dropped from the cached list.
+      const size = await retainedSize(raw, signal);
       if (size > MAX_BYTES || !this.pending.has(read)) return detail;
       while (this.entries.size >= MAX_ENTRIES || this.bytes + size > MAX_BYTES) {
         const [oldToken, oldest] = this.entries.entries().next().value!;
@@ -114,7 +116,7 @@ class JournalSnapshots {
       }
       const nextToken = randomBytes(18).toString('base64url');
       const timer = setTimeout(() => this.remove(nextToken, entry), TTL_MS).unref();
-      const entry: Entry = { query, issue, size, timer, expires: performance.now() + TTL_MS };
+      const entry: Entry = { query, issue: { ...raw, journals }, size, timer, expires: performance.now() + TTL_MS };
       this.entries.set(nextToken, entry);
       this.bytes += size;
       detail.journals_snapshot = nextToken;

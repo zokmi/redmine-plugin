@@ -164,6 +164,12 @@ test('configured upload root enforces containment and private ACL', { skip: proc
 });
 
 
+test('foreground uploads size their payload read while observing EOF and the actual byte limit', { skip: process.platform !== 'win32' }, async () => {
+  const {spawnSync} = await import('node:child_process');
+  const result = spawnSync(process.execPath, ['--experimental-test-module-mocks', 'test-support/upload-source-reads.mjs'], {encoding:'utf8'});
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test('borrow returns data and preserves record when metadata replacement is blocked', { skip: process.platform !== 'win32' }, async () => {
   const { createWindowsAttachmentStore } = await import('../dist/storage/windows-store.js');
   const { openFile } = await import('../dist/storage/windows-handles.js');

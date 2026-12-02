@@ -77,6 +77,10 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.deepEqual(tools.map((tool) => tool.name), expected.map((tool) => tool.name));
   // Check the additional optional inputs separately from the captured fixture.
   const current = withoutSchemaTitles(tools);
+  const attachmentFields = current.find(({ name }) => name === 'list_attachments').inputSchema.properties;
+  assert.deepEqual(attachmentFields.filename?.anyOf, [{ type: 'string' }, { type: 'null' }]);
+  assert.equal(attachmentFields.filename.default, null);
+  delete attachmentFields.filename;
   const listFields = current.find(({ name }) => name === 'list_issues').inputSchema.properties;
   assert.equal(listFields.ids_only.type, 'boolean');
   assert.equal(listFields.ids_only.default, false);
@@ -358,6 +362,45 @@ test('compact_journal_values validates journals and description_section before m
   assert.equal(reads, 0);
 });
 
+test('list_attachments filename matches raw names per site, preserving duplicates, order and issue lookup results', async (t) => {
+  const name = '驗收 <north>.pdf';
+  const row = (id, filename) => ({ id, filename, filesize: 100 + id, author: { id: 5, name: 'QA' }, created_on: '2026-12-02' });
+  const client = await connect(t, ['north', 'south', 'missing', 'denied'], (site, method, path, opts) => {
+    assert.deepEqual([method, path, opts.query], ['GET', '/issues/42.json', { include: 'attachments' }]);
+    if (site === 'missing') throw new TransportError('not_found', 'missing issue');
+    if (site === 'denied') throw new TransportError('network', 'unavailable');
+    const attachments = site === 'north' ? [row(8, name), row(7, '驗收 &lt;north&gt;.pdf'), row(6, name)] : [];
+    return ok({ issue: { attachments } });
+  });
+  const args = { issue_id: 42 };
+  const original = await call(client, 'list_attachments', args);
+  assert.deepEqual(original, await call(client, 'list_attachments', { ...args, filename: null }));
+  assert.ok(!Object.hasOwn(original.sites.north, 'total_attachments'));
+  const filtered = await call(client, 'list_attachments', { ...args, filename: name });
+  assert.deepEqual(filtered.found_in, ['north', 'south']);
+  assert.equal(filtered.issue_id, 42);
+  assert.deepEqual(filtered.sites.north, { total_attachments: 3, attachments: [original.sites.north.attachments[0], original.sites.north.attachments[2]] });
+  assert.equal(filtered.sites.north.attachments[0].filename, wrapped('驗收 &lt;north&gt;.pdf'));
+  assert.deepEqual(filtered.sites.south, { total_attachments: 0, attachments: [] });
+  assert.equal(filtered.sites.missing, null);
+  assert.deepEqual(filtered.sites.denied, original.sites.denied);
+});
+
+test('list_attachments filename treats empty, JSON-looking, case and whitespace names literally', async (t) => {
+  const names = ['null', '[1]', '{"附件":42}', 'Report.PDF', ' Report.PDF ', 'é.pdf', '*.PDF', ''];
+  const client = await connect(t, ['one'], () => ok({ issue: { attachments: names.map((filename, id) => ({ id, filename })) } }));
+  for (const [id, filename] of names.entries()) {
+    const result = await call(client, 'list_attachments', { issue_id: 42, filename });
+    assert.deepEqual(result.sites.one.attachments.map(row => row.id), [id]);
+    assert.equal(result.sites.one.total_attachments, names.length);
+  }
+  for (const filename of ['missing', 'report.pdf', 'e\u0301.pdf']) {
+    const result = await call(client, 'list_attachments', { issue_id: 42, filename });
+    assert.deepEqual(result.sites.one, { total_attachments: names.length, attachments: [] });
+  }
+  await error(client, 'list_attachments', { issue_id: 42, filename: 42 }, /filename/);
+});
+
 test('multi-site write requires site', async (t) => {
   const client = await connect(t, ['north', 'south'], () => assert.fail('Unrouted write'));
   for (const [name, args] of [
@@ -487,6 +530,30 @@ test('issue detail preserves journal pagination, summaries, and per-site lookup 
   const full = await call(client, 'get_issue', { ...args, site: 'hit', journals_offset: 2 });
   assert.equal(full.sites.hit.description, wrapped('😀'.repeat(601)));
   assert.deepEqual(full.sites.hit.custom_fields, { '&lt;Choice&gt;': { id: 3, value: [wrapped('&lt;one&gt;'), 2] } });
+});
+
+test('snapshot continuations visit only the requested records after the first page filters malformed entries', async (t) => {
+  const newest = Proxy.revocable({ id: 4 }, {});
+  let gets = 0;
+  const client = await connect(t, ['north'], () => {
+    gets++;
+    return ok({ issue: { id: 42, journals: [null, { id: 1 }, [], { id: 2 }, 'invalid', { id: 3 }, newest.proxy] } });
+  });
+  const args = { site: 'north', issue_id: 42, include: ['journals'], journals_limit: 2, journals_only: true };
+  const first = (await call(client, 'get_issue', args)).sites.north;
+  assert.deepEqual(first.journals.map(row => row.id), [3, 4]);
+  assert.equal(first.journals_total, 4);
+  assert.equal(first.journals_next_offset, 2);
+  assert.equal(typeof first.journals_snapshot, 'string');
+  // Any subsequent inspection of this off-page record (including Array.isArray) will throw.
+  newest.revoke();
+  const last = (await call(client, 'get_issue', {
+    ...args, journals_offset: first.journals_next_offset, journals_snapshot: first.journals_snapshot,
+  })).sites.north;
+  assert.deepEqual(last.journals?.map(row => row.id), [1, 2], 'the continuation must not rescan the newest records');
+  assert.equal(last.journals_total, 4);
+  assert.ok(!('journals_next_offset' in last));
+  assert.equal(gets, 1);
 });
 
 test('journal snapshots preserve independent views across pages and MCP sessions', async (t) => {

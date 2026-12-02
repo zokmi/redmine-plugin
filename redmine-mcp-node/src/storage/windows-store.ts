@@ -27,10 +27,28 @@ function file(parent: H, name: string, mode: 'open' | 'create', access: 'read' |
   }
   return h;
 }
-function bounded(h: H, max: number): Buffer {
+function bounded(h: H, max: number, purpose: 'record' | 'upload' = 'record'): Buffer {
   if (!Number.isSafeInteger(max) || max < 0) throw new Error('Invalid size limit');
-  const chunks: Buffer[] = []; let size = 0;
-  while (true) { const b = readHandle(h, Math.min(65536, max - size + 1)); size += b.length; if (size > max) throw new Error('File exceeds size limit'); if (!b.length) return Buffer.concat(chunks); chunks.push(b); }
+  const chunkSize = 65536;
+  let expected: number | undefined;
+  if (purpose === 'upload') {
+    const bytes = fileSize(h);
+    if (bytes <= max && bytes <= 16 * 1024 * 1024) expected = bytes;
+  }
+  const chunks: Buffer[] = [];
+  let size = 0, request = expected === undefined ? chunkSize : Math.max(1, expected);
+  while (true) {
+    const chunk = readHandle(h, Math.min(request, max - size + 1));
+    if (!chunk.length) {
+      if (chunks.length === 1 && size === expected) return chunks[0];
+      return Buffer.concat(chunks, size);
+    }
+    size += chunk.length;
+    if (size > max) throw new Error('File exceeds size limit');
+    chunks.push(chunk);
+    // The handle may still see writes. Confirm EOF even after reading the measured size.
+    request = size === expected ? 1 : chunkSize;
+  }
 }
 function jsonWrite(parent: H, name: string, record: ItemRecord, mode: 'publish' | 'refresh' | 'transition'): void {
   const durable = mode === 'transition';
@@ -91,7 +109,7 @@ export function createWindowsAttachmentStore(options: {root: string; clock?: () 
           filename(parts[3]); const r = root(handles), site = child(r, parts[0], false, handles), locks = child(site, 'locks', false, handles); lock(locks, parts[2], handles);
           const records = child(site, 'records', false, handles), rh = file(records, `${parts[2]}.json`, 'open', 'read', handles), rec = parseItemRecord(JSON.parse(bounded(rh, 65536).toString('utf8')));
           if (rec.site_key !== parts[0] || rec.item_id !== parts[2] || rec.filename !== parts[3] || !['active','archive_published'].includes(rec.state)) throw new Error('Invalid managed record');
-          const active = child(site, 'active', false, handles), item = child(active, parts[2], false, handles), fh = file(item, parts[3], 'open', 'read', handles), data = bounded(fh, max);
+          const active = child(site, 'active', false, handles), item = child(active, parts[2], false, handles), fh = file(item, parts[3], 'open', 'read', handles), data = bounded(fh, max, 'upload');
           closeHandle(rh); handles.splice(handles.indexOf(rh), 1);
           const updated = {...rec, last_used_at: timestamp(clock)};
           const refresh = () => jsonWrite(records, `${parts[2]}.json`, updated, 'refresh');
@@ -115,7 +133,7 @@ export function createWindowsAttachmentStore(options: {root: string; clock?: () 
         }
         if (target.toLowerCase() === rootPath.toLowerCase()) throw new Error('Invalid source');
         if (uploadRoot === null) throw new Error('Upload root required for unmanaged source');
-        { const boundary = path.win32.resolve(uploadRoot), relative = path.win32.relative(boundary, target); if (!relative || relative === '..' || relative.startsWith('..\\') || path.win32.isAbsolute(relative)) throw new Error('Source outside upload root'); const b = openDirectory(boundary); handles.push(b); verifyPrivateHandle(b, true); const components = relative.split(path.win32.sep); const leaf = components.pop()!; let current = b; for (const component of components) current = child(current, component, false, handles); const h = file(current, leaf, 'open', 'read', handles); return bounded(h, max); }
+        { const boundary = path.win32.resolve(uploadRoot), relative = path.win32.relative(boundary, target); if (!relative || relative === '..' || relative.startsWith('..\\') || path.win32.isAbsolute(relative)) throw new Error('Source outside upload root'); const b = openDirectory(boundary); handles.push(b); verifyPrivateHandle(b, true); const components = relative.split(path.win32.sep); const leaf = components.pop()!; let current = b; for (const component of components) current = child(current, component, false, handles); const h = file(current, leaf, 'open', 'read', handles); return bounded(h, max, 'upload'); }
       } finally { closeAll(handles); }
     },
   };

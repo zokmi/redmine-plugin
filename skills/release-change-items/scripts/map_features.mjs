@@ -100,8 +100,8 @@ function main() {
   } });
   if (opts.help) { console.log(help); return; }
   const indent = opts.compact ? 0 : 1;
-  const index = buildIndex(opts.repo);
   if (opts['list-all']) {
+    const index = buildIndex(opts.repo);
     const route_count = [...index.values()].reduce((sum, routes) => sum + routes.length, 0);
     console.log(JSON.stringify({ route_count, index: Object.fromEntries(index) }, null, indent));
     return;
@@ -115,6 +115,9 @@ function main() {
     }
   }
   if (!files.length) throw new Error('請提供 --files 或 --files-from，或改用 --list-all。');
+  // mapFiles reports paths whose parent is "." as unmapped without consulting routes.
+  const needsRoutes = files.some(file => posix.dirname(normalize(file)) !== '.');
+  const index = needsRoutes ? buildIndex(opts.repo) : new Map();
   console.log(JSON.stringify({ repo: opts.repo, ...mapFiles(index, files, opts.compact) }, null, indent));
 }
 

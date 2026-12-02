@@ -83,9 +83,9 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
         return raw.issue;
       };
       if (section) return formatIssueSection(await load(), section);
-      const format = (issue: JsonObject) => formatIssueDetail(issue, options);
-      if (token === null && !include?.includes('journals')) return format(await load());
-      return snapshots.page({ site: target, issueId: issue_id, includes }, token, signal, load, format);
+      if (token === null && !include?.includes('journals')) return formatIssueDetail(await load(), options);
+      return snapshots.page({ site: target, issueId: issue_id, includes }, token, signal, load,
+        (issue, journals) => formatIssueDetail(issue, options, journals));
     }, { signal, timeoutMs, noneOnNotFound: true });
     return { issue_id, found_in: result.foundIn, sites: result.payload };
   });

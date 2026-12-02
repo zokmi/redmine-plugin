@@ -29,3 +29,13 @@ test('snapshot entry, byte and age limits keep the current page available', asyn
   now = 60_001;
   await assert.rejects(read(second), /快照/);
 });
+
+test('discarded malformed journals still count toward the original snapshot size limit', async (t) => {
+  const cache = journalSnapshots({});
+  const site = {};
+  t.after(() => cache.invalidate(site));
+  const first = await cache.page({ site, issueId: 7, includes: 'journals' }, null, new AbortController().signal,
+    async () => ({ journals: [{ id: 1 }, 'x'.repeat(17 * 1024 * 1024), { id: 2 }] }),
+    () => ({ journals_next_offset: 1 }));
+  assert.deepEqual(first, { journals_next_offset: 1 });
+});

@@ -92,8 +92,7 @@ function formatJournal(raw: JsonObject, summary: boolean, indexes?: Map<string, 
 
 const relationKeys = ['id', 'issue_id', 'issue_to_id', 'relation_type', 'delay'];
 
-function journalPage(raw: JsonObject, summary: boolean, limit: number, offset: number, compact: boolean): JsonObject {
-  const journals = records(raw.journals);
+function journalPage(journals: JsonObject[], summary: boolean, limit: number, offset: number, compact: boolean): JsonObject {
   if (!journals.length) return {};
   const end = Math.max(0, journals.length - offset);
   const start = Math.max(0, end - limit);
@@ -112,8 +111,9 @@ export function formatIssueDetail(
   { summary, journals_limit: limit, journals_offset: offset, journals_only, compact_journal_values = false }: {
     summary: boolean; journals_limit: number; journals_offset: number; journals_only?: boolean; compact_journal_values?: boolean;
   },
+  journals = records(raw.journals),
 ): JsonObject {
-  const page = journalPage(raw, summary, limit, offset, compact_journal_values);
+  const page = journalPage(journals, summary, limit, offset, compact_journal_values);
   if (journals_only) {
     return {
       id: raw.id ?? null, updated_on: raw.updated_on ?? null, journals_only: true,

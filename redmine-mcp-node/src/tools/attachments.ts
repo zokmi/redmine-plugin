@@ -75,10 +75,12 @@ function mime(name: string): string {
   return lookupMime(name) || 'application/octet-stream';
 }
 export function registerAttachments(tools: ToolRegistry, sites: SiteRegistry, store: AttachmentStore, timeoutMs?: number): void {
-  tools.register(attachmentContracts.list_attachments, async ({ issue_id, site }, signal) => {
+  tools.register(attachmentContracts.list_attachments, async ({ issue_id, site, filename }, signal) => {
     const result = await fanOut(sites.resolve(site), async (target, signal) => {
       const raw = await requestObject(target, 'GET', `/issues/${issue_id}.json`, { signal, query: { include: 'attachments' } });
-      return { attachments: records(object(raw.issue).attachments).map(formatAttachment) };
+      const rows = records(object(raw.issue).attachments);
+      const selected = filename == null ? rows : rows.filter(row => row.filename === filename);
+      return { ...(filename != null && { total_attachments: rows.length }), attachments: selected.map(formatAttachment) };
     }, { signal, timeoutMs, noneOnNotFound: true });
     return { issue_id, found_in: result.foundIn, sites: result.payload };
   });

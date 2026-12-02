@@ -177,3 +177,52 @@ test('compact route groups preserve file order, duplicates and the exact repo-re
   const unmapped = ['--repo', repo, '--files', 'zz.cs', 'aa.cs', 'zz.cs', '--compact'];
   assert.deepEqual(run('map_features', unmapped), { repo, routes: [], unmapped: ['aa.cs', 'zz.cs'] });
 });
+
+test('route discovery runs only when the request can use the index', t => {
+  const repo = workspace(t);
+  write(repo, 'app/routes.ts', "import { PageComponent } from './leaf/page'; const r = {path:'page',component:PageComponent};");
+  const trace = join(repo, 'directory-read-count');
+  const hook = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const read = fs.readdirSync;
+    let calls = 0;
+    fs.readdirSync = (...args) => { calls++; return read(...args); };
+    syncBuiltinESMExports();
+    process.on('exit', () => fs.writeFileSync(process.env.ROUTE_READ_TRACE, String(calls)));`;
+  const script = fileURLToPath(new URL('../scripts/map_features.mjs', import.meta.url));
+  function traced(args, input) {
+    const result = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(hook),
+      script, '--repo', repo, ...args], { input, encoding: 'utf8', env: { ...process.env, ROUTE_READ_TRACE: trace } });
+    assert.ifError(result.error);
+    return { ...result, scans: Number(readFileSync(trace, 'utf8')) };
+  }
+  const roots = traced(['--files', '.\\package.json', '--compact', '--files-from', '-'],
+    JSON.stringify({ issues: [{ build: ['M package.json'], config: ['M ./web.config'], sql: ['A schema.sql'] }] }));
+  assert.equal(roots.status, 0, roots.stderr);
+  assert.equal(roots.stdout, JSON.stringify({ repo, routes: [], unmapped: ['package.json', 'schema.sql', 'web.config'] }) + '\n');
+  assert.equal(roots.scans, 0);
+  for (const issues of [[], [{ doc: ['M docs/guide.md'] }]]) {
+    write(repo, 'changes.json', JSON.stringify({ issues }));
+    const empty = traced(['--files-from', join(repo, 'changes.json')]);
+    assert.equal(empty.status, 1);
+    assert.equal(empty.stdout, '');
+    assert.equal(empty.stderr.trim(), '請提供 --files 或 --files-from，或改用 --list-all。');
+    assert.equal(empty.scans, 0);
+  }
+  const invalid = traced(['--files-from', '-'], '{');
+  assert.equal(invalid.status, 1);
+  assert.equal(invalid.stdout, '');
+  assert.match(invalid.stderr, /JSON/i);
+  assert.equal(invalid.scans, 0);
+  const mixed = traced(['--files', 'package.json', '--files-from', '-'], JSON.stringify({ issues: [{ sql: ['M app/leaf/schema.sql'] }] }));
+  assert.equal(mixed.status, 0, mixed.stderr);
+  assert.deepEqual(JSON.parse(mixed.stdout), { repo, routes: [
+    { app: 'app', dir: 'app/leaf', routes: ['/page'], files: ['app/leaf/schema.sql'] },
+  ], unmapped: ['package.json'] });
+  assert.ok(mixed.scans > 0);
+  const all = traced(['--list-all', '--files-from', '-'], 'invalid JSON');
+  assert.equal(all.status, 0, all.stderr);
+  assert.deepEqual(JSON.parse(all.stdout), { route_count: 1, index: { 'app/leaf': ['/page'] } });
+  assert.ok(all.scans > 0);
+});
