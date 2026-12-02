@@ -529,3 +529,31 @@ test('ordinary BMP patch budgets count emitted characters and lines without per-
   assert.equal(result.diff_budget.emitted_chars,950);
   assert.equal(result.diff_budget.emitted_lines,patch.patch.split('\n').length-Number(patch.patch.endsWith('\n')));
 });
+
+test('multi-issue history reuses parsed Unicode and placeholder labels across unlimited queries', t => {
+  const repo = historyFixture(t, [
+    {message:'ordinary\n\n#0000'},
+    {message:'#123٤٥ #456 match\n\n'+'long-body-marker #123456\n'.repeat(350)},
+    {message:'#123 #123 repeated'},
+    {message:'separate'},
+  ]);
+  const queries=['000','0000','123','1234','456'];
+  const args=['--repo',repo,'--issues',queries.join(',')];
+  const expected=new Map();
+  for(const id of queries){
+    const out=run(repo,['--issues',id]);
+    for(const c of [...Object.values(out.issues).flatMap(group=>group.commits),...out.unlabeled]) expected.set(c.full_hash,c);
+  }
+  const hook=`
+    const match=String.prototype.matchAll;
+    String.prototype.matchAll=function(pattern) {
+      if(this.includes('long-body-marker') && pattern.source.includes('[0-9]')) throw Error('rescanned parsed issue message');
+      return match.call(this,pattern);
+    };`;
+  const actual=JSON.parse(execFileSync(process.execPath,['--import','data:text/javascript,'+encodeURIComponent(hook),collector,...args],{encoding:'utf8'}));
+  assert.equal(actual.summary.commit_count,3);
+  assert.deepEqual(actual.unlabeled.map(c=>c.subject),['ordinary']);
+  assert.ok(actual.out_of_scope_issues['123٤٥'] && actual.out_of_scope_issues['123456']);
+  for(const c of [...Object.values(actual.issues).flatMap(group=>group.commits),...actual.unlabeled])
+    assert.deepEqual(c,expected.get(c.full_hash));
+});

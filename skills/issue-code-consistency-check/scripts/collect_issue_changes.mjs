@@ -44,9 +44,15 @@ function csv(text) {
   return (text ?? '').split(',').map((entry) => entry.trim()).filter(Boolean);
 }
 
-function issuesIn(subject, body) {
-  const found = Array.from((subject + '\n' + body).matchAll(/#(\p{Decimal_Number}{3,6})/gu), ([, issue]) => issue);
-  return [...new Set(found.filter((issue) => issue !== '0000'))];
+function issuesIn(subject, body, keepPlaceholder) {
+  let found;
+  for (const text of [subject, body]) {
+    if (!text.includes('#')) continue;
+    for (const [, issue] of text.matchAll(/#(\p{Decimal_Number}{3,6})/gu)) {
+      if (issue !== '0000' || keepPlaceholder) (found ??= new Set()).add(issue);
+    }
+  }
+  return found ? [...found] : [];
 }
 
 function fileChanges(block, strict) {
@@ -86,7 +92,7 @@ function logArguments(revisions, limit, { rangeHeaders, rangeStats }) {
     ...(rangeHeaders ? [] : ['--raw', '--numstat', '-M']), ...(limit ? ['-n' + limit] : []), ...revisions];
 }
 
-function parseCommitLog(bytes, { verifyHeaders, rangeHeaders, rangeStats }) {
+function parseCommitLog(bytes, { verifyHeaders, rangeHeaders, rangeStats, keepPlaceholder }) {
   const countMerges = rangeHeaders || rangeStats;
   const commits = [];
   let merges = 0;
@@ -111,7 +117,7 @@ function parseCommitLog(bytes, { verifyHeaders, rangeHeaders, rangeStats }) {
       merges++;
     } else if (header.length >= 6) {
       const [full_hash, hash, author, date, subject, body] = header;
-      const issues = issuesIn(subject, body);
+      const issues = issuesIn(subject, body, keepPlaceholder);
       if (rangeHeaders) commits.push({ hash, full_hash, issues });
       else {
         const files = fileChanges(decode(changes), rangeStats);
@@ -189,13 +195,14 @@ function searchSeparately(repo, ids, limit) {
   return [...commits.values()];
 }
 
-function recordIssueHits(groups, message, hash, limit) {
+function recordIssueHits(groups, lengths, labels, hash, limit) {
   let matched = false;
   let filled = 0;
-  for (const [, digits] of message.matchAll(/#([0-9]{3,6})/g)) {
-    // Git grep uses prefix matching: #12345 is also a hit for #123.
-    for (let length = 3; length <= digits.length; length++) {
-      const group = groups.get(digits.slice(0, length));
+  function record(digits) {
+    // Git grep matches prefixes. Only probe lengths present in this request.
+    for (const length of lengths) {
+      if (length > digits.length) break;
+      const group = groups.get(length === digits.length ? digits : digits.slice(0, length));
       if (!group) continue;
       matched = true;
       if (group.size < limit) {
@@ -204,10 +211,15 @@ function recordIssueHits(groups, message, hash, limit) {
       }
     }
   }
+  if (typeof labels === 'string') {
+    for (const [, digits] of labels.matchAll(/#([0-9]{3,6})/g)) record(digits);
+  } else {
+    for (const digits of labels) record(digits);
+  }
   return { matched, filled };
 }
 
-async function findLimitedIssueHashes(repo, queries, groups, limit) {
+async function findLimitedIssueHashes(repo, queries, groups, lengths, limit) {
   // NUL terminates both the hash and the raw message; ASCII issue markers can
   // be matched on the bytes without re-decoding Big5 or mixed-encoding text.
   const args = ['log', '--all', '--no-merges', ...queries, '-z', '--format=%H%x00%B'];
@@ -235,7 +247,7 @@ async function findLimitedIssueHashes(repo, queries, groups, limit) {
           }
           hash = field;
         } else {
-          const hit = recordIssueHits(groups, field, hash, limit);
+          const hit = recordIssueHits(groups, lengths, field, hash, limit);
           compatible = hit.matched && !/[\x1e\x1f]/.test(field);
           hash = undefined;
           remaining -= hit.filled;
@@ -265,18 +277,27 @@ async function searchIssues(repo, wanted, limit) {
       queries.join(' ').length >= 16000 || Math.abs(limit) > 2147483647) {
     return searchSeparately(repo, ids, limit);
   }
+  const lengths = [...new Set(ids.map(id => id.length))].sort();
   let details;
   if (limit > 0) {
-    if (!await findLimitedIssueHashes(repo, queries, groups, limit)) return searchSeparately(repo, ids, limit);
+    if (!await findLimitedIssueHashes(repo, queries, groups, lengths, limit)) return searchSeparately(repo, ids, limit);
   } else {
-    details = listCommits(repo, ['--all', ...queries], undefined, { verifyHeaders: true });
+    // #0000 is unlabeled in the public report, but Git still matches #000 and #0000.
+    const keepPlaceholder = groups.has('000') || groups.has('0000');
+    details = listCommits(repo, ['--all', ...queries], undefined, { verifyHeaders: true, keepPlaceholder });
     if (!details) return searchSeparately(repo, ids, limit);
     for (const commit of details) {
-      const hit = recordIssueHits(groups, commit.subject + '\n' + commit.body, commit.full_hash, Infinity);
+      const hit = recordIssueHits(groups, lengths, commit.issues, commit.full_hash, Infinity);
       if (!hit.matched) return searchSeparately(repo, ids, limit);
+      if (keepPlaceholder) {
+        const placeholder = commit.issues.indexOf('0000');
+        if (placeholder >= 0) commit.issues.splice(placeholder, 1);
+      }
     }
   }
-  const selected = [...new Set([...groups.values()].flatMap(group => [...group]))];
+  const ordered = new Set();
+  for (const group of groups.values()) for (const hash of group) ordered.add(hash);
+  const selected = [...ordered];
   if (!selected.length) return [];
   // Only the per-issue winners need file stats. --stdin avoids Windows argv
   // limits, and --no-walk reads these objects without traversing history again.
@@ -284,6 +305,7 @@ async function searchIssues(repo, wanted, limit) {
     input: selected.join('\n') + '\n', verifyHeaders: true,
   });
   if (details?.length !== selected.length) return searchSeparately(repo, ids, limit);
+  if (details.every((commit, i) => commit.full_hash === selected[i])) return details;
   const byHash = new Map(details.map(commit => [commit.full_hash, commit]));
   if (selected.some(hash => !byHash.has(hash))) return searchSeparately(repo, ids, limit);
   return selected.map(hash => byHash.get(hash));
