@@ -235,3 +235,18 @@ test('speculative batches never run custom diff drivers for omitted paths', (t) 
   const events = readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(events.filter(e => e.event === 'child_start' && e.argv?.[0] === 'node').length, 0);
 });
+
+test('the audit guide distinguishes missing code from an unavailable repo and defers optional policy checks', () => {
+  const guide = new URL('../../skills/issue-code-consistency-check/references/', import.meta.url);
+  const report = readFileSync(new URL('report-example.md', guide), 'utf8');
+  const verdict = readFileSync(new URL('verdict-guide.md', guide), 'utf8');
+  assert.match(report, /❓[^\n]*未涵蓋前端 repo/);
+  assert.match(report, /❌[^\n]*目標版本[^\n]*仍/);
+  const policy = verdict.match(/\[[^\]]*規範[^\]]*\]\(([^)]+\.md)\)/);
+  assert.ok(policy, 'read project-specific checks only when requested');
+  const rules = readFileSync(new URL(policy[1], guide), 'utf8');
+  for (const term of ['App.BLL', '*.spec.ts', 'DateTime.Now', 'AddHours(8)', 'EnableRateLimiting', 'JSDoc', 'converter']) {
+    assert.ok(rules.includes(term), term);
+    assert.ok(!verdict.includes(term), term);
+  }
+});
