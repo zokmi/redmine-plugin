@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { configureFixtureIdentity } from '../test-support/git-fixture-identity.mjs';
 
 const tool = fileURLToPath(new URL('../../skills/issue-code-consistency-check/scripts/collect_issue_changes.mjs', import.meta.url));
 
@@ -14,29 +13,34 @@ test('overview preserves range, history and explicit-ref scope with compact tota
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', windowsHide: true }).trim();
   const trace = join(repo, '.git', 'overview.jsonl');
-  const collect = (...args) => JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, ...args], {
-    encoding: 'utf8', env: { ...process.env, GIT_TRACE2_EVENT: trace },
+  const invoke = (args, env) => JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, ...args], {
+    encoding: 'utf8', env,
   }));
+  const collect = (...args) => invoke(args, process.env);
   git('init', '-qb', 'main');
-  configureFixtureIdentity(repo);
-  git('config', 'core.autocrlf', 'false');
-  writeFileSync(join(repo, 'entry.txt'), 'first\n');
-  git('add', '.'); git('commit', '-qm', 'baseline'); git('tag', 'base');
-  git('switch', '-qc', 'topic');
-  writeFileSync(join(repo, 'entry.txt'), 'first\nsecond\n');
-  writeFileSync(join(repo, 'binary.bin'), Buffer.from([0, 1, 2, 3]));
-  git('add', '.'); git('commit', '-qm', '#1001 initial', '-m', 'also #1002');
-  const initial = git('rev-parse', '--short', 'HEAD');
-  writeFileSync(join(repo, 'entry.txt'), 'first\nrevised\n');
-  git('commit', '-qam', '#1001 revision');
-  const revision = git('rev-parse', '--short', 'HEAD');
-  writeFileSync(join(repo, 'manual.txt'), 'unlabeled\n');
-  git('add', '.'); git('commit', '-qm', '#0000 manual');
-  const manual = git('rev-parse', 'HEAD');
-  git('switch', '-q', 'main'); git('merge', '--no-ff', '-qm', '#9999 merge', 'topic');
+  const binary = ['binary.bin', '\0\x01\x02\x03'];
+  const revised = ['entry.txt', 'first\nrevised\n'];
+  const manualFile = ['manual.txt', 'unlabeled\n'];
+  const stream = [];
+  function commit(mark, branch, message, parents, files) {
+    stream.push('commit refs/heads/' + branch, 'mark :' + mark,
+      'committer Test <fixture@example.invalid> ' + (1600000000 + mark) + ' +0000',
+      'data ' + Buffer.byteLength(message), message, ...parents);
+    for (const [path, contents] of files) stream.push('M 100644 inline ' + path, 'data ' + Buffer.byteLength(contents), contents);
+    stream.push('');
+  }
+  commit(1, 'main', 'baseline', [], [['entry.txt', 'first\n']]);
+  stream.push('reset refs/tags/base', 'from :1', '');
+  commit(2, 'topic', '#1001 initial\n\nalso #1002', ['from :1'], [['entry.txt', 'first\nsecond\n'], binary]);
+  commit(3, 'topic', '#1001 revision', ['from :2'], [revised]);
+  commit(4, 'topic', '#0000 manual', ['from :3'], [manualFile]);
+  commit(5, 'main', '#9999 merge', ['from :1', 'merge :4'], [revised, binary, manualFile]);
+  execFileSync('git', ['-C', repo, 'fast-import', '--quiet'], { input: [...stream, 'done', ''].join('\n') });
+  const [manual, revision, initial] = git('log', '-3', '--format=%H %h', 'topic').split('\n')
+    .map((line, index) => line.split(' ')[index === 0 ? 0 : 1]);
 
   const scope = ['--range', 'base..HEAD', '--issues', '1001,8888'];
-  const compact = collect(...scope, '--overview');
+  const compact = invoke([...scope, '--overview'], { ...process.env, GIT_TRACE2_EVENT: trace });
   assert.deepEqual(compact, {
     repo, mode: 'range+issues', spec: 'base..HEAD 限定單號 1001,8888', merge_commits: 1, overview: true,
     issues: {

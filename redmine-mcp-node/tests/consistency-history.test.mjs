@@ -370,8 +370,9 @@ test('one full merge ID only replays its own single-ref history walk', t => {
     { message: 'base' }, { message: 'side', branch: 'side', from: 1 },
     { message: 'main', from: 1 }, { message: 'merge', from: 3, merge: 2 }, { message: 'tip' },
   ]);
-  const rev = ref => execFileSync('git', ['-C', repo, 'rev-parse', ref], { encoding: 'utf8' }).trim();
-  const refs = [rev('side'), rev('main~1'), rev('main~2'), rev('main'), rev('main~3')];
+  const refs = execFileSync('git', ['-C', repo, 'rev-parse', 'side', 'main~1', 'main~2', 'main', 'main~3'],
+    { encoding: 'utf8' }).trim().split(/\r?\n/);
+  assert.equal(refs.length, 5);
   const trace = join(repo, '.git', 'partial-full-ids.jsonl');
   const actual = run(repo, ['--commits', refs.join(','), '--with-diff'], trace);
   const expected = refs.map(ref => execFileSync('git', ['-C', repo, 'log', '-1', '--no-merges', '--format=%H', ref], { encoding: 'utf8' }).trim());

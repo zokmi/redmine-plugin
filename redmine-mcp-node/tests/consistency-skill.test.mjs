@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -69,8 +69,7 @@ test('batched patches match Git with a single path, preserve per-file encodings 
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { windowsHide: true });
   git('init', '-q');
   configureFixtureIdentity(repo);
-  git('config', 'core.autocrlf', 'false');
-  git('config', 'core.quotepath', 'false');
+  appendFileSync(join(repo, '.git', 'config'), '\n[core]\n\tautocrlf = false\n\tquotepath = false\n');
   for (const name of ['before.txt', 'removed.txt', 'pivot']) writeFileSync(join(repo, name), name + '\n');
   git('add', '.'); git('commit', '-qm', 'baseline');
   git('mv', 'before.txt', 'moved.txt');
@@ -90,11 +89,13 @@ test('batched patches match Git with a single path, preserve per-file encodings 
     encoding: 'utf8', env: { ...process.env, GIT_TRACE2_EVENT: trace },
   }));
   const [first, repeated] = result.issues['1234'].commits;
+  const expectedPatches = new Map();
   for (const { path, diff } of first.files) {
     const bytes = git('show', '--format=', '-M', 'HEAD', '--', path);
     const encoding = path === 'big5.txt' ? 'big5' : 'utf-8';
     const lines = new TextDecoder(encoding).decode(bytes).trimEnd().split('\n');
     const patch = bytes.length ? lines.join('\n') : '';
+    expectedPatches.set(path, patch);
     assert.deepEqual(diff, { patch, truncated: false, total_lines: bytes.length ? lines.length : 0 }, path);
   }
   assert.match(first.files.find(f => f.path === 'big5.txt').diff.patch, /\+中/);
@@ -111,9 +112,14 @@ test('batched patches match Git with a single path, preserve per-file encodings 
 
   git('config', 'diff.submodule', 'log');
   const withSubmoduleLog = JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, '--commits', 'HEAD', '--with-diff'], { encoding: 'utf8' }));
-  for (const { path, diff } of withSubmoduleLog.issues['1234'].commits[0].files) {
-    const raw = git('show', '--format=', '-M', 'HEAD', '--', path);
-    assert.equal(diff.patch, new TextDecoder(path === 'big5.txt' ? 'big5' : 'utf-8').decode(raw).trimEnd(), path);
+  // Only this gitlink changes representation. Retain every other per-path
+  // Git oracle to detect the headerless submodule text leaking into a neighbor.
+  const submodule = 'vendor/submodule';
+  expectedPatches.set(submodule, git('show', '--format=', '-M', 'HEAD', '--', submodule).toString('utf8').trimEnd());
+  const logFiles = withSubmoduleLog.issues['1234'].commits[0].files;
+  assert.deepEqual(logFiles.map(file => file.path), [...expectedPatches.keys()]);
+  for (const { path, diff } of logFiles) {
+    assert.equal(diff.patch, expectedPatches.get(path), path);
   }
   git('config', '--unset', 'diff.submodule');
 
