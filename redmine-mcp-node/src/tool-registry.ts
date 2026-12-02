@@ -177,6 +177,14 @@ export function bindToolRegistry(mcp: McpServer, redact: (text: string) => strin
       if (tools.has(name)) throw new Error(`Duplicate tool: ${name}`);
       const entries = Object.entries(fields);
       const required = entries.filter(([, { schema }]) => !Object.hasOwn(schema, 'default')).map(([key]) => key);
+      // Keep schema order and validate supplied fields on every call. Parsed defaults
+      // are scalar or null; other defaults retain the original per-call parser.
+      const inputs = entries.map(([key, field]) => {
+        const value = field.schema.default;
+        const reuse = Object.hasOwn(field.schema, 'default') && (value === null || typeof value !== 'object');
+        return { key, field, reuse, fallback: reuse ? field.read(undefined, key) : undefined };
+      });
+      const defaults = Object.fromEntries(inputs.map(({ key, fallback }) => [key, fallback]));
       tools.set(name, {
         definition: {
           name, description, annotations,
@@ -188,10 +196,13 @@ export function bindToolRegistry(mcp: McpServer, redact: (text: string) => strin
           outputSchema: { type: 'object', additionalProperties: true },
         },
         run(args, signal) {
-          const parsed = Object.fromEntries(entries.map(([key, field]) => [
-            key, field.read(preParseValue(Object.hasOwn(args, key) ? args[key] : undefined, field), key),
-          ])) as Arguments<typeof fields>;
-          return handler(parsed, signal);
+          const parsed: JsonObject = { ...defaults };
+          for (const { key, field, reuse } of inputs) {
+            const supplied = Object.hasOwn(args, key);
+            if (!supplied && reuse) continue;
+            parsed[key] = field.read(preParseValue(supplied ? args[key] : undefined, field), key);
+          }
+          return handler(parsed as Arguments<typeof fields>, signal);
         },
       });
     },

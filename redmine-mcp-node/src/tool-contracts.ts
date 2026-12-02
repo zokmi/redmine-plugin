@@ -6,12 +6,15 @@ const detailColumns = [...listColumns, 'project', 'priority', 'author', 'parent_
 export const defaultJournalLimit = 20;
 
 // The tools/list contract test covers both the captured legacy schema and its intentional revisions.
+const exactName = nullable(string('精確比對原名，保留所有同名結果。'), { parseJsonStrings: false });
+
 export const contracts = {
   list_projects: {
     name: 'list_projects',
     description: '列出各站專案 id、名稱與 identifier，供 project_id 使用。',
     annotations: READ_ONLY,
     fields: {
+      name: nullable(string('只篩當頁原名，同名都保留。總數、offset 與 limit 仍屬原分頁。'), { parseJsonStrings: false }),
       offset: defaulted(integer('起始位置，用於翻頁。'), 0),
       limit: defaulted(integer('每頁筆數，自動夾在 1–100。'), 25),
       site: readSite,
@@ -22,6 +25,7 @@ export const contracts = {
     description: '列出該站追蹤標籤的 id 與名稱（如 Bug、Feature）。id 僅適用該站。',
     annotations: READ_ONLY,
     fields: {
+      name: exactName,
       site: readSite,
     },
   },
@@ -30,6 +34,7 @@ export const contracts = {
     description: '列出該站工單狀態的 id 與名稱（如進行中、已解決）。id 僅適用該站。',
     annotations: READ_ONLY,
     fields: {
+      name: exactName,
       site: readSite,
     },
   },
@@ -38,6 +43,7 @@ export const contracts = {
     description: '列出該站優先權的 id 與名稱（如低、普通、高）。id 僅適用該站。',
     annotations: READ_ONLY,
     fields: {
+      name: exactName,
       site: readSite,
     },
   },
@@ -46,6 +52,7 @@ export const contracts = {
     description: '列出各站自訂欄位定義與選項，須管理員權限（401/403）。既有單的欄位 id 可從 get_issue 的 custom_fields[名稱].id 取得。',
     annotations: READ_ONLY,
     fields: {
+      name: exactName,
       site: readSite,
       field_id: nullable(integer('只查指定 id 的欄位定義及可選值。', { minimum: 1 })),
       include_values: defaulted(boolean('設為 false 只列欄位定義與 possible_values_total；需要選項時指定 field_id 重查。'), true),

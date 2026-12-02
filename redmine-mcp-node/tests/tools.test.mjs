@@ -78,6 +78,11 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.deepEqual(tools.map((tool) => tool.name), expected.map((tool) => tool.name));
   // Check the additional optional inputs separately from the captured fixture.
   const current = withoutSchemaTitles(tools);
+  for (const key of ['list_projects','list_trackers','list_issue_statuses','list_priorities','list_custom_fields']) {
+    const props = current.find(tool => tool.name === key).inputSchema.properties;
+    assert.deepEqual(props.name?.anyOf,[{type:'string'},{type:'null'}]); assert.equal(props.name.default,null);
+    assert.match(props.name.description,key === 'list_projects' ? /當頁.*總數/ : /精確.*同名/); delete props.name;
+  }
   const attachmentFields = current.find(({ name }) => name === 'list_attachments').inputSchema.properties;
   assert.deepEqual(attachmentFields.filename?.anyOf, [{ type: 'string' }, { type: 'null' }]);
   assert.equal(attachmentFields.filename.default, null);
@@ -166,6 +171,97 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   ] });
   await client.close();
   assert.deepEqual(closed, ['north', 'south']);
+});
+
+test('known names select raw metadata within each site, preserving duplicate, empty and JSON-like names', async t => {
+  const rows = ['<Team>', '&lt;Team&gt;', '<Team>', 'null', '', null, 'lower'].map((name, i) => ({
+    id: i + 1, name, identifier: 'p' + i, field_format: 'list', possible_values: ['<choice>'],
+  }));
+  const schemas = { list_projects: ['projects', '/projects.json'], list_trackers: ['trackers', '/trackers.json'],
+    list_priorities: ['issue_priorities', '/enumerations/issue_priorities.json'], list_issue_statuses: ['issue_statuses', '/issue_statuses.json'],
+    list_custom_fields: ['custom_fields', '/custom_fields.json'] };
+  const client = await connect(t, ['one', 'empty', 'denied'], (site, method, path, {query}) => {
+    const [key] = Object.values(schemas).find(([, endpoint]) => endpoint === path);
+    assert.equal(method, 'GET');
+    assert.deepEqual(query, key === 'projects' ? { offset: 10, limit: 25 } : undefined);
+    if (site === 'denied') throw new TransportError('auth', 'denied', 403);
+    return ok({ [key]: site === 'empty' ? [] : rows, offset: 10, limit: 25, total_count: 44 });
+  });
+  for (const [tool, [sourceKey]] of Object.entries(schemas)) {
+    const key = sourceKey === 'issue_priorities' ? 'priorities' : sourceKey;
+    const args = tool === 'list_projects' ? { offset: 10 } : {};
+    const read = extra => call(client, tool, {...args, ...extra});
+    const full = await read({});
+    assert.deepEqual(await read({name:null}),full);
+    for (const [name, ids] of [['<Team>',[1,3]],['&lt;Team&gt;',[2]],['null',[4]],['',[5]],['Lower',[]]]) {
+      const result = await read({name});
+      assert.deepEqual(result.sites.one, {...full.sites.one,[key]: full.sites.one[key].filter(r => ids.includes(r.id))});
+      assert.deepEqual(result.sites.empty, full.sites.empty); assert.deepEqual(result.sites.denied, full.sites.denied);
+    }
+  }
+  for (const [field_id, ids] of [[1,[1]], [2,[]]]) {
+    const clean = await call(client,'list_custom_fields',{site:'one',name:'<Team>',field_id,include_values:false});
+    assert.deepEqual(clean.sites.one.custom_fields.map(r=>[r.id,r.possible_values_total]),ids.map(id=>[id,1]));
+  }
+});
+
+test('mutable SDK metadata results cannot change a later full, named, ID or definition read', async t => {
+  let gets = 0;
+  const client = await connect(t, ['one'], (_site, _method, path) => {
+    gets++;
+    if (path === '/trackers.json') return ok({ trackers: [{ id: { origin: [2] }, name: 'Tracker' }] });
+    return ok({ custom_fields: [
+      { id: 7, name: '<Area>', customized_type: {nested: ['issue']}, field_format: ['list'], possible_values: ['<East>'] },
+      { id: 9, name: 'Other', possible_values: [] },
+    ] });
+  });
+  const read = (name, args) => call(client, name, {site:'one', ...args});
+  for (const args of [{include_values:false}, {field_id:7}, {name:'<Area>'}, {}, {field_id:7,include_values:false}]) {
+    const first = (await read('list_custom_fields', args)).sites.one.custom_fields;
+    const snapshot = structuredClone(first);
+    first[0].name = 'changed'; first[0].customized_type.nested.pop(); first[0].field_format.push('changed');
+    first[0].possible_values?.push('changed'); first.pop();
+    assert.deepEqual((await read('list_custom_fields', args)).sites.one.custom_fields, snapshot);
+  }
+  for (const args of [{name:'Tracker'}, {}]) {
+    const first = (await read('list_trackers', args)).sites.one.trackers;
+    first[0].id.origin.pop(); first[0].name = 'bad'; first.pop();
+    assert.deepEqual((await read('list_trackers',args)).sites.one.trackers,[{id:{origin:[2]},name:'Tracker'}]);
+  }
+  assert.equal(gets,2);
+});
+
+test('warm ID and compact-directory reads preserve all matching fields and independent rows', async t => {
+  const { registerMetadata } = await import('../dist/tools/metadata.js');
+  let gets = 0;const handlers = new Map();
+  const sites = createSiteRegistry(settings(['one']), () => ({ close(){}, async json() {
+    gets++; return ok({custom_fields:[{id:7,name:'A',possible_values:['x']},{id:'7',name:'Other'},{id:'07',name:'Other'}]});
+  }})); t.after(()=>sites.close());
+  registerMetadata({register(def, fn){handlers.set(def.name, fn);}},sites);
+  const call = async args => (await handlers.get('list_custom_fields')({site:'one', ...args}, new AbortController().signal)).sites.one.custom_fields;
+  const brief = await call({include_values:false}), known = await call({field_id:7});
+  const nextBrief = await call({include_values:false}), nextKnown = await call({field_id:7});
+  assert.deepEqual(nextBrief, brief); assert.notStrictEqual(nextBrief[0], brief[0]);
+  assert.deepEqual(nextKnown, known); assert.notStrictEqual(nextKnown[0].possible_values, known[0].possible_values);
+  assert.deepEqual(known.map(r=>r.id),[7,'7']); assert.equal(brief[0].possible_values_total,1);
+  assert.deepEqual((await call({}))[0].possible_values,['x']); assert.equal(gets,1);
+});
+
+test('registry reuses omitted defaults while reading explicit inputs and required fields in definition order', async () => {
+  const { bindToolRegistry, nullable, string } = await import('../dist/tool-registry.js');
+  const callbacks=[]; const tools=bindToolRegistry({server:{setRequestHandler(_schema,fn){callbacks.push(fn);}}},v=>v);
+  let reads=0; const optional=nullable(string('optional'));
+  tools.register({name:'probe',description:'fixture',annotations:{},fields:{
+    optional:{...optional,read(value,path){reads++;return optional.read(value,path);}},required:string('required'),
+  }},args=>args);
+  const afterRegistration=reads;
+  const call=arguments_=>callbacks[1]({params:{name:'probe',arguments:arguments_}},{signal:new AbortController().signal});
+  assert.deepEqual((await call({required:'yes'})).structuredContent,{optional:null,required:'yes'});
+  assert.deepEqual((await call(Object.assign(Object.create({optional:'inherited'}),{required:'again'}))).structuredContent,{optional:null,required:'again'});
+  assert.equal(reads,afterRegistration);
+  assert.deepEqual((await call({optional:'null',required:'yes'})).structuredContent,{optional:null,required:'yes'});
+  assert.equal(reads,afterRegistration+1); assert.match((await call({optional:7})).content[0].text,/optional/);
+  assert.match((await call({})).content[0].text,/required/);
 });
 
 test('list_custom_fields field_id narrows the cached catalog without changing permissions, limits or other readers', async (t) => {
