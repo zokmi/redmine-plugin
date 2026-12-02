@@ -375,3 +375,28 @@ test('lazy routes take the closest directory prefix, including an explicitly emp
     'app/mod/reports': ['/outer/report'], 'app/mod/deep/page': ['/leaf'], 'app/modular/page': ['/sibling'],
   });
 });
+
+test('release file parsing streams rename destinations and classifies repeated paths once', t => {
+  const repo = workspace(t);
+  execFileSync('git', ['init', '-qb', 'main', repo]);
+  const stream = Array.from({length: 6}, (_, i) => {
+    const subject = '#123 #123 #456 release ' + i;
+    return 'commit refs/heads/main\ncommitter Test <t@example.invalid> ' + (1600000000+i) +
+      ' +0000\ndata ' + subject.length + '\n' + subject + '\nM 100644 inline recurring.sql\ndata 1\n' + i + '\n\n';
+  }).join('');
+  execFileSync('git', ['-C', repo, 'fast-import', '--quiet'], {input: stream+'done\n'});
+  const hook = `
+    const split = String.prototype.split, test = RegExp.prototype.test;
+    let classified = 0;
+    String.prototype.split = function(delim, ...args) {
+      if (delim === '\t' && this.endsWith('recurring.sql')) throw Error('split full name-status row');
+      return split.call(this, delim, ...args);
+    };
+    RegExp.prototype.test = function(value) {
+      if (value === 'recurring.sql' && this.source.includes('sql') && ++classified > 1) throw Error('reclassified the same path');
+      return test.call(this, value);
+    };`;
+  const result = runWithHook('collect_changes', hook, ['--repo', repo, '--issues', '123,456']);
+  assert.deepEqual(result.issues.map(row => row.commits.length), [12,6]);
+  for (const row of result.issues) assert.deepEqual(row.sql, ['M recurring.sql', 'A recurring.sql']);
+});

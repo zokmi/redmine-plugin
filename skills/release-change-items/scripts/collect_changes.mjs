@@ -10,6 +10,17 @@ const rules = [
   ['doc', /\.md$|^(docs|openspec|說明文件)[/\\]|[/\\]docs[/\\]/i],
   ['build', /package(-lock)?\.json$|\.csproj$|\.sln$|angular\.json$|tsconfig[^/\\]*\.json$/i],
 ];
+// The same path often appears across a release's commits. Keep reuse bounded.
+const categories = new Map();
+function classify(path) {
+  let bucket = categories.get(path);
+  if (bucket !== undefined) return bucket;
+  bucket = rules.find(([, rule]) => rule.test(path))?.[0] ?? 'code';
+  if (categories.size >= 4096) categories.clear();
+  if (path.length <= 2048) categories.set(path, bucket);
+  return bucket;
+}
+
 const numericOrder = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 
 // Read one commit at a time, so a large diff cannot hit a child-process output buffer limit.
@@ -27,15 +38,23 @@ async function readLog(repo, range, ids, selectIssues, consume, { ranks, tentati
   });
   let commit;
   let inMessage = false;
+  let recipients;
+  function beginCommit() {
+    // A ranked commit's recipient bucket is known after its complete message.
+    return recipients ??= consume(commit);
+  }
   function readMessage(line) {
     const end = line.indexOf('\0');
     inMessage = end === -1;
     const body = inMessage ? line : line.slice(0, end);
-    for (const match of body.matchAll(/#([0-9]{3,6})/g)) {
-      // Git grep also finds #123 in #12345.
-      for (let length = 3; length <= match[1].length; length++) {
-        const rank = ranks.get(match[1].slice(0, length));
-        if (rank !== undefined && rank < commit.rank) commit.rank = rank;
+    if (commit.rank !== 0) {
+      for (const match of body.matchAll(/#([0-9]{3,6})/g)) {
+        // Git grep also finds #123 in #12345.
+        for (let length = 3; length <= match[1].length; length++) {
+          const rank = ranks.get(match[1].slice(0, length));
+          if (rank !== undefined && rank < commit.rank) commit.rank = rank;
+        }
+        if (commit.rank === 0) break;
       }
     }
     if (!inMessage && (end !== line.length - 1 || !Number.isFinite(commit.rank))) retry = true;
@@ -45,18 +64,26 @@ async function readLog(repo, range, ids, selectIssues, consume, { ranks, tentati
     if (inMessage) {
       readMessage(line);
     } else if (line.startsWith('\x02')) {
-      if (commit) consume(commit);
+      if (commit) beginCommit();
+      recipients = undefined;
       const start = ranks ? line.indexOf('\0') : line.length;
       const [sha, subject, , date] = line.slice(1, start).split('\x01');
-      commit = date === undefined ? undefined : { sha: sha.slice(0, 8), subject, date, issues: selectIssues(subject), files: [] };
+      commit = date === undefined ? undefined : { sha: sha.slice(0, 8), subject, date, issues: selectIssues(subject) };
       if (ranks) {
         if (start < 0 || !commit) { retry = true; return; }
         commit.rank = Infinity;
         readMessage(line.slice(start + 1));
       }
     } else if (commit?.issues.length) {
-      const columns = line.trim().split('\t');
-      if (columns.length >= 2) commit.files.push([columns[0], columns.at(-1)]);
+      const targets = beginCommit();
+      if (!targets.length) return;
+      const row = line.trim();
+      const tab = row.indexOf('\t');
+      if (tab < 0) return;
+      const path = row.slice(row.lastIndexOf('\t') + 1);
+      const bucket = classify(path);
+      const entry = row.slice(0, tab) + ' ' + path;
+      for (const group of targets) group[bucket].add(entry);
     }
   }
   child.stdout.setEncoding('utf8');
@@ -79,7 +106,7 @@ async function readLog(repo, range, ids, selectIssues, consume, { ranks, tentati
   if (tentative && (result !== 0 || retry || inMessage)) return false;
   if (result instanceof Error) throw result;
   if (result !== 0) throw new Error('git 指令失敗：git ' + args.join(' '));
-  if (commit) consume(commit);
+  if (commit) beginCommit();
   return true;
 }
 
@@ -93,7 +120,7 @@ async function readRankedHistory(repo, ids, groups, selectIssues, add) {
   const ok = await readLog(repo, null, ids, selectIssues, commit => {
     if (seen.has(commit.sha)) collision = true;
     seen.add(commit.sha);
-    add(commit, buckets[commit.rank]);
+    return add(commit, buckets[commit.rank]);
   }, { ranks, tentative: true });
   // The original deduplicates on eight hex digits after ordering by query.
   if (!ok || collision) return false;
@@ -124,9 +151,17 @@ async function main() {
 
   const groups = new Map();
   function selectIssues(subject) {
-    const ids = [...subject.matchAll(/#(\p{Decimal_Number}{3,6})/gu)].map(m => m[1]).filter(id => id !== '0000');
-    if (!ids.length) ids.push('未標號');
-    return wanted.size ? ids.filter(id => wanted.has(id)) : ids;
+    const selected = [];
+    let labeled = false;
+    if (subject.includes('#')) {
+      for (const [, id] of subject.matchAll(/#(\p{Decimal_Number}{3,6})/gu)) {
+        if (id === '0000') continue;
+        labeled = true;
+        if (!wanted.size || wanted.has(id)) selected.push(id);
+      }
+    }
+    if (!labeled && (!wanted.size || wanted.has('未標號'))) selected.push('未標號');
+    return selected;
   }
   function add(commit, target = groups) {
     const recipients = [];
@@ -134,14 +169,11 @@ async function main() {
       if (!target.has(issue)) target.set(issue, { issue, commits: [], sql: new Set(), config: new Set(), code: new Set(), doc: new Set(), build: new Set() });
       recipients.push(target.get(issue));
     }
-    if (!recipients.length) return;
-    const label = [commit.sha, commit.date, commit.subject].join(' ');
-    for (const group of recipients) group.commits.push(label);
-    for (const [status, path] of commit.files) {
-      const bucket = rules.find(([, rule]) => rule.test(path))?.[0] ?? 'code';
-      const entry = status + ' ' + path;
-      for (const group of recipients) group[bucket].add(entry);
+    if (recipients.length) {
+      const label = commit.sha + ' ' + commit.date + ' ' + commit.subject;
+      for (const group of recipients) group.commits.push(label);
     }
+    return recipients;
   }
   const ids = [...wanted].sort();
   // Leave ample room for Git's fixed arguments and Windows argument quoting.
@@ -156,9 +188,9 @@ async function main() {
     const seen = new Set();
     for (const issue of ids) {
       await readLog(opts.repo, null, [issue], selectIssues, commit => {
-        if (seen.has(commit.sha)) return;
+        if (seen.has(commit.sha)) return [];
         seen.add(commit.sha);
-        add(commit);
+        return add(commit);
       });
     }
   }
