@@ -37,6 +37,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: redmine-mcp-node/package-lock.json
       - name: Install locked Node dependencies
         working-directory: redmine-mcp-node
         run: npm ci --no-audit --no-fund
@@ -61,9 +63,16 @@ jobs:
         run: npm test
       - name: Verify release change collectors
         run: node --test skills/release-change-items/tests/cli.test.mjs
+      - name: Verify release files for the package version
+        if: runner.os == 'Linux' && github.ref_type != 'tag' && github.event_name != 'workflow_dispatch'
+        run: |
+          node --check scripts/local-service.mjs
+          version=$(node -p 'require("./redmine-mcp-node/package.json").version')
+          node scripts/check-plugin-release.mjs "v$version"
 
   release:
     needs: runtime
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -85,17 +94,12 @@ jobs:
       - name: Verify tag and main ancestry
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF_TYPE" == "tag" || "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            git rev-parse --verify "refs/tags/$RELEASE_TAG"
-            git fetch origin main --no-tags
-            git merge-base --is-ancestor HEAD FETCH_HEAD
-          else
-            RELEASE_TAG=$(node -p '"v" + require("./redmine-mcp-node/package.json").version')
-          fi
+          git rev-parse --verify "refs/tags/$RELEASE_TAG"
+          git fetch origin main --no-tags
+          git merge-base --is-ancestor HEAD FETCH_HEAD
           node scripts/check-plugin-release.mjs "$RELEASE_TAG"
 
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

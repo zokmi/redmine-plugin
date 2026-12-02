@@ -1,4 +1,4 @@
-﻿param([string]$Installer, [ValidateSet('write','read')][string]$Mode, [string]$SnapshotPath)
+﻿param([string]$Installer, [ValidateSet('write','read','exchange')][string]$Mode, [string]$SnapshotPath, [string]$ReplyPath)
 $ErrorActionPreference = 'Stop'
 $source = Get-Content -LiteralPath $Installer -Raw
 $tokens = $null; $errors = $null
@@ -10,11 +10,7 @@ foreach ($name in 'Get-ProcessEnvironmentEntry','Restore-ProcessEnvironmentVaria
 function Resolve-ServiceConfig { return 'C:\fixture-config.toml' }
 $tokenName = 'REDMINE_MCP_LOCAL_TOKEN'; $token = 'fixture-token'; $node = 'C:\fixture-node.exe'
 $item = @{ contextVersion=2 }; $salt = 'a'*32
-if ($Mode -eq 'write') {
-    Restore-ProcessEnvironmentVariable 'REDMINE_TEST_EMPTY' ([pscustomobject]@{Value=''})
-    $env:HOME = 'installation shell'
-    @{ snapshot=(Protect-ServiceEnvironment); hash=(Context-Fingerprint $salt $item $true) } | ConvertTo-Json | Set-Content -LiteralPath $SnapshotPath -Encoding UTF8
-} else {
+if ($Mode -ne 'write') {
     $saved = Get-Content -LiteralPath $SnapshotPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $env:HOME = 'other shell'
     $previous = Enter-ServiceEnvironment $saved.snapshot
@@ -22,4 +18,10 @@ if ($Mode -eq 'write') {
         if ((Context-Fingerprint $salt $item $true) -cne $saved.hash) { throw 'Cross-PowerShell fingerprint mismatch' }
     } finally { Exit-ServiceEnvironment $previous }
     if ($env:HOME -cne 'other shell') { throw 'Reader environment was not restored' }
+}
+if ($Mode -ne 'read') {
+    if ($Mode -eq 'exchange') { $SnapshotPath = $ReplyPath }
+    Restore-ProcessEnvironmentVariable 'REDMINE_TEST_EMPTY' ([pscustomobject]@{Value=''})
+    $env:HOME = 'installation shell'
+    @{ snapshot=(Protect-ServiceEnvironment); hash=(Context-Fingerprint $salt $item $true) } | ConvertTo-Json | Set-Content -LiteralPath $SnapshotPath -Encoding UTF8
 }

@@ -354,14 +354,17 @@ for (const shell of ['pwsh.exe', 'powershell.exe']) {
   });
 }
 
-for (const [writer, reader] of [['pwsh.exe', 'powershell.exe'], ['powershell.exe', 'pwsh.exe']]) {
-  test(`encrypted snapshot fingerprints survive ${writer} to ${reader} including empty values`, {skip:process.platform !== 'win32'}, async t => {
-    const root = await mkdtemp(join(tmpdir(), 'redmine-snapshot-'));
-    t.after(() => rm(root, {recursive:true, force:true}));
-    const snapshot = join(root, 'snapshot.json');
-    const fixture = resolve('tests/fixtures/installer-snapshot.ps1');
-    for (const [shell, mode] of [[writer, 'write'], [reader, 'read']]) {
-      execFileSync(shell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', fixture, sourceScript, mode, snapshot], {encoding:'utf8'});
-    }
+test('encrypted snapshot fingerprints survive both PowerShell versions including empty values', {skip:process.platform !== 'win32'}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'redmine-snapshot-'));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  const modern = join(root, 'pwsh.json'), legacy = join(root, 'powershell.json');
+  const fixture = resolve('tests/fixtures/installer-snapshot.ps1');
+  function run(shell, ...args) {
+    execFileSync(shell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', fixture, sourceScript, ...args], {encoding:'utf8'});
+  }
+  await t.test('pwsh.exe to powershell.exe', () => {
+    run('pwsh.exe', 'write', modern);
+    run('powershell.exe', 'exchange', modern, legacy);
   });
-}
+  await t.test('powershell.exe to pwsh.exe', () => run('pwsh.exe', 'read', legacy));
+});
