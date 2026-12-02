@@ -3,10 +3,13 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, posix, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
-const help = '用法：node map_features.mjs [--repo 目錄] [--files 路徑 ...] [--files-from changes.json | -] [--list-all] [--compact]';
+const help = '用法：node map_features.mjs [--repo 目錄] [--files 路徑 ...] [--files-from changes.json | -] [--list-all | --summary] [--compact]';
 const skip = new Set(['node_modules', 'dist', '.git', 'bin', 'obj', '.angular']);
 const routingFile = /(routing\.module\.ts|(^|[/\\])routes\.ts)$/i;
-const normalize = path => path.replaceAll('\\', '/').replace(/^[./]+/, '');
+function normalize(path) {
+  if (path.includes('\\')) path = path.replaceAll('\\', '/');
+  return path.startsWith('.') || path.startsWith('/') ? path.replace(/^[./]+/, '') : path;
+}
 // UTF-8 byte order gives the same Unicode code point ordering as Python's sorted().
 
 function sortPaths(paths) {
@@ -74,32 +77,51 @@ function buildIndex(repo) {
   return index;
 }
 
-function mapFiles(index, paths, compact) {
-  const containers = new Set();
-  for (const dir of index.keys()) {
-    for (let parent = posix.dirname(dir); parent !== '.'; parent = posix.dirname(parent)) {
-      if (index.has(parent)) containers.add(parent);
+function mapFiles(index, paths, compact, summary) {
+  // A file directly in a route directory needs no ancestor index. Build it
+  // only for indirect queries and stop once another route has visited a parent.
+  let containers;
+  function containerDirs() {
+    const parents = new Set();
+    for (const dir of index.keys()) {
+      for (let parent = posix.dirname(dir); parent !== '.' && !parents.has(parent); parent = posix.dirname(parent)) {
+        parents.add(parent);
+      }
     }
+    return parents;
   }
   const groups = new Map(), missing = new Set();
   const filesKey = compact ? 'relative_files' : 'files';
   const owners = new Map();
   function routeDirectory(dir) {
     if (dir === '.' || index.has(dir)) return dir;
-    let parent = owners.get(dir);
-    if (parent !== undefined) return parent;
-    parent = posix.dirname(dir);
-    while (parent !== '.' && (!index.has(parent) || containers.has(parent))) parent = posix.dirname(parent);
-    // A release may contain thousands of directories that are only visited once.
-    if (owners.size >= 4096) owners.clear();
-    owners.set(dir, parent);
+    const known = owners.get(dir);
+    if (known !== undefined) return known;
+    containers ??= containerDirs();
+    const visited = [dir];
+    let parent = posix.dirname(dir);
+    while (parent !== '.' && (!index.has(parent) || containers.has(parent))) {
+      const owner = owners.get(parent);
+      if (owner !== undefined) { parent = owner; break; }
+      visited.push(parent);
+      parent = posix.dirname(parent);
+    }
+    if (owners.size + visited.length > 4096) owners.clear();
+    for (let i = 0; i < Math.min(4096, visited.length); i++) owners.set(visited[i], parent);
     return parent;
   }
-  for (const raw of paths) {
-    const path = normalize(raw), probe = index.size ? routeDirectory(posix.dirname(path)) : '.';
+  for (const path of paths) {
+    const probe = index.size ? routeDirectory(posix.dirname(path)) : '.';
     if (probe === '.') { missing.add(path); continue; }
-    if (!groups.has(probe)) groups.set(probe, { app: path.split('/')[0], dir: probe, routes: index.get(probe), [filesKey]: [] });
-    groups.get(probe)[filesKey].push(compact ? path.slice(probe.length + 1) : path);
+    let group = groups.get(probe);
+    if (!group) {
+      group = { app: path.slice(0, path.indexOf('/')), dir: probe, routes: index.get(probe) };
+      if (summary) group.file_count = 0;
+      else group[filesKey] = [];
+      groups.set(probe, group);
+    }
+    if (summary) group.file_count++;
+    else group[filesKey].push(compact ? path.slice(probe.length + 1) : path);
   }
   const routes = [...groups.values()];
   // Both fields participate in the ordering. Memoize non-BMP sort keys once
@@ -133,10 +155,11 @@ function main() {
   }
   const { values: opts } = parseArgs({ args: other, options: {
     repo: { type: 'string', default: '.' }, 'files-from': { type: 'string' },
-    'list-all': { type: 'boolean' }, compact: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    'list-all': { type: 'boolean' }, compact: { type: 'boolean' }, summary: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   } });
   if (opts.help) { console.log(help); return; }
   const indent = opts.compact ? 0 : 1;
+  if (opts['list-all'] && opts.summary) throw new Error('--summary 與 --list-all 請擇一使用。');
   if (opts['list-all']) {
     const index = buildIndex(opts.repo);
     const route_count = [...index.values()].reduce((sum, routes) => sum + routes.length, 0);
@@ -153,9 +176,13 @@ function main() {
   }
   if (!files.length) throw new Error('請提供 --files 或 --files-from，或改用 --list-all。');
   // mapFiles reports paths whose parent is "." as unmapped without consulting routes.
-  const needsRoutes = files.some(file => posix.dirname(normalize(file)) !== '.');
+  let needsRoutes = false;
+  for (let i = 0; i < files.length; i++) {
+    files[i] = normalize(files[i]);
+    needsRoutes ||= posix.dirname(files[i]) !== '.';
+  }
   const index = needsRoutes ? buildIndex(opts.repo) : new Map();
-  console.log(JSON.stringify({ repo: opts.repo, ...mapFiles(index, files, opts.compact) }, null, indent));
+  console.log(JSON.stringify({ repo: opts.repo, ...mapFiles(index, files, opts.compact, opts.summary) }, null, indent));
 }
 
 try { main(); } catch (error) { console.error(error.message); process.exitCode = 1; }

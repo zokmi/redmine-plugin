@@ -400,3 +400,31 @@ test('release file parsing streams rename destinations and classifies repeated p
   assert.deepEqual(result.issues.map(row => row.commits.length), [12,6]);
   for (const row of result.issues) assert.deepEqual(row.sql, ['M recurring.sql', 'A recurring.sql']);
 });
+
+test('route summaries count duplicate mapped files and preserve unmapped paths for evidence', t => {
+  const repo = workspace(t);
+  write(repo, 'app/routes.ts', "import { PComponent } from './page/index'; const r={path:'p',component:PComponent};");
+  const files = ['app/page/a.ts', 'app/page/a.ts', 'app/page/shared/new.ts', 'other/x.ts', 'other/x.ts', 'root.sql'];
+  const result = run('map_features', ['--repo', repo, '--summary', '--compact', '--files', ...files]);
+  assert.deepEqual(result, {repo, routes:[{app:'app', dir:'app/page', routes:['/p'], file_count:3}],
+    unmapped:['other/x.ts','root.sql']});
+  const full = run('map_features', ['--repo', repo, '--files', ...files]);
+  assert.equal(full.routes[0].files.length, result.routes[0].file_count);
+  const invalid = invoke('map_features', ['--repo', repo, '--summary', '--list-all']);
+  assert.equal(invalid.status, 1);
+});
+
+test('sibling paths resolve their shared route ancestor once', t => {
+  const repo = workspace(t);
+  write(repo, 'app/routes.ts', "import { PComponent } from './page/index'; const r={path:'p',component:PComponent};");
+  const files=Array.from({length:12},(_,i)=>'app/page/common/deep/dir-'+i+'/feature.ts');
+  const hook = `
+    import path from 'node:path';
+    const parent=path.posix.dirname; let calls=0;
+    path.posix.dirname=function(value) {
+      if (value==='app/page/common/deep' && ++calls>1) throw Error('walked sibling prefixes again');
+      return parent(value);
+    };`;
+  const result=runWithHook('map_features',hook,['--repo',repo,'--files',...files]);
+  assert.deepEqual(result.routes[0].files,files);
+});
