@@ -140,6 +140,35 @@ test('batched patches match Git with a single path, preserve per-file encodings 
   assert.deepEqual(later.diff, { omitted: 'total_budget', truncated: true });
 });
 
+test('a narrow diff budget counts every logical line without splitting the entire large patch', (t) => {
+  const repo = mkdtempSync(join(tmpdir(), 'redmine-preview-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args]);
+  git('init', '-q');
+  const content = Buffer.from('🙂\r\na\rb\u0085c\u2028d\u2029e\vf\fg\x1ch\x1di\x1ej\n' + 'bounded-preview-row\n'.repeat(10000));
+  const header = 'commit refs/heads/main\ncommitter Example <e@example.invalid> 1600000000 +0000\ndata 5\n#1234\nM 100644 inline rows.txt\ndata ' + content.length + '\n';
+  execFileSync('git', ['-C', repo, 'fast-import', '--quiet'], { input: Buffer.concat([Buffer.from(header), content, Buffer.from('\n\ndone\n')]) });
+  const raw = git('show', '--format=', '-M', 'main', '--', 'rows.txt').toString('utf8');
+  const lines = raw.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/u);
+  if (lines.at(-1) === '') lines.pop();
+  const untilEmoji = [...lines.join('\n').split('🙂')[0]].length + 1;
+  const hook = `
+    const split = String.prototype.split;
+    String.prototype.split = function(...args) {
+      if (this.length > 65536 && this.includes('bounded-preview-row')) throw new Error('allocated rows for the whole patch');
+      return split.apply(this, args);
+    };`;
+  for (const [lineLimit, charLimit] of [[17, 3000], [3000, untilEmoji]]) {
+    const result = JSON.parse(execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(hook),
+      tool, '--repo', repo, '--commits', 'main', '--with-diff', '--max-diff-lines', String(lineLimit),
+      '--max-total-diff-chars', String(charLimit)], { encoding: 'utf8' }));
+    const expected = [...lines.slice(0, lineLimit).join('\n')].slice(0, charLimit).join('');
+    assert.deepEqual(result.issues['1234'].commits[0].files[0].diff, {
+      patch: expected, total_lines: lines.length, truncated: true,
+    });
+  }
+});
+
 test('oversized commits split into bounded batches and stop reading at the global budget', (t) => {
   const repo = mkdtempSync(join(tmpdir(), 'redmine-large-commit-'));
   t.after(() => rmSync(repo, { recursive: true, force: true }));

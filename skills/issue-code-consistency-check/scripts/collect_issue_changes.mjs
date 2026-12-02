@@ -23,17 +23,19 @@ function decode(bytes) {
   return bytes.toString('utf8');
 }
 
-function git(repo, args, allowFailure = false, input) {
-  const result = spawnSync('git', ['-C', repo, ...args], { input, maxBuffer: Infinity, windowsHide: true });
+function git(repo, args, allowFailure = false, input, maxBuffer = Infinity) {
+  const result = spawnSync('git', ['-C', repo, ...args], { input, maxBuffer, windowsHide: true });
   if (result.error) throw result.error;
   if (result.status === 0) return result.stdout;
   if (allowFailure) return Buffer.alloc(0);
   throw new Error('git ' + args.join(' ') + ' 失敗：' + decode(result.stderr).trim());
 }
 
+const lineBreak = /\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/gu;
+
 function splitLines(text) {
   if (!text) return [];
-  const lines = text.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/u);
+  const lines = text.split(lineBreak);
   if (lines.at(-1) === '') lines.pop();
   return lines;
 }
@@ -47,7 +49,7 @@ function issuesIn(subject, body) {
   return [...new Set(found.filter((issue) => issue !== '0000'))];
 }
 
-function fileChanges(block) {
+function fileChanges(block, strict) {
   const status = new Map();
   const stats = [];
   for (const line of splitLines(block)) {
@@ -55,8 +57,9 @@ function fileChanges(block) {
     if (line.startsWith(':')) {
       status.set(columns.at(-1), columns[0].split(' ').at(-1)[0]);
     } else if (columns.length >= 3) {
+      if (strict && (!/^(?:-|\d+)$/.test(columns[0]) || !/^(?:-|\d+)$/.test(columns[1]))) return null;
       stats.push(columns);
-    }
+    } else if (strict && line) return null;
   }
   return stats.map((columns) => ({
     path: columns.at(-1), status: status.get(columns.at(-1)) ?? 'M',
@@ -65,16 +68,19 @@ function fileChanges(block) {
   }));
 }
 
-function readCommitLog(repo, revisions, limit, { input, verifyHeaders = false, rangeHeaders = false } = {}) {
+function readCommitLog(repo, revisions, limit, { input, verifyHeaders = false, rangeHeaders = false, rangeStats = false } = {}) {
+  const countMerges = rangeHeaders || rangeStats;
   const fields = ['%H', '%h', '%an', '%ad', '%s', '%b'];
-  if (rangeHeaders) fields.push('%P');
+  if (countMerges) fields.push('%P');
   const format = '\x1e' + fields.join('\x1f') + '\x1e';
-  const bytes = git(repo, ['log', ...(rangeHeaders ? ['--no-patch'] : ['--no-merges']), '--pretty=format:' + format, '--date=short',
-    ...(rangeHeaders ? [] : ['--raw', '--numstat', '-M']), ...(limit ? ['-n' + limit] : []), ...revisions], false, input);
+  const filter = rangeHeaders ? '--no-patch' : rangeStats ? '--diff-merges=off' : '--no-merges';
+  const bytes = git(repo, ['log', filter, '--pretty=format:' + format, '--date=short',
+    ...(rangeHeaders ? [] : ['--raw', '--numstat', '-M']), ...(limit ? ['-n' + limit] : []), ...revisions], false, input,
+    rangeStats ? 1024 * 1024 : Infinity);
   const commits = [];
   let merges = 0;
   let start = bytes.indexOf(0x1e);
-  if (rangeHeaders && bytes.length && start !== 0) return null;
+  if (countMerges && bytes.length && start !== 0) return null;
   while (start !== -1) {
     const separator = bytes.indexOf(0x1e, start + 1);
     if (separator < 0) {
@@ -88,14 +94,19 @@ function readCommitLog(repo, revisions, limit, { input, verifyHeaders = false, r
     // Only the original per-query parser can reproduce those results verbatim.
     if (verifyHeaders && (header.length !== fields.length || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(header[0]))) return null;
     // Signatures and other extra output can also affect the original merge count.
-    if (rangeHeaders && changes.some(byte => byte !== 10 && byte !== 13)) return null;
-    if (rangeHeaders && header[6].includes(' ')) {
+    const merge = countMerges && header[6].includes(' ');
+    if ((rangeHeaders || merge) && changes.some(byte => byte !== 10 && byte !== 13)) return null;
+    if (merge) {
       merges++;
     } else if (header.length >= 6) {
       const [full_hash, hash, author, date, subject, body] = header;
       const issues = issuesIn(subject, body);
-      commits.push(rangeHeaders ? { hash, full_hash, issues } :
-        { hash, full_hash, author, date, subject, body: body.trim(), issues, files: fileChanges(decode(changes)) });
+      if (rangeHeaders) commits.push({ hash, full_hash, issues });
+      else {
+        const files = fileChanges(decode(changes), rangeStats);
+        if (!files) return null;
+        commits.push({ hash, full_hash, author, date, subject, body: body.trim(), issues, files });
+      }
     }
     start = next;
   }
@@ -214,14 +225,13 @@ async function searchIssues(repo, wanted, limit) {
   return selected.map(hash => byHash.get(hash));
 }
 
-function explicitCommits(repo, refs, withDiff) {
-  function readOne(ref) {
-    const commits = listCommits(repo, ['-1', ref]);
-    if (!commits.length) throw new Error('找不到 commit：' + ref);
-    return commits;
-  }
-  if (refs.length < 2 || refs.some(ref => !/^[0-9a-f]{4,64}$/i.test(ref))) return refs.flatMap(readOne);
+function explicitCommit(repo, ref) {
+  const commits = listCommits(repo, ['-1', ref]);
+  if (!commits.length) throw new Error('找不到 commit：' + ref);
+  return commits;
+}
 
+function explicitHashRun(repo, refs, withDiff) {
   const unique = [...new Set(refs)];
   const byRef = new Map();
   // Keep refs on argv: Git checks ambiguity with worktree filenames here but
@@ -238,7 +248,7 @@ function explicitCommits(repo, refs, withDiff) {
     if (rows?.length === batch.length && rows.every((row, i) => row.full_hash.startsWith(batch[i].toLowerCase()))) {
       batch.forEach((ref, i) => byRef.set(ref, [rows[i]]));
     } else {
-      for (const ref of batch) byRef.set(ref, readOne(ref));
+      for (const ref of batch) byRef.set(ref, explicitCommit(repo, ref));
     }
   }
   const duplicateDiffs = withDiff && unique.length < refs.length;
@@ -248,6 +258,22 @@ function explicitCommits(repo, refs, withDiff) {
     // also need separate files so a duplicate marker cannot replace a patch.
     return duplicateDiffs ? commits.map(c => c.issues.length ? c : structuredClone(c)) : commits;
   });
+}
+
+function explicitCommits(repo, refs, withDiff) {
+  const commits = [];
+  const hash = /^[0-9a-f]{4,64}$/i;
+  for (let start = 0; start < refs.length;) {
+    let end = start + 1;
+    // Stop each batch at a named revision so lookups and errors stay in input order.
+    if (hash.test(refs[start])) {
+      while (end < refs.length && hash.test(refs[end])) end++;
+    }
+    const rows = end === start + 1 ? explicitCommit(repo, refs[start]) : explicitHashRun(repo, refs.slice(start, end), withDiff);
+    for (const row of rows) commits.push(row);
+    start = end;
+  }
+  return commits;
 }
 
 function scopedRange(repo, range, wanted) {
@@ -295,6 +321,16 @@ async function resolve(repo, args, wanted, limit) {
     let range;
     if (args['scoped-file-stats'] && !limit && /^[\p{L}\p{N}_./~^][\p{L}\p{N}_./~^-]*$/u.test(args.range)) {
       range = scopedRange(repo, args.range, wanted);
+    }
+    // Only try a literal two-ended range. An unusually large (even excluded)
+    // merge message, unsupported output, or Git error replays the original walks.
+    if (!args['scoped-file-stats'] && !limit && !args.range.includes('...') &&
+        /^[\p{L}\p{N}_][\p{L}\p{N}_./~^-]*\.\.[\p{L}\p{N}_][\p{L}\p{N}_./~^-]*$/u.test(args.range)) {
+      try {
+        range = readCommitLog(repo, ['--stdin', args.range], undefined, {
+          input: args.range + '\n', verifyHeaders: true, rangeStats: true,
+        });
+      } catch { /* Replay with the original error and formatting semantics. */ }
     }
     if (!range) {
       const commits = listCommits(repo, [args.range], limit);
@@ -400,8 +436,21 @@ function readPatches(repo, hash, paths) {
 }
 
 function boundedDiff(bytes, lineLimit, charLimit) {
-  const lines = splitLines(decode(bytes));
-  const patch = lines.slice(0, lineLimit).join('\n');
+  const source = decode(bytes);
+  const breaks = new RegExp(lineBreak);
+  let totalLines = 0, lastBreak = 0, lineEnd = source.length;
+  while (breaks.test(source)) {
+    lastBreak = breaks.lastIndex;
+    totalLines++;
+    if (totalLines === lineLimit || (totalLines < lineLimit && lastBreak === source.length)) {
+      const crlf = source.charCodeAt(lastBreak - 1) === 10 && source.charCodeAt(lastBreak - 2) === 13;
+      lineEnd = lastBreak - (crlf ? 2 : 1);
+    }
+  }
+  if (lastBreak < source.length) totalLines++;
+  // A normalized code point takes at most two UTF-16 units, including CRLF.
+  const prefixEnd = Math.min(lineEnd, 2 * charLimit);
+  const patch = source.slice(0, prefixEnd).replace(breaks, '\n');
   let chars = 0;
   let end = 0;
   for (const char of patch) {
@@ -409,8 +458,10 @@ function boundedDiff(bytes, lineLimit, charLimit) {
     end += char.length;
     chars++;
   }
-  const text = patch.slice(0, end);
-  return { diff: { patch: text, truncated: lines.length > lineLimit || end < patch.length, total_lines: lines.length },
+  let text = patch.slice(0, end);
+  // A small substring of one very long line can otherwise retain the entire source string.
+  if (source.length > 65536 && end < source.length / 4) text = Buffer.from(text).toString();
+  return { diff: { patch: text, truncated: totalLines > lineLimit || prefixEnd < lineEnd || end < patch.length, total_lines: totalLines },
     chars, lines: splitLines(text).length };
 }
 

@@ -40,6 +40,36 @@ function events(trace) {
   return readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse);
 }
 
+test('an ordinary uncapped range reads files and counts merges in one Git walk', t => {
+  const repo = historyFixture(t, [
+    { message: 'base' }, { message: 'side', branch: 'side', from: 1 },
+    { message: '#1234 main', from: 1 }, { message: '#9999 merge', from: 3, merge: 2 },
+  ]);
+  const range = ['--range', 'main~2..main'];
+  const trace = join(repo, '.git', 'range.jsonl');
+  const result = run(repo, range, trace);
+  assert.equal(result.merge_commits, 1);
+  assert.equal(result.summary.commit_count, 2);
+  assert.deepEqual(result.issues['1234'].files.map(f => f.path), ['file-2.txt']);
+  assert.deepEqual(result.unlabeled.map(c => c.subject), ['side']);
+  assert.equal(events(trace).filter(e => e.event === 'cmd_name' && e.name === 'log').length, 1);
+  const capped = run(repo, [...range, '--max-commits', '1']);
+  assert.equal(capped.merge_commits, 1);
+  assert.equal(capped.summary.commit_count, 1);
+});
+
+test('a large skipped merge message can exceed the trial buffer without losing the range', t => {
+  const repo = historyFixture(t, [
+    { message: 'base' }, { message: 'side', branch: 'side', from: 1 }, { message: 'main', from: 1 },
+    { message: 'merge\n\n' + 'x'.repeat(2 * 1024 * 1024), from: 3, merge: 2 },
+  ]);
+  const trace = join(repo, '.git', 'overflow.jsonl');
+  const result = run(repo, ['--range', 'main~2..main'], trace);
+  assert.equal(result.merge_commits, 1);
+  assert.deepEqual(result.unlabeled.map(c => c.subject).sort(), ['main', 'side']);
+  assert.ok(events(trace).some(e => e.event === 'start' && e.argv.includes('--merges')));
+});
+
 test('scoped range stats read sparse matches and unlabeled files while counting every merge', t => {
   const repo = historyFixture(t, [
     { message: 'base' }, { message: '#8000 side', branch: 'side', from: 1 },
@@ -165,6 +195,22 @@ test('explicit SHA lookups preserve order and duplicate patches in one history r
   assert.equal(aliases[1].files[0].diff.omitted, 'duplicate');
 });
 
+test('mixed explicit refs batch each adjacent SHA run in input order', t => {
+  const repo = historyFixture(t, [
+    { message: 'first' }, { message: 'second' }, { message: 'third' }, { message: 'fourth' },
+  ]);
+  const hashes = execFileSync('git', ['-C', repo, 'log', '--format=%H'], { encoding: 'utf8' }).trim().split('\n');
+  const [fourth, third, second, first] = hashes;
+  const refs = [first.slice(0, 10), second, first.slice(0, 10), 'HEAD~1', second, fourth];
+  const trace = join(repo, '.git', 'mixed.jsonl');
+  const result = run(repo, ['--commits', refs.join(','), '--with-diff'], trace);
+  assert.deepEqual(result.unlabeled.map(c => c.full_hash), [first, second, first, third, second, fourth]);
+  for (const i of [0, 1, 3, 5]) assert.match(result.unlabeled[i].files[0].diff.patch, /\+ok/);
+  for (const i of [2, 4]) assert.equal(result.unlabeled[i].files[0].diff.omitted, 'duplicate');
+  const logs = events(trace).filter(e => e.event === 'start' && e.argv.includes('log'));
+  assert.deepEqual(logs.map(e => e.argv.includes('--no-walk=unsorted')), [true, false, true]);
+});
+
 test('explicit merges, named revisions and ambiguous SHA spellings retain single-ref Git semantics', t => {
   const repo = historyFixture(t, [
     { message: 'base' }, { message: 'side', branch: 'side', from: 1 },
@@ -177,7 +223,7 @@ test('explicit merges, named revisions and ambiguous SHA spellings retain single
   git('config', 'core.warnAmbiguousRefs', 'false');
   git('branch', prefix, base);
   for (const refs of [[base, merge, main], ['release', 'HEAD^1', 'refs/heads/side'], [main, base, prefix],
-    [base.slice(0, 10), base, main]]) {
+    [base.slice(0, 10), base, main], [main, merge, 'release', base, prefix]]) {
     const expected = refs.map(ref => git('log', '--no-merges', '-1', '--format=%H', ref));
     assert.deepEqual(run(repo, ['--commits', refs.join(',')]).unlabeled.map(c => c.full_hash), expected);
   }
@@ -191,6 +237,8 @@ test('explicit merges, named revisions and ambiguous SHA spellings retain single
   writeFileSync(join(repo, path), 'filename that also identifies a revision');
   assert.equal(failed([main, path]), failed([path]));
   assert.equal(failed([main, 'deadbeef0000', path]), failed(['deadbeef0000']));
+  assert.equal(failed([main, path, 'missing-name']), failed([path]));
+  assert.equal(failed(['missing-name', main, path]), failed(['missing-name']));
 
   // Generate two real commit objects with an ambiguous four-digit prefix.
   const contents = git('cat-file', 'commit', base);
