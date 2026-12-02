@@ -65,6 +65,65 @@ test('an ordinary uncapped range reads files and counts merges in one Git walk',
   assert.equal(capped.summary.commit_count, 1);
 });
 
+test('plain and symmetric revisions read commit stats and merge counts together', t => {
+  const repo = historyFixture(t, [
+    { message: 'base' }, { message: '#1234 side', branch: 'side', from: 1 },
+    { message: '#1234 main', from: 1 }, { message: 'merge', from: 3, merge: 2 },
+  ]);
+  for (const [i, [range, subjects, merges]] of [
+    ['main', ['main', 'side'], 1], ['main^1...side', ['main', 'side'], 0],
+  ].entries()) {
+    const trace = join(repo, '.git', 'literal-' + i + '.jsonl');
+    const result = run(repo, ['--range', range], trace);
+    assert.equal(result.merge_commits, merges);
+    assert.deepEqual(result.issues['1234'].commits.map(c => c.subject.slice(6)).sort(), subjects);
+    assert.equal(events(trace).filter(e => e.event === 'cmd_name' && e.name === 'log').length, 1);
+  }
+});
+
+test('full object IDs repeated around named revisions reuse the resolved data', t => {
+  const repo = historyFixture(t, [{ message: '#1234 first' }, { message: '#1234 second' }]);
+  const sha = execFileSync('git', ['-C', repo, 'rev-parse', 'main'], { encoding: 'utf8' }).trim();
+  const trace = join(repo, '.git', 'repeated.jsonl');
+  const result = run(repo, ['--commits', [sha, 'main~1', sha, 'main~1', sha].join(','), '--with-diff'], trace);
+  const commits = result.issues['1234'].commits;
+  assert.deepEqual(commits.map(c => c.subject), ['second', 'first', 'second', 'first', 'second'].map(x => '#1234 ' + x));
+  assert.match(commits[0].files[0].diff.patch, /\+ok/);
+  assert.equal(commits[4].files[0].diff.omitted, 'duplicate');
+  assert.equal(events(trace).filter(e => e.event === 'cmd_name' && e.name === 'log').length, 3);
+});
+
+test('large scope membership, Git stat parsing and path ordering avoid repeated allocation', t => {
+  const repo = historyFixture(t, Array.from({ length: 22 }, (_, i) => ({
+    message: '#1234 #9999', path: 'measured-file-' + (53 * i % 23) + '.txt',
+  })));
+  const scope = Array.from({ length: 21 }, (_, i) => String(1200 + i)).concat('1234');
+  const args = ['--repo', repo, '--range', 'main', '--issues', scope.join(',')];
+  const guards = [
+    `const orig = Array.prototype.includes; Array.prototype.includes = function(value, ...args) {
+      if (this.length === 22 && this[0] === '1200') throw Error('linear scope lookup');
+      return orig.call(this, value, ...args);
+    };`,
+    `const orig = Buffer.from; Buffer.from = function(value, ...args) {
+      if (typeof value === 'string' && value.startsWith('measured-file-')) throw Error('encoded ASCII sort key');
+      return orig.call(this, value, ...args);
+    };`,
+    `const orig = String.prototype.split; String.prototype.split = function(sep, ...args) {
+      if (sep === '\\t' && this.startsWith(':') && this.includes('measured-file-')) throw Error('allocated raw columns');
+      return orig.call(this, sep, ...args);
+    };`,
+  ];
+  for (const hook of guards) {
+    const value = JSON.parse(execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(hook),
+      collector, ...args], { encoding: 'utf8' }));
+    const files = value.issues['1234'].files;
+    assert.equal(files.length, 22);
+    assert.deepEqual(files.map(f => f.path), [...files.map(f => f.path)].sort());
+    assert.ok(files.every(f => f.status === 'A' && f.added === 1));
+    assert.equal(value.out_of_scope_issues['9999'].length, 22);
+  }
+});
+
 test('a large skipped merge message can exceed the trial buffer without losing the range', t => {
   const repo = historyFixture(t, [
     { message: 'base' }, { message: 'side', branch: 'side', from: 1 }, { message: 'main', from: 1 },
@@ -75,6 +134,17 @@ test('a large skipped merge message can exceed the trial buffer without losing t
   assert.equal(result.merge_commits, 1);
   assert.deepEqual(result.unlabeled.map(c => c.subject).sort(), ['main', 'side']);
   assert.ok(events(trace).some(e => e.event === 'start' && e.argv.includes('--merges')));
+});
+
+test('a long range of ordinary commits stays on one bounded history walk', t => {
+  const repo = historyFixture(t, Array.from({ length: 24 }, (_, i) => ({
+    message: '#1234 commit ' + i + '\n\n' + 'regular'.repeat(7500),
+  })));
+  const trace = join(repo, '.git', 'long-history.jsonl');
+  const result = run(repo, ['--range', 'main', '--overview'], trace);
+  assert.equal(result.issues['1234'].commit_count, 24);
+  assert.equal(result.issues['1234'].file_count, 24);
+  assert.equal(events(trace).filter(e => e.event === 'cmd_name' && e.name === 'log').length, 1);
 });
 
 test('scoped range stats read sparse matches and unlabeled files while counting every merge', async t => {
@@ -219,14 +289,15 @@ test('mixed explicit refs batch each adjacent SHA run in input order', t => {
   ]);
   const hashes = execFileSync('git', ['-C', repo, 'log', '--format=%H'], { encoding: 'utf8' }).trim().split('\n');
   const [fourth, third, second, first] = hashes;
-  const refs = [first.slice(0, 10), second, first.slice(0, 10), 'HEAD~1', second, fourth];
+  const refs = [first.slice(0, 10), second, first.slice(0, 10), 'HEAD~1', second, fourth, third];
   const trace = join(repo, '.git', 'mixed.jsonl');
   const result = run(repo, ['--commits', refs.join(','), '--with-diff'], trace);
-  assert.deepEqual(result.unlabeled.map(c => c.full_hash), [first, second, first, third, second, fourth]);
+  assert.deepEqual(result.unlabeled.map(c => c.full_hash), [first, second, first, third, second, fourth, third]);
   for (const i of [0, 1, 3, 5]) assert.match(result.unlabeled[i].files[0].diff.patch, /\+ok/);
-  for (const i of [2, 4]) assert.equal(result.unlabeled[i].files[0].diff.omitted, 'duplicate');
+  for (const i of [2, 4, 6]) assert.equal(result.unlabeled[i].files[0].diff.omitted, 'duplicate');
   const logs = events(trace).filter(e => e.event === 'start' && e.argv.includes('log'));
   assert.deepEqual(logs.map(e => e.argv.includes('--no-walk=unsorted')), [true, false, true]);
+  assert.ok(!logs[2].argv.includes(second));
 });
 
 test('explicit merges, named revisions and ambiguous SHA spellings retain single-ref Git semantics', t => {

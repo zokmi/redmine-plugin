@@ -53,13 +53,20 @@ function fileChanges(block, strict) {
   const status = new Map();
   const stats = [];
   for (const line of splitLines(block)) {
-    const columns = line.split('\t');
     if (line.startsWith(':')) {
-      status.set(columns.at(-1), columns[0].split(' ').at(-1)[0]);
-    } else if (columns.length >= 3) {
+      const tab = line.indexOf('\t');
+      const end = tab < 0 ? line.length : tab;
+      const code = line.lastIndexOf(' ', end) + 1;
+      status.set(line.slice(line.lastIndexOf('\t') + 1), code < end ? line[code] : undefined);
+    } else {
+      const columns = line.split('\t');
+      if (columns.length < 3) {
+        if (strict && line) return null;
+        continue;
+      }
       if (strict && (!/^(?:-|\d+)$/.test(columns[0]) || !/^(?:-|\d+)$/.test(columns[1]))) return null;
       stats.push(columns);
-    } else if (strict && line) return null;
+    }
   }
   return stats.map((columns) => ({
     path: columns.at(-1), status: status.get(columns.at(-1)) ?? 'M',
@@ -68,15 +75,17 @@ function fileChanges(block, strict) {
   }));
 }
 
-function readCommitLog(repo, revisions, limit, { input, verifyHeaders = false, rangeHeaders = false, rangeStats = false } = {}) {
-  const countMerges = rangeHeaders || rangeStats;
+function logArguments(revisions, limit, { rangeHeaders, rangeStats }) {
   const fields = ['%H', '%h', '%an', '%ad', '%s', '%b'];
-  if (countMerges) fields.push('%P');
+  if (rangeHeaders || rangeStats) fields.push('%P');
   const format = '\x1e' + fields.join('\x1f') + '\x1e';
   const filter = rangeHeaders ? '--no-patch' : rangeStats ? '--diff-merges=off' : '--no-merges';
-  const bytes = git(repo, ['log', filter, '--pretty=format:' + format, '--date=short',
-    ...(rangeHeaders ? [] : ['--raw', '--numstat', '-M']), ...(limit ? ['-n' + limit] : []), ...revisions], false, input,
-    rangeStats ? 1024 * 1024 : Infinity);
+  return ['log', filter, '--pretty=format:' + format, '--date=short',
+    ...(rangeHeaders ? [] : ['--raw', '--numstat', '-M']), ...(limit ? ['-n' + limit] : []), ...revisions];
+}
+
+function parseCommitLog(bytes, { verifyHeaders, rangeHeaders, rangeStats }) {
+  const countMerges = rangeHeaders || rangeStats;
   const commits = [];
   let merges = 0;
   let start = bytes.indexOf(0x1e);
@@ -92,7 +101,7 @@ function readCommitLog(repo, revisions, limit, { input, verifyHeaders = false, r
     const header = decode(bytes.subarray(start + 1, separator)).split('\x1f');
     // Control bytes in old messages can collide with the output delimiters.
     // Only the original per-query parser can reproduce those results verbatim.
-    if (verifyHeaders && (header.length !== fields.length || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(header[0]))) return null;
+    if (verifyHeaders && (header.length !== (countMerges ? 7 : 6) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(header[0]))) return null;
     // Signatures and other extra output can also affect the original merge count.
     const merge = countMerges && header[6].includes(' ');
     if ((rangeHeaders || merge) && changes.some(byte => byte !== 10 && byte !== 13)) return null;
@@ -111,6 +120,59 @@ function readCommitLog(repo, revisions, limit, { input, verifyHeaders = false, r
     start = next;
   }
   return { commits, merges };
+}
+
+function readCommitLog(repo, revisions, limit, options = {}) {
+  return parseCommitLog(git(repo, logArguments(revisions, limit, options), false, options.input), options);
+}
+
+async function readRangeStats(repo, revision) {
+  const options = { verifyHeaders: true, rangeStats: true };
+  const args = logArguments(['--stdin', revision], undefined, options);
+  const child = spawn('git', ['-C', repo, ...args], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  const closed = new Promise(resolve => { child.once('error', resolve); child.once('close', resolve); });
+  child.stdin.on('error', () => {}); // A rejected revision can close the pipe before the write.
+  child.stdin.end(revision + '\n');
+  const commits = [];
+  let merges = 0, markers = 0, size = 0;
+  let parts = [];
+  function append(part) {
+    size += part.length;
+    if (size > 1024 * 1024) return false;
+    if (part.length) parts.push(part);
+    return true;
+  }
+  function finishRecord() {
+    if (!size) return true;
+    const record = parseCommitLog(parts.length === 1 ? parts[0] : Buffer.concat(parts, size), options);
+    if (!record) return false;
+    for (const commit of record.commits) commits.push(commit);
+    merges += record.merges;
+    parts = [];
+    size = 0;
+    return true;
+  }
+  try {
+    // Each record has two markers around its header, followed by raw/numstat.
+    // Bound a single speculative record, even when the complete history is large.
+    for await (const chunk of child.stdout) {
+      let start = 0;
+      for (let pos = chunk.indexOf(0x1e); pos >= 0; pos = chunk.indexOf(0x1e, pos + 1)) {
+        if (markers === 2) {
+          if (!append(chunk.subarray(start, pos)) || !finishRecord()) return null;
+          markers = 0;
+          start = pos;
+        }
+        markers++;
+      }
+      if (!append(chunk.subarray(start))) return null;
+    }
+    if (!finishRecord() || await closed !== 0) return null;
+    return { commits, merges };
+  } finally {
+    if (child.exitCode === null) child.kill();
+    await closed;
+  }
 }
 
 function listCommits(repo, revisions, limit, options) {
@@ -231,8 +293,8 @@ function explicitCommit(repo, ref) {
   return commits;
 }
 
-function explicitHashRun(repo, refs) {
-  const unique = [...new Set(refs)];
+function explicitHashRun(repo, refs, previous) {
+  const unique = [...new Set(refs)].filter(ref => !previous.has(ref));
   const byRef = new Map();
   // Keep refs on argv: Git checks ambiguity with worktree filenames here but
   // not on --stdin. Even 200 full SHA-256 ids fit the Windows command line.
@@ -260,19 +322,26 @@ function explicitHashRun(repo, refs) {
       for (const ref of batch) byRef.set(ref, exact.get(ref.toLowerCase()) ?? explicitCommit(repo, ref));
     }
   }
-  return refs.flatMap(ref => byRef.get(ref));
+  // Abbreviations, hex-named branches, and merge fallbacks are still resolved
+  // in their original position. Only an exact successful object ID is reusable.
+  for (const [ref, rows] of byRef) {
+    if (rows.length === 1 && rows[0].full_hash === ref) previous.set(ref, rows);
+  }
+  return refs.flatMap(ref => byRef.get(ref) ?? previous.get(ref));
 }
 
 function explicitCommits(repo, refs) {
   const commits = [];
   const hash = /^[0-9a-f]{4,64}$/i;
+  const previous = new Map();
   for (let start = 0; start < refs.length;) {
     let end = start + 1;
     // Stop each batch at a named revision so lookups and errors stay in input order.
     if (hash.test(refs[start])) {
       while (end < refs.length && hash.test(refs[end])) end++;
     }
-    const rows = end === start + 1 ? explicitCommit(repo, refs[start]) : explicitHashRun(repo, refs.slice(start, end));
+    const rows = hash.test(refs[start])
+      ? explicitHashRun(repo, refs.slice(start, end), previous) : explicitCommit(repo, refs[start]);
     for (const row of rows) commits.push(row);
     start = end;
   }
@@ -325,14 +394,11 @@ async function resolve(repo, args, wanted, limit) {
     if (args['scoped-file-stats'] && !limit && /^[\p{L}\p{N}_./~^][\p{L}\p{N}_./~^-]*$/u.test(args.range)) {
       range = scopedRange(repo, args.range, wanted);
     }
-    // Only try a literal two-ended range. An unusually large (even excluded)
+    // Only try literal revisions. An unusually large (even excluded)
     // merge message, unsupported output, or Git error replays the original walks.
-    if (!args['scoped-file-stats'] && !limit && !args.range.includes('...') &&
-        /^[\p{L}\p{N}_][\p{L}\p{N}_./~^-]*\.\.[\p{L}\p{N}_][\p{L}\p{N}_./~^-]*$/u.test(args.range)) {
+    if (!args['scoped-file-stats'] && !limit && /^[\p{L}\p{N}_][\p{L}\p{N}_./~^-]*$/u.test(args.range)) {
       try {
-        range = readCommitLog(repo, ['--stdin', args.range], undefined, {
-          input: args.range + '\n', verifyHeaders: true, rangeStats: true,
-        });
+        range = await readRangeStats(repo, args.range);
       } catch { /* Replay with the original error and formatting semantics. */ }
     }
     if (!range) {
@@ -550,13 +616,20 @@ function issueDetail(commits) {
       row.commits.add(commit.hash);
     }
   }
-  const files = [...merged.values()].sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
+  const files = [...merged.values()];
+  if (files.some(file => /[\ud800-\udfff]/.test(file.path))) {
+    const bytes = new Map(files.map(file => [file, Buffer.from(file.path)]));
+    files.sort((a, b) => Buffer.compare(bytes.get(a), bytes.get(b)));
+  } else {
+    files.sort((a, b) => a.path < b.path ? -1 : Number(a.path > b.path));
+  }
   for (const file of files) file.commits = [...file.commits];
   return { commits, files };
 }
 
 function collect(repo, args, wanted, range, limits) {
   const groups = new Map();
+  const scope = new Set(wanted);
   const outOfScope = new Map();
   const unlabeled = [];
   const usedForDiff = args['with-diff'] ? new Set() : null;
@@ -576,7 +649,7 @@ function collect(repo, args, wanted, range, limits) {
       unlabeled.push(args.overview ? { full_hash: commit.full_hash, subject: commit.subject, file_count: commit.files.length } : forOutput(commit));
     }
     for (const issue of commit.issues) {
-      if (wanted.length && !wanted.includes(issue)) {
+      if (scope.size && !scope.has(issue)) {
         if (!outOfScope.has(issue)) outOfScope.set(issue, []);
         outOfScope.get(issue).push(commit.hash);
       } else {
