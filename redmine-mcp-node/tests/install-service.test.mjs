@@ -1,6 +1,7 @@
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { openSync, closeSync } from 'node:fs';
 import { access, mkdtemp, readFile, writeFile, mkdir, cp, copyFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -13,19 +14,19 @@ const sourceScript = resolve('../scripts/install-local-service.ps1');
 const sourceNode = resolve('.');
 const environmentFixture = resolve('tests/fixtures/installer-environment.ps1');
 
-for (const shell of ['pwsh.exe', 'powershell.exe']) {
-  test(`${shell} preserves PYTHONUTF8 during installer configuration probes`, {skip:process.platform !== 'win32'}, async t => {
-    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(PYTHONUTF8|REDMINE_CONFIG)$/i.test(name)));
-    env.PYTHONUTF8 = ''; // Both shell versions must receive a genuinely empty inherited value.
-    const result = JSON.parse(execFileSync(shell, ['-NoProfile', '-File', environmentFixture, sourceScript, 'all-states'], {env, encoding:'utf8'}));
-    for (const state of ['absent', 'empty', 'nonempty']) {
-      await t.test(state, () => assert.equal(result[state], 'pass', result[state]));
-    }
-  });
-}
-
-test('installer stops the launched process when environment restoration fails', {skip:process.platform !== 'win32'}, () => {
-  execFileSync('pwsh.exe', ['-NoProfile', '-File', environmentFixture, sourceScript, 'launch-restore-failure'], {encoding:'utf8'});
+describe('installer environment and recovery probes', {concurrency: 2}, () => {
+  for (const shell of ['pwsh.exe', 'powershell.exe']) {
+    test(`${shell} preserves PYTHONUTF8 and restores encrypted launch context`, {skip:process.platform !== 'win32'}, async t => {
+      const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(PYTHONUTF8|REDMINE_CONFIG)$/i.test(name)));
+      env.PYTHONUTF8 = ''; // Both shell versions must receive a genuinely empty inherited value.
+      const {stdout} = await promisify(execFile)(shell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+        environmentFixture, sourceScript], {env, encoding:'utf8', windowsHide:true});
+      const result = JSON.parse(stdout);
+      for (const scenario of ['absent', 'empty', 'nonempty', 'launch-restore-failure', 'encrypted-recovery']) {
+        await t.test(scenario, () => assert.equal(result[scenario], 'pass', result[scenario]));
+      }
+    });
+  }
 });
 
 test('doctor reports an absent installation from the bundled helper', {skip:process.platform !== 'win32'}, async t => {
@@ -347,12 +348,6 @@ await import('./dist/cli.js');
   assert.ok(state.environmentSnapshot);
   assert.equal((await initialize()).status, 200);
 });
-
-for (const shell of ['pwsh.exe', 'powershell.exe']) {
-  test(`${shell} restores encrypted launch context across shells and preserves guards`, {skip:process.platform !== 'win32'}, () => {
-    execFileSync(shell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', resolve('tests/fixtures/installer-recovery.ps1'), sourceScript], {encoding:'utf8'});
-  });
-}
 
 test('encrypted snapshot fingerprints survive both PowerShell versions including empty values', {skip:process.platform !== 'win32'}, async t => {
   const root = await mkdtemp(join(tmpdir(), 'redmine-snapshot-'));

@@ -1,19 +1,9 @@
-param([string]$Installer, [ValidateSet('absent','empty','nonempty','all-states','launch-restore-failure')][string]$Scenario)
+param([string]$Installer)
 $ErrorActionPreference = 'Stop'
-
-if ($Scenario -eq 'all-states') {
-    $results = @{}
-    foreach ($state in 'empty','absent','nonempty') {
-        if ($state -eq 'absent') { Remove-Item -LiteralPath Env:PYTHONUTF8 -ErrorAction SilentlyContinue }
-        if ($state -eq 'nonempty') { $env:PYTHONUTF8 = '0' }
-        try {
-            $null = & $PSCommandPath $Installer $state
-            $results[$state] = 'pass'
-        } catch { $results[$state] = $_.Exception.Message }
-    }
-    $results | ConvertTo-Json -Compress
-    return
-}
+. (& (Join-Path $PSScriptRoot 'installer-functions.ps1') $Installer @(
+    'Get-ProcessEnvironmentEntry','Restore-ProcessEnvironmentVariable','Resolve-ServiceConfig',
+    'Validate-Configuration','Validate-Runtime','Start-ServiceDeployment'
+))
 
 function Assert-EnvironmentState([string]$phase) {
     $environment = [Environment]::GetEnvironmentVariables('Process')
@@ -42,16 +32,7 @@ function Stop-Process {
     $script:fixtureStopped = $true
 }
 
-$serviceRoot = Join-Path ([IO.Path]::GetTempPath()) ('redmine-installer-env-' + [Guid]::NewGuid().ToString('N'))
-$null = New-Item -ItemType Directory -Path $serviceRoot
-try {
-    # Load the actual installer functions without initializing a service or reading user credentials.
-    $installerAst = [Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$null, [ref]$null)
-    $functionsFile = Join-Path $serviceRoot 'installer-functions.ps1'
-    $installerAst.FindAll({ param($ast) $ast -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) |
-        ForEach-Object { $_.Extent.Text } | Set-Content -LiteralPath $functionsFile -Encoding UTF8
-    . $functionsFile
-
+function Invoke-InstallerProbe([string]$Scenario) {
     if ($Scenario -eq 'launch-restore-failure') {
         $node = 'fixture-node.exe'
         $tokenName = 'REDMINE_MCP_LOCAL_TOKEN'
@@ -106,6 +87,25 @@ try {
     $failure = try { Validate-Configuration $item } catch { $_.Exception.Message }
     if ($failure -cne 'Configuration validation failed; existing service was not stopped.') { throw 'Configuration validation did not reject the failing probe.' }
     Assert-EnvironmentState 'after failed validation'
+}
+
+$serviceRoot = Join-Path ([IO.Path]::GetTempPath()) ('redmine-installer-env-' + [Guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $serviceRoot
+try {
+    $results = @{}
+    foreach ($state in 'empty','absent','nonempty','launch-restore-failure') {
+        if ($state -eq 'absent') { Remove-Item -LiteralPath Env:PYTHONUTF8 -ErrorAction SilentlyContinue }
+        if ($state -eq 'nonempty') { $env:PYTHONUTF8 = '0' }
+        try {
+            Invoke-InstallerProbe $state
+            $results[$state] = 'pass'
+        } catch { $results[$state] = $_.Exception.Message }
+    }
+    try {
+        $null = & (Join-Path $PSScriptRoot 'installer-recovery.ps1') $Installer
+        $results['encrypted-recovery'] = 'pass'
+    } catch { $results['encrypted-recovery'] = $_.Exception.Message }
+    $results | ConvertTo-Json -Compress
 } finally {
     Remove-Item -LiteralPath $serviceRoot -Recurse -Force
 }

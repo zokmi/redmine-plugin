@@ -1,14 +1,10 @@
 ﻿param([string]$Installer)
 $ErrorActionPreference = 'Stop'
-$source = Get-Content $Installer -Raw
-$tokens = $null; $errors = $null
-$ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
-if ($errors.Count) { throw $errors[0] }
-foreach ($name in 'Get-ProcessEnvironmentEntry','Restore-ProcessEnvironmentVariable','Get-ServiceEnvironmentNames','Protect-ServiceEnvironment','Enter-ServiceEnvironment','Exit-ServiceEnvironment') {
-    $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
-    if (-not $fn) { throw "Missing function: $name" }
-    . ([scriptblock]::Create($fn.Extent.Text))
-}
+. (& (Join-Path $PSScriptRoot 'installer-functions.ps1') $Installer @(
+    'Get-ProcessEnvironmentEntry','Restore-ProcessEnvironmentVariable','Get-ServiceEnvironmentNames',
+    'Protect-ServiceEnvironment','Enter-ServiceEnvironment','Exit-ServiceEnvironment',
+    'Context-Fingerprint','Assert-DoctorContext','Invoke-ServiceDoctor'
+))
 $env:REDMINE_TEST_SECRET = 'private-test-value'
 Restore-ProcessEnvironmentVariable 'REDMINE_TEST_EMPTY' ([pscustomobject]@{Value=''})
 $tokenName = 'REDMINE_MCP_LOCAL_TOKEN'
@@ -30,10 +26,6 @@ try { Enter-ServiceEnvironment 'invalid ciphertext' } catch { $failed = $true }
 if (-not $failed -or $env:HOME -cne 'other-shell') { throw 'Corrupt snapshot mutated environment' }
 Write-Output 'PASS: encrypted snapshot, cross-shell restoration, caller cleanup, corrupt snapshot'
 # Exercise the real doctor orchestration and fingerprint functions without touching the installed service.
-foreach ($name in 'Context-Fingerprint','Assert-DoctorContext','Invoke-ServiceDoctor') {
-    $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
-    . ([scriptblock]::Create($fn.Extent.Text))
-}
 $tokenName = 'REDMINE_MCP_LOCAL_TOKEN'; $token = 'test-token-only'; $node = (Get-Command node.exe).Source
 $script:configPath = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N') + '.toml')
 Set-Content $script:configPath 'original configuration'

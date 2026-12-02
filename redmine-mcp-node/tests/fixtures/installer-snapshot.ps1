@@ -1,12 +1,9 @@
 ﻿param([string]$Installer, [ValidateSet('write','read','exchange')][string]$Mode, [string]$SnapshotPath, [string]$ReplyPath)
 $ErrorActionPreference = 'Stop'
-$source = Get-Content -LiteralPath $Installer -Raw
-$tokens = $null; $errors = $null
-$ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
-foreach ($name in 'Get-ProcessEnvironmentEntry','Restore-ProcessEnvironmentVariable','Get-ServiceEnvironmentNames','Protect-ServiceEnvironment','Enter-ServiceEnvironment','Exit-ServiceEnvironment','Context-Fingerprint') {
-    $fn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}, $true)
-    . ([scriptblock]::Create($fn.Extent.Text))
-}
+. (& (Join-Path $PSScriptRoot 'installer-functions.ps1') $Installer @(
+    'Get-ProcessEnvironmentEntry','Restore-ProcessEnvironmentVariable','Get-ServiceEnvironmentNames',
+    'Protect-ServiceEnvironment','Enter-ServiceEnvironment','Exit-ServiceEnvironment','Context-Fingerprint'
+))
 function Resolve-ServiceConfig { return 'C:\fixture-config.toml' }
 $tokenName = 'REDMINE_MCP_LOCAL_TOKEN'; $token = 'fixture-token'; $node = 'C:\fixture-node.exe'
 $item = @{ contextVersion=2 }; $salt = 'a'*32

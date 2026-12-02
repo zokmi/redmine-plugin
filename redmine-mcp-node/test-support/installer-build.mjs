@@ -6,10 +6,14 @@ import { pathToFileURL } from 'node:url';
 
 async function digest(root, names) {
   const hash = createHash('sha256');
-  async function visit(name) {
+  async function visit(name, entry) {
     const path = join(root, name);
-    if ((await stat(path)).isDirectory()) {
-      for (const child of (await readdir(path)).sort()) await visit(name + '/' + child);
+    // stat follows links, including Windows junctions. Ordinary entries already have their type.
+    const type = !entry || entry.isSymbolicLink() ? await stat(path) : entry;
+    if (type.isDirectory()) {
+      const children = await readdir(path, {withFileTypes:true});
+      children.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+      for (const child of children) await visit(name + '/' + child.name, child);
     } else {
       const bytes = await readFile(path);
       hash.update(JSON.stringify([name, bytes.length])).update(bytes);
