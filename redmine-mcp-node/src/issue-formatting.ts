@@ -1,5 +1,5 @@
 import {
-  array, flattenRef, formatAttachment, neutralizeUntrustedMarkers, object, records, wrapUntrusted, type JsonObject,
+  array, flattenRef, formatAttachment, isObject, neutralizeUntrustedMarkers, object, records, wrapUntrusted, type JsonObject,
 } from './formatting.js';
 
 export function formatIssueSubjectRow(raw: JsonObject): JsonObject {
@@ -96,16 +96,22 @@ function journalValueTable(journals: JsonObject[]) {
 }
 
 function formatJournal(raw: JsonObject, summary: boolean, indexes?: Map<string, number>): JsonObject {
-  const details = records(raw.details).map((item) => {
+  const details: JsonObject[] = [];
+  for (const item of array(raw.details)) {
+    if (!isObject(item)) continue;
+    if (!indexes) {
+      details.push({ 欄位: item.name ?? null, 原值: formatJournalValue(item.old_value), 新值: formatJournalValue(item.new_value) });
+      continue;
+    }
     const detail: JsonObject = { 欄位: item.name ?? null };
     for (const [field, label] of journalValueFields) {
       const value = item[field];
-      const index = typeof value === 'string' ? indexes?.get(value) : undefined;
+      const index = typeof value === 'string' ? indexes.get(value) : undefined;
       if (index === undefined) detail[label] = formatJournalValue(value);
       else detail[label + '_ref'] = index;
     }
-    return detail;
-  });
+    details.push(detail);
+  }
   return {
     id: raw.id ?? null, user: flattenRef(raw.user), created_on: raw.created_on ?? null,
     ...(raw.notes ? { notes: summary ? summaryText(raw.notes) : wrapUntrusted(raw.notes) } : {}),
@@ -175,9 +181,11 @@ export function formatIssueDetail(
   if (attachments.length) detail.attachments = attachments.map(formatAttachment);
   const relations = records(raw.relations);
   if (relations.length) {
-    detail.relations = relations.map((item) =>
-      Object.fromEntries(relationKeys.filter((key) => Object.hasOwn(item, key)).map((key) => [key, item[key]])),
-    );
+    detail.relations = relations.map(item => {
+      const relation: JsonObject = {};
+      for (const key of relationKeys) if (Object.hasOwn(item, key)) relation[key] = item[key];
+      return relation;
+    });
   }
   const children = records(raw.children);
   if (children.length) detail.children = children.map(({ id, subject }) => ({ id: id ?? null, subject: wrapUntrusted(subject) }));

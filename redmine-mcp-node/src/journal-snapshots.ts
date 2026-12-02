@@ -24,36 +24,36 @@ interface Entry extends Read {
   timer: NodeJS.Timeout;
 }
 
-function* properties(object: JsonObject) {
-  for (const key in object) {
-    if (Object.hasOwn(object, key)) {
-      yield key;
-      yield object[key];
-    }
-  }
-}
+type Cursor = { value: unknown[]; index: number } | { value: JsonObject; keys: string[]; index: number };
 
-// Charge container and reference overhead as well as UTF-16 text, once per new
-// snapshot. Yield during large histories so unrelated requests can still run.
-async function retainedSize(issue: JsonObject, signal: AbortSignal): Promise<number> {
-  const stack: Iterator<unknown>[] = [[issue].values()];
-  let size = 0;
-  let steps = 0;
+// Charge each container, child, own key and UTF-16 character once. Hold a cursor
+// per level so a wide array never needs a second stack containing all its values.
+async function retainedSize(issue: JsonObject, signal: AbortSignal, stillNeeded: () => boolean): Promise<number | undefined> {
+  const stack: Cursor[] = [{ value: issue, keys: Object.keys(issue), index: 0 }];
+  let size = 32, steps = 0;
   while (stack.length && size <= MAX_BYTES) {
-    if (++steps % 4096 === 0) {
+    if (++steps % 2048 === 0) {
       await setImmediate();
       signal.throwIfAborted();
+      if (!stillNeeded()) return undefined;
     }
-    const next = stack[stack.length - 1].next();
-    if (next.done) {
-      stack.pop();
-      continue;
+    const cursor = stack[stack.length - 1];
+    let value: unknown;
+    if ('keys' in cursor) {
+      if (cursor.index === cursor.keys.length) { stack.pop(); continue; }
+      const key = cursor.keys[cursor.index++];
+      size += 32 + key.length * 2;
+      if (size > MAX_BYTES) break;
+      value = cursor.value[key];
+    } else {
+      if (cursor.index === cursor.value.length) { stack.pop(); continue; }
+      value = cursor.value[cursor.index++];
     }
-    const value = next.value;
     size += 32;
+    if (size > MAX_BYTES) break;
     if (typeof value === 'string') size += value.length * 2;
-    else if (Array.isArray(value)) stack.push(value.values());
-    else if (isObject(value)) stack.push(properties(value));
+    else if (Array.isArray(value)) stack.push({ value, index: 0 });
+    else if (isObject(value)) stack.push({ value, keys: Object.keys(value), index: 0 });
   }
   return size;
 }
@@ -108,8 +108,8 @@ class JournalSnapshots {
       const detail = format(raw, journals);
       if (!('journals_next_offset' in detail) || !this.pending.has(read)) return detail;
       // Keep the original byte budget even when malformed entries are dropped from the cached list.
-      const size = await retainedSize(raw, signal);
-      if (size > MAX_BYTES || !this.pending.has(read)) return detail;
+      const size = await retainedSize(raw, signal, () => this.pending.has(read));
+      if (size === undefined || size > MAX_BYTES || !this.pending.has(read)) return detail;
       while (this.entries.size >= MAX_ENTRIES || this.bytes + size > MAX_BYTES) {
         const [oldToken, oldest] = this.entries.entries().next().value!;
         this.remove(oldToken, oldest);

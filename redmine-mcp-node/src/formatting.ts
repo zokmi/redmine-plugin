@@ -17,7 +17,11 @@ export function records(value: unknown): JsonObject[] {
 }
 
 export function neutralizeUntrustedMarkers(text: string): string {
-  return text.replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  // Labels are usually short and contain no markup. On large text use the
+  // native replacements, and avoid rescanning an expanded one-sided result.
+  if (text.length <= 256 && !/[<>]/.test(text)) return text;
+  const opened = text.replaceAll('<', '&lt;');
+  return opened.length !== text.length && !text.includes('>') ? opened : opened.replaceAll('>', '&gt;');
 }
 
 export function wrapUntrusted(value: unknown): string {
