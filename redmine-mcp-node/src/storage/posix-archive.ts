@@ -42,7 +42,15 @@ function range(fd: number, start: number, end: number): Readable {
 export async function fingerprint(fd: number) {
   const before = signature(fd), size = fstatSync(fd).size, hash = createHash('sha256');
   if (!Number.isSafeInteger(size)) throw new Error('Attachment too large');
-  for await (const chunk of range(fd, 0, size)) hash.update(chunk);
+  const buffer = Buffer.allocUnsafe(Math.min(65536, size));
+  let pos = 0;
+  while (pos < size) {
+    const length = Math.min(buffer.length, size - pos);
+    const { bytesRead } = await readAt(fd, buffer, 0, length, pos);
+    if (!bytesRead) throw new Error('Attachment changed during read');
+    hash.update(buffer.subarray(0, bytesRead));
+    pos += bytesRead;
+  }
   if (signature(fd) !== before) throw new Error('Attachment changed during hashing');
   return { size, sha256: hash.digest('hex') };
 }

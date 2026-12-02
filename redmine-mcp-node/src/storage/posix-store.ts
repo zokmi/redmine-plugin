@@ -5,7 +5,7 @@ import path from 'node:path/posix';
 import { Writable } from 'node:stream';
 import { fingerprint, signature, verifyArchive, writeAll, writeArchive } from './posix-archive.js';
 import { assertPrivateAcl, mkdirAt, openAt, openDirectory, renameAt, renameNewAt, tryFlock, unlinkAt } from './posix-handles.js';
-import { isSweepDue, parseItemRecord, type ItemRecord } from './record.js';
+import { isSweepDue, parseItemRecord, sameRecord, type ItemRecord } from './record.js';
 import { siteStorageKey } from './site-key.js';
 import type { AttachmentStore, StagedDownload } from './store.js';
 
@@ -14,7 +14,6 @@ const uid = () => process.getuid!();
 const timestamp = (date: Date) => date.toISOString().replace('Z', '+00:00');
 const newId = () => randomUUID().replaceAll('-', '');
 const code = (e: unknown) => (e as NodeJS.ErrnoException)?.code;
-const sameRecord = (a: ItemRecord, b: ItemRecord) => JSON.stringify(a) === JSON.stringify(b);
 
 class Handles {
   private readonly fds: number[] = [];

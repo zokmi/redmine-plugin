@@ -13,11 +13,17 @@ function ceilTimestamp(value: string): number {
 }
 
 export function isSweepDue(record: ItemRecord, now: number): boolean {
-  const dates = [record.created_at, record.last_used_at, record.archived_at ?? record.created_at];
-  if (dates.some(date => ceilTimestamp(date) > now)) return false;
   const day = 86_400_000;
-  if (record.state === 'active') return now - ceilTimestamp(record.last_used_at) >= 7 * day;
-  return record.state === 'archive_published' || now - ceilTimestamp(record.archived_at!) >= 30 * day;
+  const used = ceilTimestamp(record.last_used_at);
+  if (used > now || (record.state === 'active' && !(now - used >= 7 * day))) return false;
+  const created = record.created_at === record.last_used_at ? used : ceilTimestamp(record.created_at);
+  if (created > now) return false;
+  let archived = created;
+  if (record.archived_at != null && record.archived_at !== record.created_at) {
+    archived = record.archived_at === record.last_used_at ? used : ceilTimestamp(record.archived_at);
+  }
+  if (archived > now) return false;
+  return record.state !== 'archived' || now - archived >= 30 * day;
 }
 
 function utcTimestamp(value: unknown): value is string {
@@ -41,12 +47,12 @@ export function parseItemRecord(input: unknown): ItemRecord {
       || typeof r.item_id !== 'string' || !/^[0-9a-f]{32}$/.test(r.item_id)
       || typeof r.filename !== 'string' || !r.filename || ['.', '..', '.download.part'].includes(r.filename)
       || /[/\\\0:]/.test(r.filename)
-      || !utcTimestamp(r.created_at) || !utcTimestamp(r.last_used_at)
+      || !utcTimestamp(r.created_at) || (r.last_used_at !== r.created_at && !utcTimestamp(r.last_used_at))
       || (r.state !== 'active' && r.state !== 'archive_published' && r.state !== 'archived')
       || !Number.isSafeInteger(r.size) || (r.size as number) < 0
       || typeof r.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(r.sha256)
       || r.schema_version !== 1
-      || (r.archived_at != null && !utcTimestamp(r.archived_at))
+      || (r.archived_at != null && r.archived_at !== r.created_at && r.archived_at !== r.last_used_at && !utcTimestamp(r.archived_at))
       || (r.state !== 'active' && r.archived_at == null)) bad();
   return {
     site_key: r.site_key as string, item_id: r.item_id as string, filename: r.filename as string,
@@ -54,4 +60,13 @@ export function parseItemRecord(input: unknown): ItemRecord {
     state: r.state as ItemRecord['state'], size: r.size as number, sha256: r.sha256 as string,
     archived_at: (r.archived_at ?? null) as string | null, schema_version: 1,
   };
+}
+
+// Both records have been normalized to the complete v1 schema by parseItemRecord.
+export function sameRecord(a: ItemRecord, b: ItemRecord): boolean {
+  for (const key in a) {
+    const field = key as keyof ItemRecord;
+    if (Object.hasOwn(a, field) && a[field] !== b[field]) return false;
+  }
+  return true;
 }

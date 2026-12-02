@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
-/** Python-compatible subset for ordinary ASCII site URLs. Unintegrated experimental helper. */
+// Keys depend solely on the validated URL. Bound both entry count and retained text.
+const recent = new Map<string, string>();
+/** Python-compatible subset for ordinary ASCII site URLs. */
 export function siteStorageKey(input: string): string {
+  const cached = recent.get(input);
+  if (cached !== undefined) return cached;
   const invalid = () => { throw new Error('Invalid site URL'); };
   if (typeof input !== 'string' || /[^\x20-\x7e]/.test(input) || /[?#]/.test(input)) return invalid();
   const match = /^(https?):\/\/([^/]+)(\/.*)?$/i.exec(input.trim());
@@ -21,5 +25,10 @@ export function siteStorageKey(input: string): string {
   if (port !== undefined && (!Number.isSafeInteger(port) || port > 65535)) return invalid();
   const suffix = port === undefined || port === (scheme === 'http' ? 80 : 443) ? '' : `:${port}`;
   const normalized = `${scheme}://${host}${suffix}${(match[3] ?? '').replace(/\/+$/, '')}`;
-  return createHash('sha256').update(normalized, 'utf8').digest('hex');
+  const key = createHash('sha256').update(normalized, 'utf8').digest('hex');
+  if (input.length <= 2048) {
+    if (recent.size >= 32) recent.delete(recent.keys().next().value!);
+    recent.set(input, key);
+  }
+  return key;
 }

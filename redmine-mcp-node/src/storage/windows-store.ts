@@ -6,7 +6,7 @@ import { Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AttachmentStore, StagedDownload } from './store.js';
 import { siteStorageKey } from './site-key.js';
-import { isSweepDue, parseItemRecord, type ItemRecord } from './record.js';
+import { isSweepDue, parseItemRecord, sameRecord, type ItemRecord } from './record.js';
 import { openDirectory, openChildDirectory, createDirectory, openFile, closeHandle, verifyPrivateHandle, tryLock, readHandle, writeHandle, flushHandle, renameHandle, deleteHandle } from './windows-handles.js';
 
 type H = unknown;
@@ -262,7 +262,7 @@ async function sweepWindows(rootPath: string, openRoot: (handles: H[]) => H, now
               archive ??= durable(archives, zipName, 'open', handles); await verifyZip(archive, rec);
               const barrierRecord = durable(records, name, 'open', handles);
               const current = parseItemRecord(JSON.parse(bounded(barrierRecord, 65536).toString('utf8')));
-              if (JSON.stringify(current) !== JSON.stringify(rec)) throw new Error('Record changed');
+              if (!sameRecord(current, rec)) throw new Error('Record changed');
               flushHandle(archive); flushHandle(barrierRecord);
               const rootParentPath = path.win32.dirname(rootPath), rootName = path.win32.basename(rootPath);
               if (rootParentPath === rootPath) throw new Error('Cannot synchronize root directory');
@@ -285,7 +285,7 @@ async function sweepWindows(rootPath: string, openRoot: (handles: H[]) => H, now
             if (archive) await verifyZip(archive, rec);
             const recordHandle = durable(records, name, 'open', handles);
             const current = parseItemRecord(JSON.parse(bounded(recordHandle, 65536).toString('utf8')));
-            if (JSON.stringify(current) !== JSON.stringify(rec)) throw new Error('Record changed');
+            if (!sameRecord(current, rec)) throw new Error('Record changed');
             if (archive) { deleteHandle(archive); closeHandle(archive); handles.splice(handles.indexOf(archive), 1); }
             flushHandle(archiveDirectory); deleteHandle(recordHandle);
             closeHandle(recordHandle); handles.splice(handles.indexOf(recordHandle), 1); flushHandle(recordsDirectory);
