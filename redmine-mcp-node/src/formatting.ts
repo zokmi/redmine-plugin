@@ -59,6 +59,7 @@ export function paginated(raw: JsonObject, key: string, rows: JsonObject[]): Jso
 export function pythonRepr(value: unknown): string {
   if (typeof value !== 'string') return pythonString(value);
   const quote = value.includes("'") && !value.includes('"') ? '"' : "'";
+  if (!/[\\\x00-\x1f\x7f]/.test(value) && !value.includes(quote)) return quote + value + quote;
   const escaped = value.replaceAll('\\', '\\\\').replaceAll(quote, '\\' + quote)
     .replaceAll('\t', '\\t').replaceAll('\n', '\\n').replaceAll('\r', '\\r')
     .replace(/[\x00-\x1f\x7f]/g, (char) => '\\x' + char.charCodeAt(0).toString(16).padStart(2, '0'));

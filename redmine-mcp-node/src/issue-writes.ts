@@ -1,4 +1,4 @@
-import { isObject, neutralizeUntrustedMarkers, object, pythonRepr, pythonString, records, wrapUntrusted, type JsonObject } from './formatting.js';
+import { array, isObject, neutralizeUntrustedMarkers, object, pythonRepr, pythonString, records, wrapUntrusted, type JsonObject } from './formatting.js';
 import { ToolError } from './tool-registry.js';
 
 const uploadKeys = ['token', 'filename', 'content_type', 'description'];
@@ -24,7 +24,8 @@ function embedImages(text: string, uploads: Upload[]): string {
     const extension = filename.includes('.') ? filename.split('.').at(-1)?.toLowerCase() : undefined;
     const isImage = contentType ? contentType.startsWith('image/') : extension && imageExtensions.has(extension);
     if (!isImage) continue;
-    prose ??= text.replace(fencedBlock, '').replace(inlineCode, '');
+    // Removing a code span can join parts of a filename. Plain notes need no stripping.
+    prose ??= text.includes('`') || text.includes('~~~') ? text.replace(fencedBlock, '').replace(inlineCode, '') : text;
     if (!prose.includes(filename)) names.add(filename);
   }
   if (!names.size) return text;
@@ -67,13 +68,12 @@ export function attachUploads(payload: JsonObject, input: Upload[] | null): numb
 
 function validateDate(value: string | null | undefined, field: string): void {
   if (value == null) return;
-  const quoted = neutralizeUntrustedMarkers(pythonRepr(value));
   if (value.length !== 10 || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(value)) {
-    throw new ToolError(`${field} 必須是 YYYY-MM-DD 格式（收到：${quoted}）`);
+    throw new ToolError(`${field} 必須是 YYYY-MM-DD 格式（收到：${neutralizeUntrustedMarkers(pythonRepr(value))}）`);
   }
   const date = new Date(value + 'T00:00:00.000Z');
   if (value.startsWith('0000') || Number.isNaN(date.valueOf()) || date.toISOString().slice(0, 10) !== value) {
-    throw new ToolError(`${field} 不是有效日期（收到：${quoted}）`);
+    throw new ToolError(`${field} 不是有效日期（收到：${neutralizeUntrustedMarkers(pythonRepr(value))}）`);
   }
 }
 
@@ -152,6 +152,13 @@ type Ignored = { field: string; sent: unknown; actual: unknown };
 type Verification = { unchecked: string[] } & ({ applied: string[]; ignored: Ignored[] } | { error: string });
 
 function sameValue(sent: unknown, actual: unknown): boolean {
+  if (sent === actual) return true;
+  // Only shortcut dense lists of equal strings. Other values keep Python's text comparison.
+  if (Array.isArray(sent) && Array.isArray(actual) && sent.length === actual.length) {
+    let i = 0;
+    while (i < sent.length && typeof sent[i] === 'string' && sent[i] === actual[i]) i++;
+    if (i === sent.length) return true;
+  }
   const comparableText = (value: unknown) => value == null ? '' : pythonString(value).trim();
   return comparableText(sent) === comparableText(actual);
 }
@@ -161,6 +168,17 @@ function normalizedText(value: unknown): string {
 }
 
 function ignoredCustomFields(sent: CustomField[], actual: unknown): Ignored[] {
+  if (sent.length === 1) {
+    const [{ id, value }] = sent;
+    const rows = array(actual);
+    let current: unknown;
+    // Preserve the last matching value if Redmine repeats a field ID.
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i];
+      if (isObject(row) && row.id === id) { current = row.value; break; }
+    }
+    return sameValue(value, current) ? [] : [{ field: 'custom_field_' + id, sent: value, actual: current }];
+  }
   const byId = new Map(records(actual).map(({ id, value }) => [id, value]));
   return sent.flatMap(({ id, value }) => {
     const current = byId.get(id);
