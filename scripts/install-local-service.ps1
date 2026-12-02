@@ -139,8 +139,13 @@ function Get-ServiceEnvironment([bool]$legacyCombined = $false, [bool]$forceProv
     # in the same order. Preserve the old spelling and first match, including
     # Unicode names that compare equal to printable ASCII names.
     if ($forceProvider -or $keys -match '[^\x20-\x7e]') {
-        $provider = @(Get-ChildItem Env:)
-        $keys = $provider | ForEach-Object Name
+        $entries = @(Get-ChildItem Env:)
+        $provider = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::InvariantCultureIgnoreCase)
+        $keys = foreach ($entry in $entries) {
+            # Where-Object Name -eq historically picked the first culture-equivalent spelling.
+            if (-not $provider.psbase.ContainsKey($entry.Name)) { $provider.psbase.Add($entry.Name, $entry) }
+            $entry.Name
+        }
     }
     $names = @(foreach ($name in $keys) {
         if (($name -like 'REDMINE_*' -and $name -ne $tokenName) -or
@@ -149,19 +154,16 @@ function Get-ServiceEnvironment([bool]$legacyCombined = $false, [bool]$forceProv
     }) | Sort-Object -Unique
     $selected = [ordered]@{}
     foreach ($name in $names) {
-        $selected[$name] = if ($null -ne $provider) { ($provider | Where-Object Name -eq $name | Select-Object -First 1).Value }
-                           else { $environment[$name] }
+        $selected[$name] = if ($null -ne $provider) { [string]$provider[$name].Value }
+                           else { [string]$environment[$name] }
     }
     return [pscustomobject]@{ Selected=$selected; Provider=$provider }
 }
-function Protect-ServiceEnvironment {
+function Protect-ServiceEnvironment($environment = (Get-ServiceEnvironment).Selected) {
     # Agents launched from PowerShell 7 can pass its module path to Windows PowerShell 5.1.
     Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
-    $values = @{}
-    $environment = (Get-ServiceEnvironment).Selected
-    foreach ($name in $environment.psbase.Keys) { $values[$name] = [string]$environment[$name] }
     # Windows ConvertFrom-SecureString uses current-user DPAPI, never plaintext secrets.
-    ConvertFrom-SecureString (ConvertTo-SecureString ($values | ConvertTo-Json -Compress) -AsPlainText -Force)
+    ConvertFrom-SecureString (ConvertTo-SecureString ($environment | ConvertTo-Json -Compress) -AsPlainText -Force)
 }
 function Enter-ServiceEnvironment([string]$encrypted) {
     Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
@@ -175,7 +177,7 @@ function Enter-ServiceEnvironment([string]$encrypted) {
     $names = @(@($environment.psbase.Keys) + $savedNames | Sort-Object -Unique)
     foreach ($name in $names) {
         if ($name -eq $tokenName -or ($name -notlike 'REDMINE_*' -and $name -notin @('APPDATA','LOCALAPPDATA','USERPROFILE','HOME','HOMEDRIVE','HOMEPATH','XDG_CONFIG_HOME','PYTHONPATH','PYTHONHOME','NODE_OPTIONS','NODE_PATH','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','SSL_CERT_DIR','REQUESTS_CA_BUNDLE','CURL_CA_BUNDLE','HTTPS_PROXY','HTTP_PROXY','ALL_PROXY','NO_PROXY'))) { throw 'Invalid service environment snapshot.' }
-        $previous[$name] = if ($null -ne $snapshot.Provider) { $snapshot.Provider | Where-Object Name -eq $name | Select-Object -First 1 }
+        $previous[$name] = if ($null -ne $snapshot.Provider) { $snapshot.Provider[$name] }
                            elseif ($environment.Contains($name)) { [pscustomobject]@{Value=$environment[$name]} }
                            else { $null }
     }
@@ -191,17 +193,28 @@ function Enter-ServiceEnvironment([string]$encrypted) {
 function Exit-ServiceEnvironment($previous) {
     foreach ($name in $previous.Keys) { Restore-ProcessEnvironmentVariable $name $previous[$name] }
 }
-function Context-Fingerprint([string]$salt, $item, [bool]$identityOnly = $false, [bool]$legacyCombined = $false) {
+function Context-Fingerprint([string]$salt, $item, [bool]$identityOnly = $false, [bool]$legacyCombined = $false,
+    $environment = $null, $config = $null) {
     $values = [ordered]@{ token = $token; node = $node }
-    $environment = (Get-ServiceEnvironment $legacyCombined).Selected
+    if ($null -eq $environment) { $environment = (Get-ServiceEnvironment $legacyCombined).Selected }
     foreach ($name in $environment.psbase.Keys) {
         $values[$name] = if ($item.contextVersion -eq 2) { [string]$environment[$name] } else { [Environment]::GetEnvironmentVariable($name, 'Process') }
     }
-    $config = Resolve-ServiceConfig $item $legacyCombined
+    if ($null -eq $config) { $config = Resolve-ServiceConfig $item $legacyCombined }
     $values['configPath'] = $config
     if (-not $identityOnly -and (Test-Path -LiteralPath $config -PathType Leaf)) { $values['configBytes'] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($config)) }
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $bytes = [Text.Encoding]::UTF8.GetBytes($salt + ($values | ConvertTo-Json -Compress)); return [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','').ToLowerInvariant() } finally { $sha.Dispose() }
+}
+function New-LaunchContext($item, [string]$salt) {
+    # Share inputs only while assembling a single manifest. Validation and rollback take fresh readings.
+    $environment = (Get-ServiceEnvironment).Selected
+    $config = Resolve-ServiceConfig $item
+    return @{
+        contextHash = (Context-Fingerprint $salt $item $false $false $environment $config)
+        envHash = (Context-Fingerprint $salt $item $true $false $environment $config)
+        environmentSnapshot = (Protect-ServiceEnvironment $environment)
+    }
 }
 function Get-PortListeners([int]$port) {
     $lines = @(& (Join-Path $env:SystemRoot 'System32/netstat.exe') -ano)
@@ -209,8 +222,15 @@ function Get-PortListeners([int]$port) {
     return $lines -match ('^\s*TCP\s+\S+:' + $port + '\s+\S+\s+LISTENING\s+\d+\s*$')
 }
 function Listener-Owned([int]$port, [int]$pidValue, $listeners = @(Get-PortListeners $port)) {
-    $loopback = @($listeners | Where-Object { $_ -match ('^\s*TCP\s+127\.0\.0\.1:' + $port + '\s') })
-    return $loopback.Count -eq 1 -and $loopback[0] -match ('\s' + $pidValue + '\s*$')
+    $loopback = '^\s*TCP\s+127\.0\.0\.1:' + $port + '\s'
+    $expectedPid = '\s' + $pidValue + '\s*$'
+    $matched = $false
+    foreach ($listener in $listeners) {
+        if ($listener -notmatch $loopback) { continue }
+        if ($matched -or $listener -notmatch $expectedPid) { return $false }
+        $matched = $true
+    }
+    return $matched
 }
 function Get-ProbeTimeoutSeconds([datetime]$deadline) {
     return [int][Math]::Min(5.0, [Math]::Floor(($deadline - [datetime]::UtcNow).TotalSeconds))
@@ -373,7 +393,8 @@ function Start-ServiceDeployment($item, [ref]$processRef) {
                     if ([datetime]::UtcNow -ge $deadline) { break }
                     $salt = [Guid]::NewGuid().ToString('N')
                     if ($processRef) { $processRef.Value = $p }
-                    return @{ deployment=$item.deployment; engine=$item.engine; pid=$p.Id; startedAt=[string]$p.StartTime.ToUniversalTime().Ticks; image=$node; port=$Port; contextSalt=$salt; contextHash=(Context-Fingerprint $salt $item); envHash=(Context-Fingerprint $salt $item $true); servicePaths=(Get-ServicePaths); contextVersion=$item.contextVersion; environmentSnapshot=(Protect-ServiceEnvironment) }
+                    $context = New-LaunchContext $item $salt
+                    return @{ deployment=$item.deployment; engine=$item.engine; pid=$p.Id; startedAt=[string]$p.StartTime.ToUniversalTime().Ticks; image=$node; port=$Port; contextSalt=$salt; contextHash=$context.contextHash; envHash=$context.envHash; servicePaths=(Get-ServicePaths); contextVersion=$item.contextVersion; environmentSnapshot=$context.environmentSnapshot }
                 }
                 if (-not $startupPending) { throw 'Service authenticated startup could not be verified.' }
             }

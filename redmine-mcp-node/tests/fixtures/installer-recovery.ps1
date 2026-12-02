@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 . (& (Join-Path $PSScriptRoot 'installer-functions.ps1') $Installer @(
     'Get-ProcessEnvironmentEntry','Restore-ProcessEnvironmentVariable','Get-ServiceEnvironment',
     'Protect-ServiceEnvironment','Enter-ServiceEnvironment','Exit-ServiceEnvironment',
-    'Context-Fingerprint','Assert-DoctorContext','Invoke-ServiceDoctor'
+    'Context-Fingerprint','New-LaunchContext','Listener-Owned','Assert-DoctorContext','Invoke-ServiceDoctor'
 ))
 $env:REDMINE_TEST_SECRET = 'private-test-value'
 Restore-ProcessEnvironmentVariable 'REDMINE_TEST_EMPTY' ([pscustomobject]@{Value=''})
@@ -58,6 +58,16 @@ if ($failure -ne 'ENVIRONMENT_CHANGED' -or $script:starts -ne 1) { throw 'Doctor
 Remove-Item $script:configPath
 Write-Output 'PASS: doctor cross-shell recovery, config guard, token guard, environment cleanup'
 
+# Ownership requires exactly one IPv4 loopback listener, including when the foreign PID appears first.
+$ownListener = ' TCP  127.0.0.1:18765  0.0.0.0:0  LISTENING  1234'
+$otherPid = ' TCP  127.0.0.1:18765  0.0.0.0:0  LISTENING  4321'
+$otherAddress = ' TCP  0.0.0.0:18765  0.0.0.0:0  LISTENING  1234'
+if (-not (Listener-Owned 18765 1234 @($otherAddress,$ownListener)) -or
+    (Listener-Owned 18765 1234 @($ownListener,$otherPid)) -or
+    (Listener-Owned 18765 1234 @($otherPid,$ownListener)) -or
+    (Listener-Owned 18765 1234 @($ownListener,$ownListener)) -or
+    (Listener-Owned 18765 1234 @($otherAddress))) { throw 'Listener ownership changed.' }
+
 # A bulk snapshot or v2 fingerprint must not scan the process environment again for each key.
 $lookup = (Get-Command Get-ProcessEnvironmentEntry).ScriptBlock
 $script:singleReads = 0
@@ -67,6 +77,26 @@ $previous = Enter-ServiceEnvironment $snap
 try { $null = Context-Fingerprint $item.contextSalt $item $true }
 finally { Exit-ServiceEnvironment $previous }
 if ($script:singleReads -ne 0) { throw "Bulk environment checks repeated $script:singleReads single-entry reads." }
+
+# The saved hashes and encrypted environment must describe one launch snapshot.
+& {
+    $getEnvironment = (Get-Command Get-ServiceEnvironment).ScriptBlock
+    $counts = @{ reads = 0; paths = 0 }
+    function Get-ServiceEnvironment([bool]$legacyCombined = $false) {
+        $counts.reads++
+        & $getEnvironment $legacyCombined
+    }
+    function Resolve-ServiceConfig { $counts.paths++; return $script:configPath }
+    $context = New-LaunchContext $item $item.contextSalt
+    if ($counts.reads -ne 1 -or $counts.paths -ne 1) { throw 'Launch manifest re-read its inputs.' }
+    if ($context.envHash -cne (Context-Fingerprint $item.contextSalt $item $true) -or
+        $context.contextHash -cne (Context-Fingerprint $item.contextSalt $item)) { throw 'Launch manifest hashes changed.' }
+    $savedValue = $env:REDMINE_TEST_SECRET
+    $env:REDMINE_TEST_SECRET = 'after capture'
+    $prior = Enter-ServiceEnvironment $context.environmentSnapshot
+    try { if ($env:REDMINE_TEST_SECRET -cne $savedValue) { throw 'Snapshot did not capture launch values.' } }
+    finally { Exit-ServiceEnvironment $prior; $env:REDMINE_TEST_SECRET = $savedValue }
+}
 
 # An unrelated environment variable named Keys must not hide the dictionary's key collection.
 $priorKeys = Get-ProcessEnvironmentEntry 'Keys'
