@@ -33,9 +33,14 @@ let observe = false;
 let refreshBeforeLock;
 let duringRead;
 const itemLocks = [];
+let lockDirectories = 0;
 mock.module(new URL('../dist/storage/windows-handles.js', import.meta.url), {
   namedExports: {
     ...handles,
+    openChildDirectory(parent, name) {
+      if (observe && name === 'locks') lockDirectories++;
+      return handles.openChildDirectory(parent, name);
+    },
     openReplaceableReadFile(...args) {
       const handle = handles.openReplaceableReadFile(...args);
       if (duringRead?.name === args[1]) {
@@ -81,6 +86,7 @@ try {
   const active = await publish('fresh.txt');
   observe = true;
   await store.sweep();
+  assert.equal(lockDirectories, 0, 'fresh records do not need the locks directory');
   assert.deepEqual(itemLocks, [], 'Neither fresh active nor fresh archived items need an exclusive item lock');
 
   now = new Date('2026-01-17T00:00:00Z');

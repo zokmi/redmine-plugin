@@ -3,12 +3,10 @@ import { fstatSync, fsyncSync, read, writeSync, type BigIntStats } from 'node:fs
 import { Readable, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
-import { ZipFile as ZipWriter } from 'yazl';
-import { RandomAccessReader, fromRandomAccessReaderPromise } from 'yauzl';
 import { selectArchiveCrc32 } from './archive-crc.js';
 import type { ItemRecord } from './record.js';
 
-const crc32 = selectArchiveCrc32();
+let crc32: ReturnType<typeof selectArchiveCrc32> | undefined;
 const readAt = promisify(read);
 
 const IO_CHUNK = 256 * 1024;
@@ -66,17 +64,11 @@ export async function fingerprint(fd: number) {
   return { size, sha256: hash.digest('hex') };
 }
 
-class ArchiveReader extends RandomAccessReader {
-  constructor(private readonly fd: number) { super(); }
-  _readStreamForRange(start: number, end: number): Readable { return range(this.fd, start, end); }
-  close(done: (error: Error | null) => void): void { done(null); }
-}
-
 export async function verifyArchive(fd: number, record: ItemRecord): Promise<string> {
+  const { openArchive } = await import('./archive-reader.js');
+  const checksum = crc32 ??= selectArchiveCrc32();
   const { signature: stamp, size } = fileSnapshot(fd);
-  const zip = await fromRandomAccessReaderPromise(new ArchiveReader(fd), size, {
-    lazyEntries: true, autoClose: false, strictFileNames: true,
-  });
+  const zip = await openArchive(size, (start, end) => range(fd, start, end));
   try {
     if (zip.entryCount !== 1) throw new Error('Unexpected ZIP entry count');
     let entries = 0;
@@ -90,7 +82,7 @@ export async function verifyArchive(fd: number, record: ItemRecord): Promise<str
         size += chunk.length;
         if (size > record.size) throw new Error('ZIP exceeds recorded size');
         hash.update(chunk);
-        crc = crc32(chunk, crc);
+        crc = checksum(chunk, crc);
       }
       if (size !== record.size || crc !== entry.crc32 || hash.digest('hex') !== record.sha256) {
         throw new Error('ZIP content mismatch');
@@ -102,6 +94,7 @@ export async function verifyArchive(fd: number, record: ItemRecord): Promise<str
 }
 
 export async function writeArchive(source: number, fd: number, record: ItemRecord): Promise<void> {
+  const { ZipFile: ZipWriter } = await import('yazl');
   const writer = new ZipWriter();
   const output = writer.outputStream as Readable;
   const input = range(source, 0, record.size);

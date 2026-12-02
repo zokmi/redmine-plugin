@@ -6,6 +6,7 @@ const kernel = process.platform === 'win32' ? koffi.load('kernel32.dll') : null;
 const nt = process.platform === 'win32' ? koffi.load('ntdll.dll') : null;
 const UnicodeString = koffi.struct('RM_UNICODE_STRING', { Length: 'uint16', MaximumLength: 'uint16', Buffer: 'void *' });
 const ObjectAttributes = koffi.struct('RM_OBJECT_ATTRIBUTES', { Length: 'uint32', RootDirectory: 'void *', ObjectName: koffi.pointer(UnicodeString), Attributes: 'uint32', SecurityDescriptor: 'void *', SecurityQualityOfService: 'void *' });
+const objectAttributesSize = koffi.sizeof(ObjectAttributes);
 const IoStatus = koffi.struct('RM_IO_STATUS', { Status: 'intptr_t', Information: 'uintptr_t' });
 const FileInfo = koffi.struct('RM_FILE_INFO', { attributes:'uint32', creationLow:'uint32', creationHigh:'uint32', accessLow:'uint32', accessHigh:'uint32', writeLow:'uint32', writeHigh:'uint32', volume:'uint32', sizeHigh:'uint32', sizeLow:'uint32', links:'uint32', indexHigh:'uint32', indexLow:'uint32' });
 void IoStatus; void FileInfo;
@@ -37,7 +38,7 @@ export function openChildDirectory(parent: Handle, name: string): Handle {
   const bytes = Buffer.from(name + '\0', 'utf16le');
   if (bytes.length > 65535) throw new Error('Directory component too long');
   const unicode = {Length: bytes.length - 2, MaximumLength: bytes.length, Buffer: bytes};
-  const attrs = {Length: koffi.sizeof(ObjectAttributes), RootDirectory: parent, ObjectName: unicode, Attributes: 0x40 | 0x1000, SecurityDescriptor: null, SecurityQualityOfService: null};
+  const attrs = {Length: objectAttributesSize, RootDirectory: parent, ObjectName: unicode, Attributes: 0x40 | 0x1000, SecurityDescriptor: null, SecurityQualityOfService: null};
   const output: unknown[] = [null]; const io = {};
   const result = ntCreate(output, 0x80 | 0x20 | 0x100000 | 0x20000, attrs, io, null, 0, 3, 1, 0x20 | 0x200000 | 0x4000 | 1, null, 0);
   if (result < 0 || !output[0]) throw new Error(`Cannot open directory (NTSTATUS ${result})`);
@@ -67,7 +68,7 @@ export function tryLock(parent: Handle, name: string): Handle | null {
   if (!ntCreate || !lockFile || !lastError || !info || !getType || !name || name === '.' || name === '..' || /[/\\\0:]/.test(name)) throw new Error('Invalid lock name');
   const bytes = Buffer.from(name + '\0', 'utf16le');
   if (bytes.length > 65535) throw new Error('Lock name too long');
-  const attrs = {Length:koffi.sizeof(ObjectAttributes), RootDirectory:parent, ObjectName:{Length:bytes.length - 2, MaximumLength:bytes.length, Buffer:bytes}, Attributes:0x40 | 0x1000, SecurityDescriptor:null, SecurityQualityOfService:null};
+  const attrs = {Length:objectAttributesSize, RootDirectory:parent, ObjectName:{Length:bytes.length - 2, MaximumLength:bytes.length, Buffer:bytes}, Attributes:0x40 | 0x1000, SecurityDescriptor:null, SecurityQualityOfService:null};
   const output: unknown[] = [null]; const io = {};
   const owner = ownerDescriptor();
   attrs.SecurityDescriptor = owner.descriptor as null;
@@ -92,7 +93,7 @@ const writeFile = kernel?.func('int __stdcall WriteFile(void *, const void *, ui
 const flushFile = kernel?.func('int __stdcall FlushFileBuffers(void *)');
 const setFilePointer = kernel?.func('int __stdcall SetFilePointerEx(void *, int64, _Out_ int64 *, uint32)');
 function verifyRegularFile(handle: Handle) {
-  const details: {attributes?: number, links?: number, sizeHigh?: number, sizeLow?: number} = {};
+  const details: {attributes?: number, links?: number, volume?: number, indexHigh?: number, indexLow?: number, sizeHigh?: number, sizeLow?: number} = {};
   if (!info || !getType || !info(handle, details) || getType(handle) !== 1 || (details.attributes! & (0x10 | 0x400)) || details.links !== 1) throw new Error('Unsafe file handle');
   return details;
 }
@@ -106,7 +107,7 @@ function relative(parent: Handle, name: string, access: number, disposition: num
   if (!ntCreate || !info || !getType || !name || name === '.' || name === '..' || /[/\\\0:]/.test(name)) throw new Error('Invalid component');
   const bytes = Buffer.from(name + '\0', 'utf16le');
   if (bytes.length > 65535) throw new Error('Component too long');
-  const attrs = {Length:koffi.sizeof(ObjectAttributes), RootDirectory:parent, ObjectName:{Length:bytes.length - 2, MaximumLength:bytes.length, Buffer:bytes}, Attributes:0x40 | 0x1000, SecurityDescriptor:null, SecurityQualityOfService:null};
+  const attrs = {Length:objectAttributesSize, RootDirectory:parent, ObjectName:{Length:bytes.length - 2, MaximumLength:bytes.length, Buffer:bytes}, Attributes:0x40 | 0x1000, SecurityDescriptor:null, SecurityQualityOfService:null};
   // Elevated tokens can default ownership to Administrators instead of the current user.
   const inheritedOwner = descriptor === null && disposition !== 1 ? ownerDescriptor() : null;
   attrs.SecurityDescriptor = (descriptor ?? inheritedOwner?.descriptor ?? null) as null;
@@ -177,11 +178,9 @@ export function readHandle(handle: Handle, request: number | Buffer): Buffer {
 }
 /** Captures identity and complete bytes while a guarded regular-file handle is held. */
 export function snapshotHandle(handle: Handle): {identity: string, bytes: Buffer} {
-  verifyRegularFile(handle);
-  const details: {volume?: number, indexHigh?: number, indexLow?: number, sizeHigh?: number, sizeLow?: number} = {};
-  if (!info || !info(handle, details)) throw new Error('Cannot inspect file identity');
-  const size = Number((BigInt(details.sizeHigh!) << 32n) | BigInt(details.sizeLow!));
-  if (!Number.isSafeInteger(size) || size > 16 * 1024 * 1024) throw new Error('Config file exceeds size limit');
+  const details = verifyRegularFile(handle);
+  const size = details.sizeLow!;
+  if (details.sizeHigh !== 0 || size > 16 * 1024 * 1024) throw new Error('Config file exceeds size limit');
   seekHandle(handle, 0);
   const bytes = readHandle(handle, size);
   if (bytes.length !== size) throw new Error('Cannot read complete config file');

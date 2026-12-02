@@ -151,10 +151,8 @@ interface Stage extends StagedDownload {
   record: ItemRecord; size: number; hash: ReturnType<typeof createHash>; done: boolean; published?: string;
 }
 
-async function sweepItem(site: number, records: number, locks: number, key: string, id: string, now: Date) {
-  const name = id + '.json', zipName = id + '.zip', currentTime = now.getTime();
-  const candidate = await withHandles(h => readRecord(file(h, records, name), key, id));
-  if (!isSweepDue(candidate, currentTime)) return;
+async function sweepItem(site: number, records: number, locks: number, key: string, id: string, now: Date, currentTime: number) {
+  const name = id + '.json', zipName = id + '.zip';
   await withHandles(async h => {
     if (!lock(h, locks, id + '.lock')) return;
     let metadata = file(h, records, name), record = readRecord(metadata, key, id);
@@ -322,11 +320,17 @@ AttachmentStore & { sweep(now?: Date, signal?: AbortSignal): Promise<void> } {
           try {
             await withHandles(async siteHandles => {
               const site = directory(siteHandles, r, key), records = directory(siteHandles, site, 'records');
-              const locks = directory(siteHandles, site, 'locks');
+              let locks: number | undefined;
               for (const name of await readdir(path.join(rootPath, key, 'records'))) {
                 if (signal?.aborted) return;
                 if (!/^[a-f0-9]{32}\.json$/.test(name)) continue;
-                try { await sweepItem(site, records, locks, key, name.slice(0, -5), now); }
+                const id = name.slice(0, -5), currentTime = now.getTime();
+                try {
+                  const candidate = await withHandles(h => readRecord(file(h, records, name), key, id));
+                  if (!isSweepDue(candidate, currentTime)) continue;
+                } catch { continue; }
+                locks ??= directory(siteHandles, site, 'locks');
+                try { await sweepItem(site, records, locks, key, id, now, currentTime); }
                 catch { /* An uncertain item remains available for recovery. */ }
               }
             });

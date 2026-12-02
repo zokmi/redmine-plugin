@@ -152,10 +152,8 @@ export function createWindowsAttachmentStore(options: {root: string; clock?: () 
 import { readdir } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { ZipFile as ZipWriter } from 'yazl';
-import { RandomAccessReader, fromRandomAccessReaderPromise } from 'yauzl';
 import { OpenRecordReaderError, openGuardedFile, openReplaceableReadFile, openDurableFile, openDurableDirectory, verifyNtfs, seekHandle, fileSize } from './windows-handles.js';
-const crc32 = selectArchiveCrc32();
+let crc32: ReturnType<typeof selectArchiveCrc32> | undefined;
 
 function guarded(parent: H, name: string, handles: H[]): H {
   const h = openGuardedFile(parent, name); handles.push(h); verifyPrivateHandle(h); return h;
@@ -192,14 +190,11 @@ function fingerprint(h: H): {size: number; sha256: string} {
   return { size, sha256: hash.digest('hex') };
 }
 function verifySource(h: H, r: ItemRecord): void { const v = fingerprint(h); if (v.size !== r.size || v.sha256 !== r.sha256) throw new Error('Original mismatch'); }
-class HandleReader extends RandomAccessReader {
-  constructor(private readonly handle: H) { super(); }
-  _readStreamForRange(start: number, end: number): Readable { return streamRange(this.handle, start, end); }
-  close(callback: (error: Error | null) => void): void { callback(null); }
-}
 async function verifyZip(h: H, r: ItemRecord): Promise<void> {
+  const { openArchive } = await import('./archive-reader.js');
+  const checksum = crc32 ??= selectArchiveCrc32();
   const size = fileSize(h);
-  const zip = await fromRandomAccessReaderPromise(new HandleReader(h), size, {lazyEntries:true, autoClose:false, strictFileNames:true});
+  const zip = await openArchive(size, (start, end) => streamRange(h, start, end));
   try {
     if (zip.entryCount !== 1) throw new Error('Archive entry count mismatch');
     let count = 0;
@@ -211,7 +206,7 @@ async function verifyZip(h: H, r: ItemRecord): Promise<void> {
         size += chunk.length;
         if (size > r.size) throw new Error('Archive size exceeded');
         hash.update(chunk);
-        crc = crc32(chunk, crc);
+        crc = checksum(chunk, crc);
       }
       if (size !== r.size || hash.digest('hex') !== r.sha256 || crc !== entry.crc32) throw new Error('Archive content mismatch');
     }
@@ -219,6 +214,7 @@ async function verifyZip(h: H, r: ItemRecord): Promise<void> {
   } finally { zip.close(); }
 }
 async function writeZip(source: H, output: H, record: ItemRecord): Promise<void> {
+  const { ZipFile: ZipWriter } = await import('yazl');
   const zip = new ZipWriter(); zip.addReadStream(streamRange(source, 0, record.size), record.filename, {size:record.size, forceZip64Format:true}); zip.end();
   await pipeline(zip.outputStream, new Writable({write(chunk: Buffer, _encoding, cb) { try { writeHandle(output, chunk); cb(); } catch (e) { cb(e as Error); } }}));
   flushHandle(output); await verifyZip(output, record);
@@ -236,14 +232,19 @@ async function sweepWindows(rootPath: string, openRoot: (handles: H[]) => H, now
       if (!/^[0-9a-f]{64}$/.test(key)) continue;
       const siteHandles: H[] = [];
       try {
-        const site = child(root, key, false, siteHandles), records = child(site, 'records', false, siteHandles), locks = child(site, 'locks', false, siteHandles);
+        const site = child(root, key, false, siteHandles), records = child(site, 'records', false, siteHandles);
+        let locks: H;
         for (const name of await readdir(path.win32.join(rootPath, key, 'records'))) {
           if (signal?.aborted) return;
           if (!/^[0-9a-f]{32}\.json$/.test(name)) continue;
-          const handles: H[] = [], id = name.slice(0, -5);
+          const id = name.slice(0, -5);
+          // A foreground borrow can refresh the record between this hint and the item lock.
           try {
-            // A foreground borrow can refresh the record between this hint and the item lock.
             if (!readDueRecord(openReplaceableReadFile(records, name), key, id, nowMs)) continue;
+          } catch { continue; }
+          locks ??= child(site, 'locks', false, siteHandles);
+          const handles: H[] = [];
+          try {
             const itemLock = tryLock(locks, `${id}.lock`); if (!itemLock) continue; handles.push(itemLock); verifyPrivateHandle(itemLock);
             let rec = readDueRecord(openFile(records, name, 'open', 'read'), key, id, nowMs);
             if (!rec) continue;
