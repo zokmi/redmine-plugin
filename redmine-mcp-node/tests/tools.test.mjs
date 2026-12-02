@@ -1203,3 +1203,22 @@ test('malformed issue response is not reported as a fanout hit', async (t) => {
   assert.deepEqual(result.found_in, ['good']);
   assert.ok(result.sites.bad.error);
 });
+
+test('narrow field metadata formats only selected options and shares them across reads', async t => {
+  const optionReads = [];
+  const fields = Array.from({length: 100}, (_, i) => ({
+    id: i, name: i === 3 || i === 4 ? 'duplicate' : 'field' + i,
+    possible_values: Array.from({length: 60}, (_, j) => ({
+      value: { get option() { optionReads.push([i, j]); return '<' + j + '>'; } },
+    })),
+  }));
+  const client = await connect(t, ['one'], () => ok({custom_fields: fields}));
+  const read = async args => (await call(client, 'list_custom_fields', args)).sites.one.custom_fields;
+  assert.equal((await read({name:'duplicate', include_values:false}))[1].possible_values_total, 60);
+  assert.equal(optionReads.length, 0, 'definitions need only the count');
+  const selected = await read({name:'duplicate', field_id:4});
+  assert.equal(selected[0].possible_values[49], "{'option': '&lt;49&gt;'}");
+  assert.deepEqual(optionReads, Array.from({length:50}, (_, i) => [4, i]));
+  assert.deepEqual(await read({field_id:4}), selected);
+  assert.equal(optionReads.length, 50);
+});
