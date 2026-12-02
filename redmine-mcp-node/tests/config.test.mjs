@@ -114,6 +114,11 @@ test('config path precedence is explicit path, source checkout, then OS user set
   await Promise.all([dist, userConfig, checkout].map((path) => mkdir(path, { recursive: true })));
   await copyFile(new URL('../dist/config.js', import.meta.url), join(dist, 'config.js'));
   await writeFile(join(installed, 'package.json'), '{"type":"module"}');
+  const { loadSettings: loadWithoutFile } = await import(pathToFileURL(join(dist, 'config.js')));
+  const bootstrap = await loadWithoutFile({
+    REDMINE_CONFIG: join(directory, 'absent.toml'), REDMINE_URL: 'https://env.example', REDMINE_API_KEY: 'test',
+  });
+  assert.equal(bootstrap.sites.get('default').url, 'https://env.example');
   await symlink(new URL('../node_modules', import.meta.url), join(installed, 'node_modules'), 'junction');
   await writeFile(join(userConfig, 'config.toml'), `url = 'https://user.example'\napi_key = 'test'`);
   const { loadSettings: loadInstalledSettings } = await import(pathToFileURL(join(dist, 'config.js')));
@@ -124,4 +129,31 @@ test('config path precedence is explicit path, source checkout, then OS user set
   const explicit = await configFile(t, `url = 'https://explicit.example'\napi_key = 'test'`);
   const settings = await loadInstalledSettings({ ...env, REDMINE_CONFIG: explicit });
   assert.equal(settings.sites.get('default').url, 'https://explicit.example');
+});
+
+test('only sites inheriting the global limit evaluate it, preserving the first error location', async t => {
+  const sites = Object.fromEntries(Array.from({ length: 100 }, (_, i) =>
+    ['s' + i, { url: 'https://example.invalid', api_key: 'key' }]));
+  const replace = String.prototype.replaceAll;
+  let conversions = 0;
+  const hook = t.mock.method(String.prototype, 'replaceAll', function (...args) {
+    if (String(this) === '1_024' && args[0] === '_') conversions++;
+    return replace.apply(this, args);
+  });
+  const result = await loadSettings({ REDMINE_MAX_ATTACHMENT_MB: '1_024' }, { sites });
+  hook.mock.restore();
+  assert.equal(conversions, 1);
+  assert.equal(result.sites.get('s99').maxAttachmentBytes, 1024 ** 3);
+  const explicit = { ...sites.s0, max_attachment_mb: '2' };
+  await loadSettings({ REDMINE_MAX_ATTACHMENT_MB: 'invalid' }, { sites: { first: explicit } });
+  await assert.rejects(loadSettings({ REDMINE_MAX_ATTACHMENT_MB: 'invalid' }, { sites: { first: explicit, next: sites.s0 } }), /站台 next/);
+});
+
+test('large slash runs inside a URL are preserved during env override and trailing slash normalization', async () => {
+  const segment = '/'.repeat(8192);
+  const address = 'http://local.invalid/' + segment + 'a';
+  const source = { url: address + '///', api_key: 'x', allow_insecure_http: true };
+  const settings = await loadSettings({ REDMINE_URL: address + '//' }, source);
+  assert.equal(settings.sites.get('default').url, address);
+  await assert.rejects(loadSettings({ REDMINE_URL: address + '/b' }, source), /HTTPS/);
 });

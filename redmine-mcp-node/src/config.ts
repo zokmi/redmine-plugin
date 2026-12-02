@@ -3,7 +3,6 @@ import { validateHeaderValue } from 'node:http';
 import { homedir } from 'node:os';
 import { isAbsolute, join, parse as parsePath, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parse } from '@ltd/j-toml';
 
 export class ConfigError extends Error {
   override name = 'ConfigError';
@@ -89,6 +88,7 @@ async function readConfig(env: NodeJS.ProcessEnv): Promise<Table> {
   } catch {
     throw new ConfigError('參數檔必須以 UTF-8 儲存，請用編輯器另存為 UTF-8 後重試');
   }
+  const { parse } = await import('@ltd/j-toml');
   try {
     return parse(source, { joiner: '\n', bigint: true, x: { order: true } });
   } catch {
@@ -103,13 +103,18 @@ function isTable(value: unknown): value is Table {
 
 function collect(table: Table, allowed: ReadonlySet<string>, obsolete: Set<string>, where: string): Fields {
   const fields: Fields = new Map();
-  for (const [key, value] of Object.entries(table)) {
+  for (const key of Object.keys(table)) {
+    const value = table[key];
     if (LEGACY_KEYS.includes(key)) {
       obsolete.add(key);
       continue;
     }
     if (!allowed.has(key)) {
       console.warn(`${where}中有無法識別的設定鍵，已忽略（請確認是否拼錯）`);
+      continue;
+    }
+    if (typeof value === 'string' && key !== 'allow_insecure_http') {
+      fields.set(key, value);
       continue;
     }
     if (key === 'allow_insecure_http' && typeof value !== 'boolean') {
@@ -151,7 +156,13 @@ function maxBytes(text: string, where: string): number {
   return value * MB;
 }
 
-function siteSettings(name: string, fields: Fields, defaults: Fields, env: NodeJS.ProcessEnv, where: string): SiteSettings {
+function withoutTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end && value.charCodeAt(end - 1) === 47) end--;
+  return end === value.length ? value : value.slice(0, end);
+}
+
+function siteSettings(name: string, fields: Fields, defaultLimit: (where: string) => number, env: NodeJS.ProcessEnv, where: string): SiteSettings {
   const url = fields.get('url')?.trim();
   const apiKey = fields.get('api_key')?.trim();
   const allowInsecureHttp = fields.get('allow_insecure_http') === 'true';
@@ -177,10 +188,11 @@ function siteSettings(name: string, fields: Fields, defaults: Fields, env: NodeJ
       throw new ConfigError(`${where}的 attachment_upload_root 不能是磁碟根目錄`);
     }
   }
+  const limit = fields.get('max_attachment_mb')?.trim();
   return {
-    name, url: url.replace(/\/+$/, ''), apiKey, allowInsecureHttp, attachmentUploadRoot,
+    name, url: withoutTrailingSlashes(url), apiKey, allowInsecureHttp, attachmentUploadRoot,
     description: fields.get('description')?.trim() || null,
-    maxAttachmentBytes: maxBytes(fields.get('max_attachment_mb')?.trim() || defaults.get('max_attachment_mb')?.trim() || '', where),
+    maxAttachmentBytes: limit ? maxBytes(limit, where) : defaultLimit(where),
   };
 }
 
@@ -205,7 +217,8 @@ export async function loadSettings(env: NodeJS.ProcessEnv, source?: Table): Prom
   };
   if (table !== undefined) {
     if (!isTable(table)) throw new ConfigError('參數檔的 sites 必須是 [sites.<名稱>] 形式的表格');
-    for (const [name, values] of Object.entries(table)) {
+    for (const name of Object.keys(table)) {
+      const values = table[name];
       if (!SITE_NAME.test(name)) throw new ConfigError('站台名稱必須以英數開頭，僅可包含英數、減號與底線，長度 1–64');
       if (!isTable(values)) throw new ConfigError('參數檔的 [sites.<名稱>] 必須是表格');
       fields.set(name, collect(values, SITE_KEYS, obsolete, siteLabel(name, values.api_key)));
@@ -224,7 +237,8 @@ export async function loadSettings(env: NodeJS.ProcessEnv, source?: Table): Prom
   if (fields.size === 1) {
     const only = fields.values().next().value!;
     if (envUrl) {
-      if (envUrl.replace(/\/+$/, '') !== only.get('url')?.trim().replace(/\/+$/, '')) {
+      const configured = only.get('url')?.trim();
+      if (configured === undefined || withoutTrailingSlashes(envUrl) !== withoutTrailingSlashes(configured)) {
         only.delete('allow_insecure_http');
       }
       only.set('url', envUrl);
@@ -235,8 +249,10 @@ export async function loadSettings(env: NodeJS.ProcessEnv, source?: Table): Prom
     console.warn(`多站台設定已忽略環境變數 ${variables.join('、')}，請使用 [sites.<名稱>] 區塊`);
   }
   const sites = new Map<string, SiteSettings>();
+  let inherited: number | undefined;
+  const defaultLimit = (where: string) => inherited ??= maxBytes(defaults.get('max_attachment_mb')?.trim() || '', where);
   for (const [name, values] of fields) {
-    sites.set(name, siteSettings(name, values, defaults, env, siteLabel(name, values.get('api_key'))));
+    sites.set(name, siteSettings(name, values, defaultLimit, env, siteLabel(name, values.get('api_key'))));
   }
   return { sites };
 }
