@@ -160,3 +160,17 @@ test('a sparse astral character preserves exact previews without visiting the en
   assert.deepEqual(description, {length: 12601, preview: wrapUntrusted('文'.repeat(599) + '🚀'), truncated: true});
   assert.ok(visits <= 600, 'walked the whole long tail');
 });
+
+test('a section lookup streams the description and preserves multi-line Setext source offsets', t => {
+  const padding = 'unused prose and a Chinese label 課程\r\n'.repeat(4000);
+  const body = '## Earlier\r\n' + padding + '\n  First   \rSecond\n---\r\n後續！\r' + '## Done';
+  const wholeMatch = String.prototype.match;
+  t.mock.method(String.prototype, 'match', function (pattern) {
+    assert.notEqual(this.valueOf() === body, true, 'allocated all lines before reading any heading');
+    return wholeMatch.call(this, pattern);
+  });
+  const result = formatIssueSection({id:2, description:body}, 'First Second');
+  assert.deepEqual(result, {id:2, updated_on:null, section_status:'found', start_line:4003, end_line:4006,
+    content:wrapUntrusted('  First   \rSecond\n---\r\n後續！\r')});
+  assert.equal(formatIssueSection({description:'## x\rh2. y\r'+padding}, 'x').section_status, 'mixed_format');
+});
