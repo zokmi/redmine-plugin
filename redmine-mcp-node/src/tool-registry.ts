@@ -82,6 +82,26 @@ export function list<T>(item: Field<T>, description = ''): Field<T[]> {
   };
 }
 
+/** An explicit, nonempty selection from the columns advertised by a read tool. */
+export function selectFields<T extends string>(names: readonly T[], description: string): Field<T[] | null> {
+  const choices = new Set<string>(names);
+  const items = list<T>({
+    schema: { type: 'string', enum: names },
+    read(value, path) {
+      if (typeof value !== 'string' || !choices.has(value)) return invalid(path, names.join('、') + ' 其中之一');
+      return value as T;
+    },
+  }, description);
+  return nullable({
+    schema: { ...items.schema, minItems: 1 },
+    read(value, path) {
+      const fields = items.read(value, path);
+      if (!fields.length) throw new ToolError(path + ' 至少選一欄');
+      return [...new Set(fields)];
+    },
+  });
+}
+
 export function dictionary(description: string): Field<JsonObject>;
 export function dictionary<T>(description: string, item: Field<T>): Field<Record<string, T>>;
 export function dictionary(description: string, item?: Field<unknown>): Field<JsonObject> {

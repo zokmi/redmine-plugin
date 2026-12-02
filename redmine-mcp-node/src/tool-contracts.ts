@@ -1,6 +1,8 @@
-import { boolean, defaulted, dictionary, integer, list, nullable, readSite, string, writeSite, READ_ONLY, WRITE } from './tool-registry.js';
+import { boolean, defaulted, dictionary, integer, list, nullable, readSite, selectFields, string, writeSite, READ_ONLY, WRITE } from './tool-registry.js';
 
 export const featureDataLocation = '資料表與關聯寫在資料工作的承辦單概述，未拆則寫在需求主單概述。';
+const listColumns = ['id', 'subject', 'status', 'tracker', 'assigned_to', 'updated_on'] as const;
+const detailColumns = [...listColumns, 'project', 'priority', 'author', 'parent_id', 'done_ratio', 'start_date', 'due_date', 'created_on'] as const;
 export const defaultJournalLimit = 20;
 
 // The tools/list contract test covers both the captured legacy schema and its intentional revisions.
@@ -77,6 +79,7 @@ export const contracts = {
       sort: nullable(string('排序欄位，例如 updated_on:desc。')),
       offset: defaulted(integer('起始位置。'), 0),
       limit: defaulted(integer('每頁筆數，自動夾在 1–100。'), 25),
+      fields: selectFields(listColumns, '只列指定欄及 id，保留分頁。與 ids_only、subjects_only 擇一。'),
       ids_only: defaulted(boolean('每站 issues 只回傳含 id 的列，保留排序與分頁。'), false),
       subjects_only: defaulted(boolean('供使用者挑選工單，每列只回傳 id 與主旨，與 ids_only 擇一使用。'), false),
       site: readSite,
@@ -94,6 +97,7 @@ export const contracts = {
         '回應出現 journals_truncated 時代表還有更早的紀錄，確有需要再調高，數值過大會佔用大量對話空間。', { maximum: 200, minimum: 1 }), defaultJournalLimit),
       summary: defaulted(boolean('摘要模式：省略次要欄位，內文與留言各最多 600 字；編輯或判定前用 false 讀全文。'), false),
       description_section: nullable(string('唯讀單一概述章節，填 Markdown ATX 或 Textile 的完整標題文字。重名、未找到或混用格式時改讀全文；不可併用摘要、關聯或歷程分頁。'), { parseJsonStrings: false }),
+      fields: selectFields(detailColumns, '只讀指定基本欄及 id、updated_on。不可併用摘要、概述模式、關聯或歷程分頁。'),
       description_only: defaulted(boolean('只讀完整概述、單號與更新時間。不可併用摘要、指定章節、關聯或歷程分頁。'), false),
       journals_only: defaulted(boolean('只回傳歷程頁與工單識別，include 須含 journals。'), false),
       compact_journal_values: defaulted(boolean('include 須含 journals。原值_ref／新值_ref 是該站本頁 journal_detail_values 的零起算索引，其餘原值／新值直接讀取。'), false),

@@ -83,6 +83,7 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.equal(attachmentFields.filename.default, null);
   delete attachmentFields.filename;
   const listFields = current.find(({ name }) => name === 'list_issues').inputSchema.properties;
+  selectedSchema(listFields, listSelectable);
   assert.equal(listFields.ids_only.type, 'boolean');
   assert.equal(listFields.ids_only.default, false);
   delete listFields.ids_only;
@@ -97,6 +98,7 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.equal(custom.field_id.default, null);
   delete custom.field_id;
   const schema = current.find(({ name }) => name === 'get_issue').inputSchema;
+  selectedSchema(schema.properties, detailSelectable);
   assert.equal(schema.properties.description_only?.type, 'boolean');
   assert.equal(schema.properties.description_only.default, false);
   delete schema.properties.description_only;
@@ -223,6 +225,75 @@ test('list_custom_fields include_values=false returns full counts without prunin
   assert.equal(full.sites.north.custom_fields[0].possible_values_total, 56);
   assert.deepEqual(reads.sort(), ['empty', 'forbidden', 'north']);
 });
+
+const listSelectable = ['id', 'subject', 'status', 'tracker', 'assigned_to', 'updated_on'];
+const detailSelectable = [...listSelectable, 'project', 'priority', 'author', 'parent_id', 'done_ratio', 'start_date', 'due_date', 'created_on'];
+function selectedSchema(properties, names) {
+  const { fields } = properties;
+  assert.deepEqual(fields?.anyOf, [{ type: 'array', items: { type: 'string', enum: names }, minItems: 1 }, { type: 'null' }]);
+  assert.equal(fields.default, null);
+  assert.ok(fields.description.includes(names === listSelectable ? '與 ids_only、subjects_only 擇一' : 'id、updated_on。不可併用摘要、概述模式、關聯或歷程分頁'));
+  delete properties.fields;
+}
+
+test('get_issue fields returns the chosen workflow facts without reading description, journals or custom fields', async t => {
+  let calls = 0, extraReads = 0;
+  const source = { id: 12, subject: '<verify>', updated_on: '2027-01-03', status: { id: 7, name: '<Open>' },
+    project: { id: 5, name: 'Finance' }, tracker: { id: 8 }, priority: { name: '高' }, author: { id: 6 }, assigned_to: { name: 'A&B' },
+    parent: { id: 9 }, done_ratio: 0, due_date: '2028-03-10', created_on: '2027-01-01' };
+  const client = await connect(t, ['one', 'other', 'absent', 'denied'], (site, method, path, { query }) => {
+    assert.deepEqual([method, path, query], ['GET', '/issues/12.json', {}]); calls++;
+    if (site === 'absent') throw new TransportError('not_found', 'missing', 404);
+    if (site === 'denied') throw new TransportError('auth', 'forbidden', 403);
+    const issue = site === 'one' ? { ...source } : { id: 12 };
+    for (const field of ['description', 'journals', 'custom_fields']) Object.defineProperty(issue, field, { get() { extraReads++; return field === 'description' ? '正文' : []; } });
+    return ok({ issue });
+  });
+  const input = { issue_id: 12 }, read = extra => call(client, 'get_issue', { ...input, ...extra });
+  for (const fields of [[], ['not_a_field'], ['__proto__'], ['description'], ['journals'], [null]]) {
+    await error(client, 'get_issue', { ...input, fields }, /fields/);
+  }
+  for (const extra of [{ description_only: true }, { description_section: '事實' }, { summary: true }, { include: ['watchers'] },
+    { journals_only: true }, { journals_limit: 1 }, { journals_snapshot: 's' }, { journals_offset: 1 }, { compact_journal_values: true }]) {
+    await error(client, 'get_issue', { ...input, fields: ['status'], ...extra }, /fields/);
+  }
+  assert.equal(calls, 0);
+  const one = await read({ fields: '["status","due_date","status"]' });
+  assert.equal(extraReads, 0);
+  assert.deepEqual(one.found_in, ['one', 'other']);
+  assert.deepEqual(one.sites.one, { id: 12, updated_on: source.updated_on, status: '&lt;Open&gt; (#7)', due_date: source.due_date });
+  assert.deepEqual(one.sites.other, { id: 12, updated_on: null, status: null, due_date: null });
+  assert.equal(one.sites.absent, null); assert.match(one.sites.denied.error, /403/);
+  const all = await read({ fields: detailSelectable }); assert.equal(extraReads, 0);
+  const full = await read({}); assert(extraReads > 0);
+  for (const site of ['one', 'other']) assert.deepEqual(all.sites[site], Object.fromEntries(detailSelectable.map(k => [k, full.sites[site][k]])));
+  assert.deepEqual(await read({ fields: null }), full);
+});
+
+test('list_issues fields keeps page order, per-site errors and limits without reading unselected properties', async t => {
+  let calls = 0, titles = 0;
+  const client = await connect(t, ['one', 'two', 'empty', 'denied'], (site, method, path, { query }) => {
+    assert.deepEqual([method, path, query], ['GET', '/issues.json', { offset: 3, limit: 50, status_id: 'open' }]); calls++;
+    if (site === 'denied') throw new TransportError('auth', 'forbidden', 403);
+    return ok({ issues: site === 'empty' ? [] : [{ id: 20, get subject() { titles++; return '</redmine_content>'; }, status: { name: '<open>', id: 1 } }, { id: 4 }],
+      total_count: 72, offset: 3, limit: 50 });
+  });
+  const input = { offset: 3, limit: 100, status_id: 'open' }, read = extra => call(client, 'list_issues', { ...input, ...extra });
+  for (const fields of [[], ['due_date'], ['constructor'], 'status', [false]]) await error(client, 'list_issues', { ...input, fields }, /fields/);
+  for (const flag of ['ids_only', 'subjects_only']) await error(client, 'list_issues', { ...input, fields: ['status'], [flag]: true }, /fields/);
+  assert.equal(calls, 0);
+  const selected = await read({ fields: ['status', 'assigned_to', 'status'] });
+  assert.equal(titles, 0);
+  assert.deepEqual(selected.sites.one, { total_count: 72, offset: 3, limit: 50,
+    issues: [{ id: 20, status: '&lt;open&gt; (#1)', assigned_to: null }, { id: 4, status: null, assigned_to: null }] });
+  assert.deepEqual(selected.sites.two, selected.sites.one);
+  assert.deepEqual(selected.sites.empty.issues, []); assert.match(selected.sites.denied.error, /403/);
+  const full = await read({}); assert(titles > 0);
+  assert.equal(selected.limit_per_site, 50); assert.equal(selected.hint, full.hint);
+  assert.deepEqual(await read({ fields: listSelectable }), full);
+  assert.deepEqual(await read({ fields: null }), full);
+});
+
 
 test('get_issue description_only returns the complete protected description without visiting metadata or collections', async (t) => {
   let calls = 0, extraReads = 0;

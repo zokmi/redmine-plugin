@@ -1,4 +1,4 @@
-import { isObject, neutralizeUntrustedMarkers, object, paginated, records, wrapUntrusted, type JsonObject } from '../formatting.js';
+import { flattenRef, isObject, neutralizeUntrustedMarkers, object, paginated, records, wrapUntrusted, type JsonObject } from '../formatting.js';
 import { formatIssueDetail, formatIssueRow, formatIssueSubjectRow } from '../issue-formatting.js';
 import { formatIssueSection } from '../issue-section.js';
 import { attachUploads, issuePayload, uncheckedFields, verifyPayload, warningFor } from '../issue-writes.js';
@@ -17,13 +17,30 @@ const createNextStep =
   '經授權用 update_issue 將驗收、待確認及 feature 評估與修正寫入概述。' +
   featureDataLocation + '另建子單須明確授權。';
 
+const referenceColumns = new Set(['status', 'tracker', 'assigned_to', 'project', 'priority', 'author']);
+
+// Project only requested scalar columns. Keep the same escaping and reference labels
+// as the full issue formatters without reading an unrelated description or collection.
+function selectIssueColumns(raw: JsonObject, fields: string[]): JsonObject {
+  const result: JsonObject = { id: raw.id ?? null };
+  for (const name of fields) {
+    if (referenceColumns.has(name)) result[name] = flattenRef(raw[name]);
+    else if (name === 'subject') result.subject = wrapUntrusted(raw.subject);
+    else if (name === 'parent_id') result.parent_id = object(raw.parent).id ?? null;
+    else result[name] = raw[name] ?? null;
+  }
+  return result;
+}
+
 export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeoutMs?: number): void {
   const snapshots = journalSnapshots(sites);
   tools.register(contracts.list_issues, async ({
-    site, limit, ids_only, subjects_only, subject_keyword: subject, custom_field_filters: filters, ...queryFields
+    site, limit, ids_only, subjects_only, fields, subject_keyword: subject, custom_field_filters: filters, ...queryFields
   }, signal) => {
     if (ids_only && subjects_only) throw new ToolError('ids_only 與 subjects_only 請擇一使用');
-    const formatRow = subjects_only ? formatIssueSubjectRow : formatIssueRow;
+    if (fields && (ids_only || subjects_only)) throw new ToolError('fields、ids_only 與 subjects_only 請擇一使用');
+    let formatRow = subjects_only ? formatIssueSubjectRow : formatIssueRow;
+    if (fields) formatRow = issue => selectIssueColumns(issue, fields);
     const targets = sites.resolve(site);
     const requested = clampLimit(limit);
     const effective = targets.size <= 1 ? requested : Math.min(requested, Math.ceil(MAX_TOTAL_ROWS / targets.size));
@@ -51,14 +68,18 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     };
   });
 
-  tools.register(contracts.get_issue, async ({ issue_id, site, include, description_section, description_only, journals_snapshot: token, ...options }, signal) => {
+  tools.register(contracts.get_issue, async ({ issue_id, site, include, description_section, description_only, fields, journals_snapshot: token, ...options }, signal) => {
     const section = description_section?.trim();
     if (description_section != null) {
       if (description_only) throw new ToolError('description_only 與 description_section 請擇一使用');
       if (!section || /[\r\n]/.test(description_section)) throw new ToolError('description_section 須為單行非空白標題');
     }
-    if ((description_only || section) && (include?.length || options.summary || options.journals_only ||
-        options.compact_journal_values || token !== null || options.journals_offset !== 0 || options.journals_limit !== defaultJournalLimit)) {
+    const hasDetailOptions = include?.length || options.summary || options.journals_only || options.compact_journal_values ||
+      token !== null || options.journals_offset !== 0 || options.journals_limit !== defaultJournalLimit;
+    if (fields && (hasDetailOptions || description_only || description_section != null)) {
+      throw new ToolError('fields 不可併用摘要、概述模式、關聯或歷程分頁');
+    }
+    if ((description_only || section) && hasDetailOptions) {
       throw new ToolError(`${description_only ? 'description_only' : 'description_section'} 不可併用 summary、include 或歷程分頁`);
     }
     const invalid = (include ?? []).filter((name) => !ALLOWED_INCLUDES.includes(name)).map(neutralizeUntrustedMarkers);
@@ -81,6 +102,10 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
         if (!isObject(raw.issue)) throw new Error('Invalid issue response');
         return raw.issue;
       };
+      if (fields) {
+        const issue = await load();
+        return { ...selectIssueColumns(issue, fields), updated_on: issue.updated_on ?? null };
+      }
       if (section) return formatIssueSection(await load(), section);
       if (description_only) {
         const issue = await load();
