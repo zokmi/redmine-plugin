@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 const collector = fileURLToPath(new URL('../../skills/issue-code-consistency-check/scripts/collect_issue_changes.mjs', import.meta.url));
 
@@ -31,11 +32,15 @@ function historyFixture(t, commits) {
   return repo;
 }
 
-function run(repo, args, trace) {
-  return JSON.parse(execFileSync(process.execPath, [collector, '--repo', repo, ...args], {
+function invocation(repo, args, trace) {
+  return [process.execPath, [collector, '--repo', repo, ...args], {
     env: trace ? { ...process.env, GIT_TRACE2_EVENT: trace } : process.env,
     encoding: 'utf8', windowsHide: true,
-  }));
+  }];
+}
+
+function run(repo, args, trace) {
+  return JSON.parse(execFileSync(...invocation(repo, args, trace)));
 }
 
 function events(trace) {
@@ -72,7 +77,7 @@ test('a large skipped merge message can exceed the trial buffer without losing t
   assert.ok(events(trace).some(e => e.event === 'start' && e.argv.includes('--merges')));
 });
 
-test('scoped range stats read sparse matches and unlabeled files while counting every merge', t => {
+test('scoped range stats read sparse matches and unlabeled files while counting every merge', async t => {
   const repo = historyFixture(t, [
     { message: 'base' }, { message: '#8000 side', branch: 'side', from: 1 },
     { message: '#8000 main', from: 1 }, { message: '#1234 ignored merge', from: 3, merge: 2 },
@@ -80,16 +85,28 @@ test('scoped range stats read sparse matches and unlabeled files while counting 
     { message: '#8000 repeat' }, { message: '#8000 tail' }, { message: '#8000 end' },
   ]);
   const range = ['--range', 'HEAD~6..HEAD'];
+  const execute = promisify(execFile);
+  async function compareScoped(args, trace) {
+    // Both collectors read the same fixture. Finish both before changing or removing it.
+    const results = await Promise.allSettled([
+      execute(...invocation(repo, args)),
+      execute(...invocation(repo, [...args, '--scoped-file-stats'], trace)),
+    ]);
+    const [expected, actual] = results.map(result => {
+      if (result.status === 'rejected') throw result.reason;
+      return JSON.parse(result.value.stdout);
+    });
+    assert.deepEqual(actual, expected);
+    return actual;
+  }
   for (const [i, opts] of [
     ['--issues', '１２３４,9999', '--with-diff', '--max-total-diff-chars', '80'],
     ['--issues', '１２３４', '--overview'], ['--issues', '8000'],
     ['--issues', '１２３４', '--max-commits', '1'], ['--issues', '9999', '--max-commits', '0'],
   ].entries()) {
     const args = [...range, ...opts];
-    const expected = run(repo, args);
     const trace = join(repo, '.git', 'scoped-' + i + '.jsonl');
-    const actual = run(repo, [...args, '--scoped-file-stats'], trace);
-    assert.deepEqual(actual, expected);
+    const actual = await compareScoped(args, trace);
     assert.equal(actual.merge_commits, 1);
     const logs = events(trace).filter(e => e.event === 'start' && e.argv.includes('log'));
     assert.equal(logs.length, 2);
@@ -99,21 +116,20 @@ test('scoped range stats read sparse matches and unlabeled files while counting 
     } else if (i === 2) assert.ok(logs.some(e => e.argv.includes('HEAD~6..HEAD') && e.argv.includes('--numstat')));
   }
   const empty = ['--range', 'HEAD..HEAD', '--issues', '9999'];
-  assert.deepEqual(run(repo, [...empty, '--scoped-file-stats']), run(repo, empty));
+  await compareScoped(empty);
   const none = ['--range', 'HEAD~2..HEAD', '--issues', '9999'];
   const trace = join(repo, '.git', 'none.jsonl');
-  assert.deepEqual(run(repo, [...none, '--scoped-file-stats'], trace), run(repo, none));
+  await compareScoped(none, trace);
   assert.ok(!events(trace).some(e => e.event === 'start' && e.argv.includes('--numstat')));
   const unlabeled = ['--range', 'HEAD~4..HEAD~3', '--issues', '8000', '--with-diff'];
-  const onlyUnlabeled = run(repo, [...unlabeled, '--scoped-file-stats']);
+  const onlyUnlabeled = await compareScoped(unlabeled);
   assert.equal(onlyUnlabeled.summary.unlabeled_count, 1);
-  assert.deepEqual(onlyUnlabeled, run(repo, unlabeled));
   writeFileSync(join(repo, 'file-7.txt'), 'ok\n');
   const pathRange = ['--range', 'file-7.txt', '--issues', '8000'];
-  assert.deepEqual(run(repo, [...pathRange, '--scoped-file-stats']), run(repo, pathRange));
+  await compareScoped(pathRange);
   for (const spec of ['side...HEAD', '--all']) {
     const args = ['--range=' + spec, '--issues', '１２３４'];
-    assert.deepEqual(run(repo, [...args, '--scoped-file-stats']), run(repo, args));
+    await compareScoped(args);
   }
 });
 
@@ -219,15 +235,20 @@ test('explicit merges, named revisions and ambiguous SHA spellings retain single
     { message: 'main parent', from: 1 }, { message: 'merge', from: 3, merge: 2 },
   ]);
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
-  const base = git('rev-parse', 'HEAD~2'), main = git('rev-parse', 'HEAD^1'), merge = git('rev-parse', 'HEAD');
+  const [base, main, merge] = git('rev-parse', 'HEAD~2', 'HEAD^1', 'HEAD').split(/\r?\n/);
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'tag', '-am', 'release', 'release', base);
   const prefix = main.slice(0, 8);
   git('config', 'core.warnAmbiguousRefs', 'false');
   git('branch', prefix, base);
-  for (const refs of [[base, merge, main], [git('rev-parse', 'release^{tag}'), merge, base, main],
+  const cases = [[base, merge, main], [git('rev-parse', 'release^{tag}'), merge, base, main],
     ['release', 'HEAD^1', 'refs/heads/side'], [main, base, prefix],
-    [base.slice(0, 10), base, main], [main, merge, 'release', base, prefix]]) {
-    const expected = refs.map(ref => git('log', '--no-merges', '-1', '--format=%H', ref));
+    [base.slice(0, 10), base, main], [main, merge, 'release', base, prefix]];
+  const expectedHashes = new Map();
+  for (const ref of new Set(cases.flat())) {
+    expectedHashes.set(ref, git('log', '--no-merges', '-1', '--format=%H', ref));
+  }
+  for (const refs of cases) {
+    const expected = refs.map(ref => expectedHashes.get(ref));
     assert.deepEqual(run(repo, ['--commits', refs.join(',')]).unlabeled.map(c => c.full_hash), expected);
   }
   function failed(refs) {
@@ -238,9 +259,10 @@ test('explicit merges, named revisions and ambiguous SHA spellings retain single
   }
   const path = base.slice(0, 10);
   writeFileSync(join(repo, path), 'filename that also identifies a revision');
-  assert.equal(failed([main, path]), failed([path]));
+  const pathError = failed([path]);
+  assert.equal(failed([main, path]), pathError);
   assert.equal(failed([main, 'deadbeef0000', path]), failed(['deadbeef0000']));
-  assert.equal(failed([main, path, 'missing-name']), failed([path]));
+  assert.equal(failed([main, path, 'missing-name']), pathError);
   assert.equal(failed(['missing-name', main, path]), failed(['missing-name']));
 
   // Generate two real commit objects with an ambiguous four-digit prefix.
