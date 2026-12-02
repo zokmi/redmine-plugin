@@ -359,3 +359,33 @@ test('partial declared JSON stays bounded and truncation remains an error', asyn
   assert.equal(reserved, 0);
   await assert.rejects(transport.json('GET', '/long'), failure('truncated'));
 });
+
+test('unused site pools, unencoded JSON and shorter deadlines require no extra adapters', async t => {
+  const http = (await import('node:http')).default;
+  const Agent = http.Agent;
+  let pools = 0, responsePipes = 0, poolTimers = 0, decoders = 0;
+  t.mock.method(http, 'Agent', function (...args) { pools++; return new Agent(...args); });
+  const pipe = IncomingMessage.prototype.pipe;
+  t.mock.method(IncomingMessage.prototype, 'pipe', function (...args) {
+    responsePipes++; return pipe.apply(this, args);
+  });
+  const timeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', function (fn, delay, ...args) {
+    if (delay === 30_000) poolTimers++;
+    return timeout(fn, delay, ...args);
+  });
+  const Decoder = globalThis.TextDecoder;
+  t.mock.method(globalThis, 'TextDecoder', function (...args) { decoders++; return new Decoder(...args); });
+  const url = await listen(t, createServer((req, res) => {
+    if (req.url === '/empty') return res.end();
+    if (req.url === '/broken') return res.end(Buffer.from([255]));
+    res.end('\uFEFF{"message":"中文"}');
+  }));
+  const transport = client(t, url);
+  assert.equal(pools, 0, 'site configured but unused');
+  const get = path => transport.json('GET', path, {timeoutMs: 8000});
+  assert.deepEqual((await get('/empty')).data, {});
+  await assert.rejects(get('/broken'), failure('invalid_json', 200));
+  assert.deepEqual((await get('/json')).data, {message:'中文'});
+  assert.deepEqual({pools, responsePipes, poolTimers, decoders}, {pools:1, responsePipes:0, poolTimers:0, decoders:0});
+});

@@ -92,38 +92,54 @@ function decoders(encoding: string): Transform[] {
   }).filter((decoder) => decoder !== null);
 }
 
+const jsonDecoder = new TextDecoder('utf-8', { fatal: true });
+
 async function readJson(response: IncomingMessage, method: string, signal: AbortSignal): Promise<unknown> {
-  if (method === 'HEAD' || response.statusCode === 204) {
+  const encoding = response.headers['content-encoding']?.toLowerCase() || 'identity';
+  if (method === 'HEAD' || response.statusCode === 204 || (encoding === 'identity' && response.headers['content-length'] === '0')) {
     await finished(response.resume(), { signal, cleanup: true });
     return {};
   }
-  const encoding = response.headers['content-encoding']?.toLowerCase() || 'identity';
   if (encoding === 'identity') validateLength(response, MAX_RESPONSE_BYTES);
   const declared = encoding === 'identity' ? Number(response.headers['content-length'] ?? 0) : 0;
   const chunks: Buffer[] = [];
   let joined: Buffer | undefined;
   let total = 0;
-  const collector = new Writable({
-    write(chunk: Buffer, _encoding, done) {
-      total += chunk.length;
-      if (total > MAX_RESPONSE_BYTES) return done(tooLarge(MAX_RESPONSE_BYTES));
-      // Once half a declared body has arrived, its final size is bounded by
-      // twice the bytes received. Release the earlier network buffers now.
-      if (declared && !joined && chunks.length && total >= declared / 2) {
-        joined = Buffer.allocUnsafe(declared);
-        let offset = 0;
-        for (const prior of chunks) offset += prior.copy(joined, offset);
-        chunks.length = 0;
-      }
-      if (joined) chunk.copy(joined, total - chunk.length);
-      else chunks.push(chunk);
-      done();
-    },
-  });
-  await pipeline([response, ...decoders(encoding), collector], { signal });
+  function collect(chunk: Buffer) {
+    total += chunk.length;
+    // Once half a declared body has arrived, its final size is bounded by
+    // twice the bytes received. Release the earlier network buffers now.
+    if (declared && !joined && chunks.length && total >= declared / 2) {
+      joined = Buffer.allocUnsafe(declared);
+      let offset = 0;
+      for (const prior of chunks) offset += prior.copy(joined, offset);
+      chunks.length = 0;
+    }
+    if (joined) chunk.copy(joined, total - chunk.length);
+    else chunks.push(chunk);
+  }
+  if (encoding === 'identity') {
+    const complete = finished(response, { signal, cleanup: true });
+    const onData = (chunk: Buffer) => {
+      if (total + chunk.length > MAX_RESPONSE_BYTES) response.destroy(tooLarge(MAX_RESPONSE_BYTES));
+      else collect(chunk);
+    };
+    response.on('data', onData);
+    try { await complete; }
+    finally { response.off('data', onData); }
+  } else {
+    const collector = new Writable({
+      write(chunk: Buffer, _encoding, done) {
+        if (total + chunk.length > MAX_RESPONSE_BYTES) return done(tooLarge(MAX_RESPONSE_BYTES));
+        collect(chunk);
+        done();
+      },
+    });
+    await pipeline([response, ...decoders(encoding), collector], { signal });
+  }
   if (!total) return {};
   const bytes = joined?.subarray(0, total) ?? (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total));
-  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  return JSON.parse(jsonDecoder.decode(bytes));
 }
 
 function validationError(data: unknown, key: string): TransportError {
@@ -170,8 +186,8 @@ export function createTransport(site: SiteSettings): RedmineTransport {
   const basePath = `${siteUrl.pathname.replace(/\/+$/, '')}/`;
   const agents = { keepAlive: true, maxSockets: 4 };
   const newAgent = () => secure ? new https.Agent({ ...agents, rejectUnauthorized: true }) : new http.Agent(agents);
-  const apiAgent = newAgent();
-  const downloadAgent = newAgent();
+  let apiAgent: http.Agent | undefined;
+  let downloadAgent: http.Agent | undefined;
   const shutdown = new AbortController();
 
   function urlFor(path: string, absolute: boolean): URL {
@@ -193,7 +209,7 @@ export function createTransport(site: SiteSettings): RedmineTransport {
 
   async function send<T>(
     method: string, url: URL, body: Uint8Array | undefined, contentType: string | undefined,
-    signal: AbortSignal | undefined, timeoutMs: number, agent: http.Agent,
+    signal: AbortSignal | undefined, timeoutMs: number, download: boolean,
     consume: (response: IncomingMessage, signal: AbortSignal) => Promise<T>,
   ): Promise<T> {
     const verb = method.toUpperCase();
@@ -204,11 +220,12 @@ export function createTransport(site: SiteSettings): RedmineTransport {
     if (shutdown.signal.aborted) throw new TransportError('closed', 'Redmine 連線已關閉');
     if (signal?.aborted) throw new TransportError('cancelled', 'Redmine 請求已取消');
 
+    const agent = download ? (downloadAgent ??= newAgent()) : (apiAgent ??= newAgent());
     const timeout = new AbortController();
     const stop = AbortSignal.any([timeout.signal, shutdown.signal, ...(signal ? [signal] : [])]);
     const expire = () => timeout.abort();
     const totalTimer = setTimeout(expire, timeoutMs);
-    const poolTimer = setTimeout(expire, POOL_WAIT_TIMEOUT_MS);
+    const poolTimer = timeoutMs > POOL_WAIT_TIMEOUT_MS ? setTimeout(expire, POOL_WAIT_TIMEOUT_MS) : undefined;
     let connectTimer: NodeJS.Timeout | undefined;
     let pending: ClientRequest | undefined;
     let response: IncomingMessage | undefined;
@@ -220,7 +237,7 @@ export function createTransport(site: SiteSettings): RedmineTransport {
           'X-Redmine-API-Key': key,
           'User-Agent': USER_AGENT,
           Accept: 'application/json',
-          'Accept-Encoding': agent === downloadAgent ? 'identity' : 'gzip, deflate, br',
+          'Accept-Encoding': download ? 'identity' : 'gzip, deflate, br',
         };
         if (body !== undefined) {
           headers['Content-Length'] = body.byteLength;
@@ -275,7 +292,7 @@ export function createTransport(site: SiteSettings): RedmineTransport {
   async function sendJson(
     method: string, url: URL, body: Uint8Array | undefined, type: string | undefined, options: JsonOptions,
   ): Promise<JsonResponse> {
-    return send(method, url, body, type, options.signal, options.timeoutMs ?? API_TIMEOUT_MS, apiAgent,
+    return send(method, url, body, type, options.signal, options.timeoutMs ?? API_TIMEOUT_MS, false,
       async (response, signal) => {
         const status = response.statusCode!;
         if (status !== 422) checkStatus(status, response);
@@ -326,7 +343,7 @@ export function createTransport(site: SiteSettings): RedmineTransport {
       if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
         throw new TransportError('invalid_request', 'Redmine 附件大小上限必須是非負整數');
       }
-      return send('GET', urlFor(rawUrl, true), undefined, undefined, signal, DOWNLOAD_TIMEOUT_MS, downloadAgent,
+      return send('GET', urlFor(rawUrl, true), undefined, undefined, signal, DOWNLOAD_TIMEOUT_MS, true,
         async (response, stop) => {
           checkStatus(response.statusCode!, response);
           validateLength(response, maxBytes);
@@ -380,8 +397,8 @@ export function createTransport(site: SiteSettings): RedmineTransport {
 
     close() {
       shutdown.abort();
-      apiAgent.destroy();
-      downloadAgent.destroy();
+      apiAgent?.destroy();
+      downloadAgent?.destroy();
     },
   };
 }
