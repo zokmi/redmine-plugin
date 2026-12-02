@@ -30,8 +30,7 @@ function opensComment(text: string): boolean {
 }
 
 // Recognize line-oriented headings in issue descriptions, without rendering external markup.
-function headings(lines: string[]): Heading[] {
-  const result: Heading[] = [];
+function* headings(lines: string[]): Generator<Heading> {
   let fenceEnd: RegExp | undefined;
   let htmlEnd = '';
   let textileCode = '';
@@ -80,43 +79,51 @@ function headings(lines: string[]): Heading[] {
     const markdown = /^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)/s.exec(text);
     if (markdown) {
       const title = (markdown[2] ?? '').replace(/(?:^|[ \t]+)#+[ \t]*$/, '').trim();
-      result.push({ line, level: markdown[1].length, title, format: 'markdown' });
+      yield { line, level: markdown[1].length, title, format: 'markdown' };
       continue;
     }
     if (textile) {
       if (textile[1][0] === 'h') {
-        result.push({ line, level: Number(textile[1][1]), title: (textile[3] ?? '').trim(), format: 'textile' });
+        yield { line, level: Number(textile[1][1]), title: (textile[3] ?? '').trim(), format: 'textile' };
       }
       continue;
     }
     const underline = /^ {0,3}(=+|-+)[ \t]*$/.exec(text);
     if (underline && previousParagraph !== undefined) {
       const title = lines.slice(previousParagraph, line).map(value => value.trim()).join(' ');
-      result.push({ line: previousParagraph, level: underline[1][0] === '=' ? 1 : 2, title, format: 'markdown' });
+      yield { line: previousParagraph, level: underline[1][0] === '=' ? 1 : 2, title, format: 'markdown' };
       continue;
     }
     if (!text.trim() || htmlEnd || /^(?: {4}|\t| {0,3}(?:>|<|[-+*][ \t]|\d+[.)][ \t]|(?:[-*_][ \t]*){3,}$))/.test(text)) continue;
     paragraphStart = previousParagraph ?? line;
   }
-  return result;
 }
 
 export function formatIssueSection(issue: JsonObject, title: string): JsonObject {
   const identity = { id: issue.id ?? null, updated_on: issue.updated_on ?? null };
   const source = typeof issue.description === 'string' ? issue.description : '';
   // Markdown ATX, Setext underlines and Textile headings all start with one of these markers.
-  if (!/^(?: {0,3}[#=-]|h[1-6])/m.test(source)) return { ...identity, section_status: 'not_found' };
+  if (!/^(?: {0,3}(?:#{1,6}(?=[ \t\r\n]|$)|(?:=+|-+)[ \t]*$)|h[1-6])/m.test(source)) return { ...identity, section_status: 'not_found' };
   // Keep the exact line endings, including an unterminated final line.
   const lines = source.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? [];
-  const all = headings(lines);
-  if (all.some(heading => heading.format !== all[0].format)) return { ...identity, section_status: 'mixed_format' };
-  const matches = all.filter(heading => heading.title === title);
-  if (!matches.length) return { ...identity, section_status: 'not_found' };
-  if (matches.length > 1) {
-    return { ...identity, section_status: 'ambiguous', matching_lines: matches.map(heading => heading.line + 1) };
+  let format: Heading['format'] | undefined;
+  let start: Heading | undefined;
+  let end = lines.length;
+  let matchingLines: number[] | undefined;
+  for (const heading of headings(lines)) {
+    if (format && format !== heading.format) return { ...identity, section_status: 'mixed_format' };
+    format = heading.format;
+    if (start && end === lines.length && heading.level <= start.level) end = heading.line;
+    if (heading.title !== title) continue;
+    if (start) {
+      matchingLines ??= [start.line + 1];
+      matchingLines.push(heading.line + 1);
+    } else {
+      start = heading;
+    }
   }
-  const start = matches[0];
-  const end = all.find(heading => heading.line > start.line && heading.level <= start.level)?.line ?? lines.length;
+  if (!start) return { ...identity, section_status: 'not_found' };
+  if (matchingLines) return { ...identity, section_status: 'ambiguous', matching_lines: matchingLines };
   return { ...identity, section_status: 'found', start_line: start.line + 1, end_line: end,
     content: wrapUntrusted(lines.slice(start.line, end).join('')) };
 }

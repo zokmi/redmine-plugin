@@ -120,3 +120,43 @@ test('an identical Redmine description verifies before allocating normalized cop
   assert.deepEqual(verify('說明\r\n完成 ', ' 說明\n完成'), {applied: ['description'], ignored: [], unchecked: []});
   assert.equal(verify('說明\r\n完成', '說明\n未完成').ignored[0].field, 'description');
 });
+
+test('bullet lists and hash identifiers cannot be headings', t => {
+  const body = '- 追蹤 #51\n   - 待辦\n#12345\n=======x\n'.repeat(300);
+  const match = String.prototype.match;
+  t.mock.method(String.prototype, 'match', function(pattern) {
+    assert.ok(this.valueOf() !== body, 'split a list with no heading syntax');
+    return match.call(this, pattern);
+  });
+  const section = description => formatIssueSection({description}, '驗收');
+  assert.equal(section(body).section_status, 'not_found');
+  for (const ending of ['\r\n   ### 驗收', '\nh3{color:red}. 驗收', '\r驗收\r===\t']) {
+    assert.equal(section(body + ending).section_status, 'found');
+  }
+});
+
+test('mixed headings end the section scan as soon as both formats are established', t => {
+  const tail = '這一行毋須解析\n';
+  const replace = String.prototype.replace;
+  t.mock.method(String.prototype, 'replace', function(...args) {
+    assert.ok(this.valueOf() !== tail, 'parsed content after a conclusive mixed-format result');
+    return replace.apply(this, args);
+  });
+  for (const prefix of ['# 同名\n## 同名\nh2. 其他\n', 'h1. 標題\r\n同名\r\n---\r\n']) {
+    assert.deepEqual(formatIssueSection({description: prefix + tail.repeat(100)}, '同名'),
+      {id: null, updated_on: null, section_status: 'mixed_format'});
+  }
+});
+
+test('a sparse astral character preserves exact previews without visiting the entire scalar tail', t => {
+  const body = '文'.repeat(599) + '🚀\ud800' + '尾'.repeat(12000);
+  const codePointAt = String.prototype.codePointAt;
+  let visits = 0;
+  t.mock.method(String.prototype, 'codePointAt', function(index) {
+    if (this.valueOf() === body) visits++;
+    return codePointAt.call(this, index);
+  });
+  const {description} = formatIssueDetail({description: body}, {summary: true, journals_limit: 1, journals_offset: 0});
+  assert.deepEqual(description, {length: 12601, preview: wrapUntrusted('文'.repeat(599) + '🚀'), truncated: true});
+  assert.ok(visits <= 600, 'walked the whole long tail');
+});

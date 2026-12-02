@@ -27,14 +27,28 @@ function wrapFieldValue(value: unknown): unknown {
 function preview(value: string, limit: number, prefix: number) {
   // Count and slice Unicode code points, like Python's str.
   if (value.length <= limit) return wrapUntrusted(value);
-  // Without a surrogate pair, each UTF-16 unit is one code point.
-  if (!/[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(value)) {
-    return { length: value.length, preview: wrapUntrusted(value.slice(0, prefix)), truncated: true };
-  }
-  let length = 0, prefixEnd = 0;
-  for (let i = 0; i < value.length;) {
-    i += value.codePointAt(i)! > 0xffff ? 2 : 1;
-    if (++length === prefix) prefixEnd = i;
+  const firstPair = value.search(/[\uD800-\uDBFF][\uDC00-\uDFFF]/);
+  if (firstPair < 0) return { length: value.length, preview: wrapUntrusted(value.slice(0, prefix)), truncated: true };
+  // Skip BMP spans and count consecutive pairs in batches. For mixed text,
+  // scan a small window after each match to avoid one RegExp call per emoji.
+  const runs = /(?:[\uD800-\uDBFF][\uDC00-\uDFFF]){1,256}/g;
+  runs.lastIndex = firstPair;
+  let length = value.length;
+  let prefixEnd = prefix;
+  for (let run; (run = runs.exec(value)) !== null;) {
+    const count = run[0].length / 2;
+    length -= count;
+    if (run.index < prefixEnd) prefixEnd += Math.min(count, prefixEnd - run.index);
+    if (count === 256) continue;
+    let i = runs.lastIndex;
+    const end = Math.min(i + 256, value.length);
+    for (; i < end; i++) {
+      if (value.codePointAt(i)! <= 0xffff) continue;
+      length--;
+      if (i < prefixEnd) prefixEnd++;
+      i++;
+    }
+    runs.lastIndex = i;
   }
   if (length <= limit) return wrapUntrusted(value);
   return { length, preview: wrapUntrusted(value.slice(0, prefixEnd)), truncated: true };
