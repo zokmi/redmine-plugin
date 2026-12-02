@@ -9,9 +9,17 @@ test('config show reads legacy and multisite files without exposing API keys', a
   const dir = await mkdtemp(join(tmpdir(), 'redmine-cli-'));
   try {
     const file = join(dir, 'config.toml');
+    // Displaying a config must also work without write and network backends.
+    const noBackends = `export function resolve(specifier, context, next) {
+      if (context.parentURL?.endsWith('/config-cli.js') && ['./config-write.js', './transport.js'].includes(specifier)) {
+        throw new Error('Unexpected backend for a read-only command: ' + specifier);
+      }
+      return next(specifier, context);
+    }`;
+    const guard = "import {register} from 'node:module'; register(" + JSON.stringify('data:text/javascript,' + encodeURIComponent(noBackends)) + ")";
     for (const source of ['url = "https://example.test"\napi_key = "a-secret-key"\n', '[sites.main]\nurl = "https://example.test"\napi_key = "a-secret-key"\n']) {
       await writeFile(file, source);
-      const result = spawnSync(process.execPath, ['dist/cli.js', 'config', 'show'], { env: { ...process.env, REDMINE_CONFIG: file }, encoding: 'utf8' });
+      const result = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(guard), 'dist/cli.js', 'config', 'show'], { env: { ...process.env, REDMINE_CONFIG: file }, encoding: 'utf8' });
       assert.equal(result.status, 0, result.stderr);
       assert.match(result.stdout, /https:\/\/example\.test/);
       assert.doesNotMatch(result.stdout + result.stderr, /a-secret-key/);
@@ -62,11 +70,13 @@ test('set-site verifies changed URL against Redmine before writing', async () =>
   try {
     const url = `http://127.0.0.1:${server.address().port}`;
     const file = join(dir, 'config.toml');
-    await writeFile(file, `[sites.main]\nurl = "${url}"\napi_key = "fixture-key"\nallow_insecure_http = true\n`);
-    const child = spawn(process.execPath, ['dist/cli.js','config','set-site','main','--url',url,'--yes'], {env:{...process.env,REDMINE_CONFIG:file},stdio:['ignore','pipe','pipe']});
+    await writeFile(file, `[sites.main]\nurl = "${url}"\ndescription = "old"\napi_key = "fixture-key"\nallow_insecure_http = true\n`);
+    const child = spawn(process.execPath, ['dist/cli.js','config','set-site','main','--clear-description','--url',url,'--yes'], {env:{...process.env,REDMINE_CONFIG:file},stdio:['ignore','pipe','pipe']});
     let output = ''; child.stderr.on('data', chunk => output += chunk);
     const code = await new Promise(resolve => child.on('exit', resolve));
     assert.equal(code, 0, output);
+    const updated = await (await import('node:fs/promises')).readFile(file, 'utf8');
+    assert.equal(updated, `[sites.main]\nurl = "${url}"\napi_key = "fixture-key"\nallow_insecure_http = true\n`);
   } finally { await new Promise(resolve => server.close(resolve)); await rm(dir,{recursive:true,force:true}); }
 });
 

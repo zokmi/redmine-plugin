@@ -31,8 +31,6 @@ export async function showConfig(env: NodeJS.ProcessEnv): Promise<void> {
 
 import { isDeepStrictEqual } from 'node:util';
 import { loadSettings } from './config.js';
-import { captureSnapshot, writePrivate } from './config-write.js';
-import { createTransport } from './transport.js';
 import { createInterface } from 'node:readline/promises';
 
 function comparable(value: any): any {
@@ -119,30 +117,35 @@ function editLines(text: string, section: string | null, changes: Record<string,
   if (remove) {
     while (end > start + 1 && (!lines[end - 1].trim() || lines[end - 1].trimStart().startsWith('#'))) end--;
     const comments: string[] = [];
-    for (let i = start; i < end; i++) {
-      const span = spans.find(item => item.start <= i && i < item.end);
-      if (!span && lines[i].trimStart().startsWith('#')) comments.push(lines[i]);
-      else if (span && span.start === i) {
-        comments.push(...collectStatementComments(lines.slice(span.start, span.end).join('')));
+    let line = start;
+    for (const span of spans) {
+      if (span.start < start) continue;
+      if (span.start >= end) break;
+      while (line < span.start) {
+        if (lines[line].trimStart().startsWith('#')) comments.push(lines[line]);
+        line++;
       }
+      for (const comment of collectStatementComments(lines.slice(span.start, span.end).join(''))) comments.push(comment);
+      line = span.end;
     }
-    lines.splice(start, end - start, ...comments); return lines.join('');
+    return lines.slice(0, start).join('') + comments.join('') + lines.slice(end).join('');
   }
+  const positions = new Map<string, number>();
+  for (const item of spans) {
+    if (item.header || item.start <= start || item.start >= end) continue;
+    const match = /^\s*([A-Za-z0-9_-]+)\s*=/.exec(lines[item.start]);
+    if (!match || !Object.hasOwn(changes, match[1])) continue;
+    if (positions.has(match[1]) || item.end !== item.start + 1) throw new ConfigError('設定鍵不明確');
+    positions.set(match[1], item.start);
+  }
+  const additions: string[] = [];
   for (const [key, value] of Object.entries(changes)) {
-    let index = -1;
-    for (const item of statements()) {
-      if (item.header || item.start <= start || item.start >= end) continue;
-      const match = /^\s*([A-Za-z0-9_-]+)\s*=/.exec(lines[item.start]);
-      if (match?.[1] === key) {
-        if (index >= 0 || item.end !== item.start + 1) throw new ConfigError('設定鍵不明確');
-        index = item.start;
-      }
-    }
-    if (index >= 0) {
+    const index = positions.get(key);
+    if (index !== undefined) {
       if (value === null) {
         const comment = inlineComment(lines[index]);
         if (comment) lines[index] = `${comment}\n`;
-        else { lines.splice(index, 1); end--; }
+        else lines[index] = ''; // Keep original offsets valid for other keys.
       }
       else {
         const original = lines[index];
@@ -154,8 +157,9 @@ function editLines(text: string, section: string | null, changes: Record<string,
         }
         lines[index] = `${assignment[1]} ${typeof value === 'number' ? value : JSON.stringify(value)}${comment}\n`;
       }
-    } else if (value !== null) { lines.splice(end, 0, `${key} = ${typeof value === 'number' ? value : JSON.stringify(value)}\n`); end++; }
+    } else if (value !== null) { additions.push(`${key} = ${typeof value === 'number' ? value : JSON.stringify(value)}\n`); }
   }
+  lines.splice(end, 0, ...additions);
   return lines.join('');
 }
 async function askQuestion(label: string): Promise<string> {
@@ -186,16 +190,16 @@ export async function readSecret(input: NodeJS.ReadStream, output: NodeJS.WriteS
 export async function editConfig(args: string[], env: NodeJS.ProcessEnv): Promise<void> {
   const path = await configPath(env);
   let source: string;
+  const { captureSnapshot, writePrivate } = await import('./config-write.js');
   const snapshot = captureSnapshot(path);
   if (!snapshot.exists) throw new ConfigError('無法讀取參數檔');
   try { source = new TextDecoder('utf-8', {fatal:true}).decode(snapshot.bytes); }
   catch { throw new ConfigError('無法讀取參數檔'); }
-  const raw = parsed(source);
-  if (raw.url !== undefined || raw.api_key !== undefined) throw new ConfigError('請先使用 setup 轉換舊格式');
+  const expected = parsed(source);
+  if (expected.url !== undefined || expected.api_key !== undefined) throw new ConfigError('請先使用 setup 轉換舊格式');
   const [command, ...options] = args;
   const yes = options.includes('--yes');
   const flags = options.filter(x => x !== '--yes');
-  const expected = parsed(source);
   let result: string;
   if (command === 'remove-site') {
     if (flags.length !== 1 || !expected.sites?.[flags[0]]) throw new ConfigError('找不到站台');
@@ -228,6 +232,7 @@ export async function editConfig(args: string[], env: NodeJS.ProcessEnv): Promis
     }
     if (changes.url || changes.api_key) {
       const site = (await loadSettings({}, expected)).sites.get(name)!;
+      const { createTransport } = await import('./transport.js');
       const client = createTransport(site);
       try {
         const response = await client.json('GET', '/users/current.json');
@@ -287,11 +292,10 @@ export function convertLegacy(text: string): string {
   let root = true;
   for (let i = 0; i < lines.length;) {
     if (!lines[i].trim() || lines[i].trimStart().startsWith('#')) { keep.push(lines[i++]); continue; }
-    let body = '', complete = false;
-    while (i < lines.length) { body += lines[i++]; try { parsed(body); complete = true; break; } catch { /* wait for complete statement */ } }
-    if (!complete) throw new ConfigError('無法安全辨識 TOML 敘述');
+    let body = '', statement: Record<string, unknown> | undefined;
+    while (i < lines.length) { body += lines[i++]; try { statement = parsed(body); break; } catch { /* wait for complete statement */ } }
+    if (!statement) throw new ConfigError('無法安全辨識 TOML 敘述');
     if (body.trimStart().startsWith('[')) root = false;
-    const statement = parsed(body);
     if (root && Object.keys(statement).some(key => keys.has(key))) {
       if (Object.keys(statement).length !== 1) throw new ConfigError('舊設定欄位不明確');
       moved.push(body.endsWith('\n') ? body : body + '\n');
@@ -299,7 +303,7 @@ export function convertLegacy(text: string): string {
   }
   const prefix = keep.join('');
   const result = `${prefix}${prefix && !prefix.endsWith('\n') ? '\n' : ''}${prefix ? '\n' : ''}[sites.default]\n${moved.join('')}`;
-  const expected = parsed(text), site: Record<string, unknown> = {};
+  const expected = raw, site: Record<string, unknown> = {};
   for (const key of keys) if (Object.hasOwn(expected, key)) { site[key] = expected[key]; delete expected[key]; }
   expected.sites = {default:site};
   if (!same(parsed(result), expected)) throw new ConfigError('舊設定轉換結果不符，未修改');
@@ -308,6 +312,7 @@ export function convertLegacy(text: string): string {
 export async function setupConfig(env: NodeJS.ProcessEnv): Promise<void> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new ConfigError('設定精靈需要互動式終端');
   const path = await configPath(env);
+  const { captureSnapshot, writePrivate } = await import('./config-write.js');
   const snapshot = captureSnapshot(path);
   let source = '';
   try { if (snapshot.exists) source = new TextDecoder('utf-8',{fatal:true}).decode(snapshot.bytes); }
@@ -336,6 +341,7 @@ export async function setupConfig(env: NodeJS.ProcessEnv): Promise<void> {
   } else expected.sites[name] = {url, api_key:key};
   if (old?.allow_insecure_http === true && url.replace(/\/+$/, '') !== String(old.url).replace(/\/+$/, '')) throw new ConfigError('變更網址時不可沿用 HTTP 例外');
   const site = (await loadSettings({}, expected)).sites.get(name)!;
+  const { createTransport } = await import('./transport.js');
   const client = createTransport(site);
   try {
     const response = await client.json('GET','/users/current.json');
