@@ -32,8 +32,11 @@ export function integer(description = '', bounds: { minimum?: number; maximum?: 
     schema: { type: 'integer', ...bounds, ...(description && { description }) },
     read(value, path) {
       // Pydantic accepts integral JSON numbers, numeric strings and booleans.
-      const text = typeof value === 'string' ? value.trim() : '';
-      const candidate = /^[-+]?\d+(?:\.0+)?$/.test(text) ? Number(text) : value;
+      let candidate = value;
+      if (typeof value === 'string') {
+        const text = value.trim();
+        if (/^[-+]?\d+(?:\.0+)?$/.test(text)) candidate = Number(text);
+      }
       const number = typeof candidate === 'boolean' ? Number(candidate) : candidate;
       if (typeof number !== 'number' || !Number.isSafeInteger(number)) return invalid(path, '安全整數');
       if (bounds.minimum !== undefined && number < bounds.minimum) return invalid(path, `大於或等於 ${bounds.minimum} 的整數`);
@@ -97,6 +100,10 @@ export function selectFields<T extends string>(names: readonly T[], description:
     read(value, path) {
       const fields = items.read(value, path);
       if (!fields.length) throw new ToolError(path + ' 至少選一欄');
+      if (fields.length === 1 && fields[Symbol.iterator] === Array.prototype.values) {
+        // Match Set's ordinary array output, including a dense undefined for a hole.
+        return [fields[0]];
+      }
       return [...new Set(fields)];
     },
   });
@@ -109,7 +116,10 @@ export function dictionary(description: string, item?: Field<unknown>): Field<Js
     schema: { additionalProperties: item?.schema ?? true, type: 'object', ...(description && { description }) },
     read(value, path) {
       if (!isObject(value)) return invalid(path, '物件');
-      return item ? Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, item.read(entry, path)])) : value;
+      if (!item) return value;
+      const entries = Object.entries(value);
+      for (const entry of entries) entry[1] = item.read(entry[1], path);
+      return Object.fromEntries(entries);
     },
   };
 }
@@ -152,17 +162,18 @@ export function bindToolRegistry(mcp: McpServer, redact: (text: string) => strin
   mcp.server.setRequestHandler(ListToolsRequestSchema, () => ({
     tools: Array.from(tools.values(), ({ definition }) => definition),
   }));
+  function failure(text: string): CallToolResult {
+    return { isError: true, content: [{ type: 'text', text: redact(text) }] };
+  }
   mcp.server.setRequestHandler(CallToolRequestSchema, async ({ params }, { signal }): Promise<CallToolResult> => {
-    const tool = tools.get(params.name);
-    const name = neutralizeUntrustedMarkers(params.name);
-    const failure = (text: string): CallToolResult => ({
-      isError: true, content: [{ type: 'text', text: redact(text) }],
-    });
-    if (!tool) return failure(`Unknown tool: ${name}`);
+    const toolName = params.name;
+    const tool = tools.get(toolName);
+    if (!tool) return failure(`Unknown tool: ${neutralizeUntrustedMarkers(toolName)}`);
     try {
       const result = await tool.run(params.arguments ?? {}, signal);
       return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] };
     } catch (error) {
+      const name = neutralizeUntrustedMarkers(toolName);
       if (error instanceof AdministratorsOwnedItemError) {
         return failure(`Error executing tool ${name}: ${AdministratorsOwnedItemError.diagnostic}`);
       }
@@ -176,15 +187,18 @@ export function bindToolRegistry(mcp: McpServer, redact: (text: string) => strin
     register({ name, description, annotations, fields }, handler) {
       if (tools.has(name)) throw new Error(`Duplicate tool: ${name}`);
       const entries = Object.entries(fields);
-      const required = entries.filter(([, { schema }]) => !Object.hasOwn(schema, 'default')).map(([key]) => key);
-      // Keep schema order and validate supplied fields on every call. Parsed defaults
-      // are scalar or null; other defaults retain the original per-call parser.
+      const required: string[] = [];
+      for (const [key, field] of entries) {
+        if (!Object.hasOwn(field.schema, 'default')) required.push(key);
+      }
+      // A plain template supports fast per-call copies and owns even a "__proto__" field.
+      const defaults: JsonObject = Object.fromEntries(entries);
       const inputs = entries.map(([key, field]) => {
         const value = field.schema.default;
         const reuse = Object.hasOwn(field.schema, 'default') && (value === null || typeof value !== 'object');
-        return { key, field, reuse, fallback: reuse ? field.read(undefined, key) : undefined };
+        defaults[key] = reuse ? field.read(undefined, key) : undefined;
+        return { key, field, reuse };
       });
-      const defaults = Object.fromEntries(inputs.map(({ key, fallback }) => [key, fallback]));
       tools.set(name, {
         definition: {
           name, description, annotations,

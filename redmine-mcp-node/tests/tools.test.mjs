@@ -1222,3 +1222,54 @@ test('narrow field metadata formats only selected options and shares them across
   assert.deepEqual(await read({field_id:4}), selected);
   assert.equal(optionReads.length, 50);
 });
+
+test('numeric IDs skip text coercion and a singleton projection validates without deduplication', async t => {
+  const {integer, selectFields} = await import('../dist/tool-registry.js');
+  const number = integer(), selection = selectFields(['id','status'],'');
+  const regexTest = RegExp.prototype.test;
+  const probe = t.mock.method(RegExp.prototype,'test',function(value) {
+    if (value === '') assert.fail('validated a numeric ID as an empty string');
+    return regexTest.call(this,value);
+  });
+  assert.equal(number.read(17,'id'),17);probe.mock.restore();
+  assert.deepEqual(selection.read(Array(1),'fields'), [undefined]);
+  assert.deepEqual(selection.read(['status'],'fields'),['status']);assert.throws(()=>selection.read(['bad'],'fields'),/fields\[0\]/);
+});
+
+test('singleton projections preserve Array iteration and return an ordinary independent array', async () => {
+  const { selectFields } = await import('../dist/tool-registry.js');
+  const projection = selectFields(['id', 'status'], '');
+  class CustomOrder extends Array {
+    *[Symbol.iterator]() { yield 'status'; yield 'id'; }
+  }
+  assert.deepEqual(projection.read(new CustomOrder('id'), 'fields'), ['status', 'id']);
+  const sparse = projection.read(Array(1), 'fields');
+  assert.deepEqual(sparse, [undefined]);
+  assert.ok(Object.hasOwn(sparse, 0));
+});
+
+test('registration captures required fields before parsing defaults and advertises the resulting schemas', async () => {
+  const { bindToolRegistry, nullable, string, dictionary } = await import('../dist/tool-registry.js');
+  const callbacks = [];
+  const tools = bindToolRegistry({server: {setRequestHandler(_, callback) { callbacks.push(callback); }}}, text => text);
+  const later = string();
+  const first = nullable(string());
+  const init = first.read;
+  first.read = (value, path) => {
+    later.schema = {...later.schema, default: 'added during registration'};
+    return init(value, path);
+  };
+  later.read = value => value ?? 'after';
+  const fields = Object.fromEntries([['first', first], ['__proto__', later]]);
+  tools.register({name:'probe', description:'', annotations:{}, fields}, args => args);
+  const [definition] = callbacks[0]().tools;
+  assert.deepEqual(definition.inputSchema.required, ['__proto__']);
+  assert.equal(Object.getPrototypeOf(definition.inputSchema.properties), Object.prototype);
+  assert.equal(definition.inputSchema.properties.__proto__.default, 'added during registration');
+  const result = await callbacks[1]({params:{name:'probe'}}, {signal:new AbortController().signal});
+  assert.deepEqual(result.structuredContent, Object.fromEntries([['first',null],['__proto__','after']]));
+  const bag = dictionary('', string()).read(Object.fromEntries([['__proto__','plain'],['constructor','text']]), 'bag');
+  assert.equal(Object.getPrototypeOf(bag), Object.prototype);
+  assert.equal(bag.__proto__, 'plain');
+  assert.equal(bag.constructor, 'text');
+});
