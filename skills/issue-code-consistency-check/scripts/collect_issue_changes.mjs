@@ -59,20 +59,22 @@ function fileChanges(block, strict) {
       const code = line.lastIndexOf(' ', end) + 1;
       status.set(line.slice(line.lastIndexOf('\t') + 1), code < end ? line[code] : undefined);
     } else {
-      const columns = line.split('\t');
-      if (columns.length < 3) {
+      const first = line.indexOf('\t');
+      const second = first < 0 ? -1 : line.indexOf('\t', first + 1);
+      if (second < 0) {
         if (strict && line) return null;
         continue;
       }
-      if (strict && (!/^(?:-|\d+)$/.test(columns[0]) || !/^(?:-|\d+)$/.test(columns[1]))) return null;
-      stats.push(columns);
+      const added = line.slice(0, first);
+      const deleted = line.slice(first + 1, second);
+      if (strict && (!/^(?:-|\d+)$/.test(added) || !/^(?:-|\d+)$/.test(deleted))) return null;
+      stats.push({ path: line.slice(line.lastIndexOf('\t') + 1), status: 'M',
+        added: added === '-' ? null : Number(added), deleted: deleted === '-' ? null : Number(deleted) });
     }
   }
-  return stats.map((columns) => ({
-    path: columns.at(-1), status: status.get(columns.at(-1)) ?? 'M',
-    added: columns[0] === '-' ? null : Number(columns[0]),
-    deleted: columns[1] === '-' ? null : Number(columns[1]),
-  }));
+  // Resolve statuses after all raw records, including unusual interleaved output.
+  for (const file of stats) file.status = status.get(file.path) ?? 'M';
+  return stats;
 }
 
 function logArguments(revisions, limit, { rangeHeaders, rangeStats }) {
@@ -520,18 +522,25 @@ function boundedDiff(bytes, lineLimit, charLimit) {
   // A normalized code point takes at most two UTF-16 units, including CRLF.
   const prefixEnd = Math.min(lineEnd, 2 * charLimit);
   const patch = source.slice(0, prefixEnd).replace(breaks, '\n');
-  let chars = 0;
-  let end = 0;
-  for (const char of patch) {
-    if (chars === charLimit) break;
-    end += char.length;
-    chars++;
+  let end = Math.min(patch.length, charLimit);
+  let chars = end;
+  if (/[\ud800-\udbff]/.test(patch)) {
+    chars = 0;
+    end = 0;
+    for (const char of patch) {
+      if (chars === charLimit) break;
+      end += char.length;
+      chars++;
+    }
   }
   let text = patch.slice(0, end);
   // A small substring of one very long line can otherwise retain the entire source string.
   if (source.length > 65536 && end < source.length / 4) text = Buffer.from(text).toString();
+  // Every line boundary in the emitted text has already been normalized to LF.
+  let lines = text && !text.endsWith('\n') ? 1 : 0;
+  for (let at = text.indexOf('\n'); at >= 0; at = text.indexOf('\n', at + 1)) lines++;
   return { diff: { patch: text, truncated: totalLines > lineLimit || prefixEnd < lineEnd || end < patch.length, total_lines: totalLines },
-    chars, lines: splitLines(text).length };
+    chars, lines };
 }
 
 function addDiffs(repo, groups, limits) {
@@ -609,11 +618,16 @@ function issueDetail(commits) {
   const merged = new Map();
   for (const commit of commits) {
     for (const file of commit.files) {
-      if (!merged.has(file.path)) merged.set(file.path, { path: file.path, status: file.status, added: 0, deleted: 0, commits: new Set() });
       const row = merged.get(file.path);
+      if (!row) {
+        merged.set(file.path, { path: file.path, status: file.status, added: file.added ?? 0,
+          deleted: file.deleted ?? 0, commits: commit.hash });
+        continue;
+      }
       row.added += file.added ?? 0;
       row.deleted += file.deleted ?? 0;
-      row.commits.add(commit.hash);
+      if (typeof row.commits !== 'string') row.commits.add(commit.hash);
+      else if (row.commits !== commit.hash) row.commits = new Set([row.commits, commit.hash]);
     }
   }
   const files = [...merged.values()];
@@ -623,7 +637,7 @@ function issueDetail(commits) {
   } else {
     files.sort((a, b) => a.path < b.path ? -1 : Number(a.path > b.path));
   }
-  for (const file of files) file.commits = [...file.commits];
+  for (const file of files) file.commits = typeof file.commits === 'string' ? [file.commits] : [...file.commits];
   return { commits, files };
 }
 

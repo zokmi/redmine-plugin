@@ -489,3 +489,43 @@ test('a capped search stops the history process once every issue is full', t => 
   // Much more matching output than the pipe can buffer remains behind HEAD.
   assert.ok(!recorded.some(e => e.sid === walk.sid && e.event === 'exit' && e.code === 0));
 });
+
+test('numstat uses tab boundaries while retaining binary counts and file history', t => {
+  const repo = historyFixture(t, [
+    { message: '#1234 add', path:'measure.dat', content:Buffer.from([0,1,0,2]) },
+    { message: '#1234 change', path:'measure.dat', content:Buffer.from([0,1,0,3]) },
+    { message: '#1234 text', path:'normal.txt', content:'one\ntwo\n' },
+  ]);
+  const hook = `
+    const split=String.prototype.split;
+    String.prototype.split=function(sep,...rest) {
+      if (sep==='\t' && /^[-0-9]+\t[-0-9]+\t/.test(this)) throw Error('split a complete numstat row');
+      return split.call(this,sep,...rest);
+    };`;
+  const result = JSON.parse(execFileSync(process.execPath, ['--import', 'data:text/javascript,'+encodeURIComponent(hook),
+    collector, '--repo', repo, '--range', 'main'], {encoding:'utf8'}));
+  const {commits,files} = result.issues['1234'];
+  assert.deepEqual(commits.map(c=>[c.files[0].added,c.files[0].deleted]), [[2,0],[null,null],[null,null]]);
+  assert.deepEqual(files.map(f=>f.commits), [[commits[1].hash, commits[2].hash], [commits[0].hash]]);
+});
+
+test('ordinary BMP patch budgets count emitted characters and lines without per-character iteration or line arrays', t => {
+  const repo = historyFixture(t, [{message:'#1234 file',path:'budget.txt',content:'首行\n'+'preview-bmp-列\n'.repeat(200)}]);
+  const hook = `
+    const iter=String.prototype[Symbol.iterator], split=String.prototype.split;
+    String.prototype[Symbol.iterator]=function() {
+      if(this.startsWith('diff --git')&&this.includes('preview-bmp-')) throw Error('iterated BMP patch by character');
+      return iter.call(this);
+    };
+    String.prototype.split=function(sep,...args) {
+      if(this.startsWith('diff --git')&&this.includes('preview-bmp-')) throw Error('split all emitted patch lines');
+      return split.call(this,sep,...args);
+    };`;
+  const args=[collector,'--repo',repo,'--range','main','--with-diff','--max-total-diff-chars','950'];
+  const result=JSON.parse(execFileSync(process.execPath,['--import','data:text/javascript,'+encodeURIComponent(hook),...args],{encoding:'utf8'}));
+  const patch=result.issues['1234'].commits[0].files[0].diff;
+  const raw=execFileSync('git',['-C',repo,'show','--format=','main','--','budget.txt'],{encoding:'utf8'}).trimEnd();
+  assert.equal(patch.patch,raw.slice(0,950));
+  assert.equal(result.diff_budget.emitted_chars,950);
+  assert.equal(result.diff_budget.emitted_lines,patch.patch.split('\n').length-Number(patch.patch.endsWith('\n')));
+});
