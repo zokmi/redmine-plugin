@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import http, { type ClientRequest, type IncomingMessage } from 'node:http';
 import https from 'node:https';
 import { Transform, Writable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { finished, pipeline } from 'node:stream/promises';
 import { TLSSocket } from 'node:tls';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { validateSiteUrl, type SiteSettings } from './config.js';
@@ -94,24 +94,36 @@ function decoders(encoding: string): Transform[] {
 
 async function readJson(response: IncomingMessage, method: string, signal: AbortSignal): Promise<unknown> {
   if (method === 'HEAD' || response.statusCode === 204) {
-    await pipeline(response, new Writable({ write(_chunk, _encoding, done) { done(); } }), { signal });
+    await finished(response.resume(), { signal, cleanup: true });
     return {};
   }
   const encoding = response.headers['content-encoding']?.toLowerCase() || 'identity';
   if (encoding === 'identity') validateLength(response, MAX_RESPONSE_BYTES);
+  const declared = encoding === 'identity' ? Number(response.headers['content-length'] ?? 0) : 0;
   const chunks: Buffer[] = [];
+  let joined: Buffer | undefined;
   let total = 0;
   const collector = new Writable({
     write(chunk: Buffer, _encoding, done) {
       total += chunk.length;
       if (total > MAX_RESPONSE_BYTES) return done(tooLarge(MAX_RESPONSE_BYTES));
-      chunks.push(chunk);
+      // Once half a declared body has arrived, its final size is bounded by
+      // twice the bytes received. Release the earlier network buffers now.
+      if (declared && !joined && chunks.length && total >= declared / 2) {
+        joined = Buffer.allocUnsafe(declared);
+        let offset = 0;
+        for (const prior of chunks) offset += prior.copy(joined, offset);
+        chunks.length = 0;
+      }
+      if (joined) chunk.copy(joined, total - chunk.length);
+      else chunks.push(chunk);
       done();
     },
   });
   await pipeline([response, ...decoders(encoding), collector], { signal });
   if (!total) return {};
-  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, total)));
+  const bytes = joined?.subarray(0, total) ?? (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total));
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
 }
 
 function validationError(data: unknown, key: string): TransportError {

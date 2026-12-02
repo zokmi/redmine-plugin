@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, IncomingMessage } from 'node:http';
 import { createServer as createSecureServer } from 'node:https';
 import { Writable } from 'node:stream';
 import test from 'node:test';
@@ -280,4 +280,82 @@ test('HTTPS verifies the local self-signed certificate and HTTP requires site op
   await assert.rejects(transport.json('GET', '/'), failure('tls'));
   assert.equal(requests, 0);
   assert.throws(() => client(t, url.replace('https:', 'http:'), { allowInsecureHttp: false }), /HTTPS/);
+});
+
+test('small JSON reads decode the received bytes directly and preserve strict UTF-8', async (t) => {
+  const reply = '{"label":"日本語 🚀"}';
+  const url = await listen(t, createServer((req, res) =>
+    res.end(req.url === '/invalid-utf8' ? Buffer.from([34, 192, 175, 34]) : reply)));
+  const transport = client(t, url);
+  const concat = Buffer.concat;
+  let copied = 0;
+  t.mock.method(Buffer, 'concat', function(chunks, ...rest) {
+    if (chunks.length === 1 && chunks[0].toString() === reply) copied += chunks[0].length;
+    return concat.call(this, chunks, ...rest);
+  });
+  assert.deepEqual((await transport.json('GET', '/issue')).data, { label: '日本語 🚀' });
+  await assert.rejects(transport.json('GET', '/invalid-utf8'), failure('invalid_json', 200));
+  assert.equal(copied, 0);
+});
+
+test('multi-chunk declared JSON fills one bounded buffer as data arrives', async (t) => {
+  const value = '工單🚀'.repeat(15000);
+  const body = Buffer.from(JSON.stringify({ value }));
+  const url = await listen(t, createServer((_req, res) => {
+    res.writeHead(200, { 'content-length': body.length });
+    res.write(body.subarray(0, 12));
+    setImmediate(() => res.end(body.subarray(12)));
+  }));
+  const transport = client(t, url);
+  const concat = Buffer.concat;
+  let retained = 0;
+  t.mock.method(Buffer, 'concat', function(chunks, length) {
+    if (length === body.length) retained = chunks.length;
+    return concat.call(this, chunks, length);
+  });
+  assert.deepEqual((await transport.json('GET', '/large')).data, {value});
+  assert.equal(retained, 0, 'retained all network chunks until the final concat');
+});
+
+test('empty and chunked identity responses finish before reuse and decode split UTF-8', async (t) => {
+  const sockets = new Set();
+  const pipe = IncomingMessage.prototype.pipe;
+  let emptyPipes = 0;
+  t.mock.method(IncomingMessage.prototype, 'pipe', function(...args) {
+    if (this.statusCode === 204 || this.req?.method === 'HEAD') emptyPipes++;
+    return pipe.apply(this, args);
+  });
+  const bytes = Buffer.from('{"response":"🚀"}');
+  const url = await listen(t, createServer((req, res) => {
+    sockets.add(req.socket);
+    if (req.method === 'HEAD') return res.setHeader('content-length', 12345).end();
+    if (req.url === '/empty') return res.writeHead(204).end();
+    res.write(bytes.subarray(0, 15));
+    setImmediate(() => res.end(bytes.subarray(15)));
+  }));
+  const transport = client(t, url);
+  assert.deepEqual((await transport.json('HEAD', '/resource')).data, {});
+  assert.deepEqual((await transport.json('PUT', '/empty')).data, {});
+  assert.deepEqual((await transport.json('GET', '/json')).data, { response: '🚀' });
+  assert.equal(sockets.size, 1);
+  assert.equal(emptyPipes, 0);
+});
+
+test('partial declared JSON stays bounded and truncation remains an error', async (t) => {
+  const size = 487_213;
+  const url = await listen(t, createServer((req, res) => {
+    res.writeHead(200, { 'content-length': size });
+    res.write(' '.repeat(req.url === '/short' ? 128 : 300_000));
+    setImmediate(() => res.write('x', () => res.socket.destroy()));
+  }));
+  const transport = client(t, url);
+  const alloc = Buffer.allocUnsafe;
+  let reserved = 0;
+  t.mock.method(Buffer, 'allocUnsafe', function(length) {
+    if (length === size) reserved++;
+    return alloc.call(this, length);
+  });
+  await assert.rejects(transport.json('GET', '/short'), failure('truncated'));
+  assert.equal(reserved, 0);
+  await assert.rejects(transport.json('GET', '/long'), failure('truncated'));
 });
