@@ -166,12 +166,14 @@ export function createPrivateFile(parent: Handle, name: string): Handle {
     try { verifyPrivateHandle(handle, true); return handle; } catch (error) { closeHandle(handle); throw error; }
   } finally { sd.release(); }
 }
-export function readHandle(handle: Handle, length: number): Buffer {
+export function readHandle(handle: Handle, request: number | Buffer): Buffer {
+  const length = Buffer.isBuffer(request) ? request.length : request;
   if (!readFile || !Number.isSafeInteger(length) || length < 0 || length > 0x7fffffff) throw new Error('Invalid read length');
   verifyRegularFile(handle);
-  const buffer = Buffer.alloc(length), count = [0];
+  const buffer = typeof request === 'number' ? Buffer.alloc(length) : request;
+  const count = [0];
   if (!readFile(handle, buffer, length, count, null)) throw new Error(`Cannot read file (${lastError?.()})`);
-  return buffer.subarray(0, count[0]);
+  return count[0] === length ? buffer : buffer.subarray(0, count[0]);
 }
 /** Captures identity and complete bytes while a guarded regular-file handle is held. */
 export function snapshotHandle(handle: Handle): {identity: string, bytes: Buffer} {
@@ -204,14 +206,21 @@ const extendedRenameUnsupported = new Set([
   0xc00000bb, // STATUS_NOT_SUPPORTED
 ]);
 export class OpenRecordReaderError extends Error {}
+// FILE_RENAME_INFORMATION ends in a variable-length UTF-16 filename. Its
+// prefix and padding depend on the process ABI, not on the destination name.
+const RenameInfo = koffi.struct({ Replace: 'int32', Root: 'void *', Length: 'uint32', Name: 'uint8' });
+const renameNameOffset = koffi.offsetof(RenameInfo, 'Name');
+const renameAlignment = koffi.alignof(RenameInfo);
+
 export function renameHandle(handle: Handle, parent: Handle, name: string, replace = false, allowOpenReaders = false): void {
   if (!ntSet || !name || name === '.' || name === '..' || /[/\\\0:]/.test(name)) throw new Error('Invalid component');
   verifyRegularFile(handle);
   const bytes = Buffer.from(name, 'utf16le');
   if (bytes.length > 65533) throw new Error('Component too long');
-  const Rename = koffi.struct({ Replace:'int32', Root:'void *', Length:'uint32', Name:koffi.array('uint8', bytes.length) });
-  const buffer = Buffer.alloc(koffi.sizeof(Rename));
-  koffi.encode(buffer, Rename, {Replace:replace ? 1 : 0, Root:parent, Length:bytes.length, Name:bytes});
+  const size = Math.ceil((renameNameOffset + bytes.length) / renameAlignment) * renameAlignment;
+  const buffer = Buffer.alloc(size);
+  koffi.encode(buffer, RenameInfo, { Replace: replace ? 1 : 0, Root: parent, Length: bytes.length, Name: 0 });
+  bytes.copy(buffer, renameNameOffset);
   let result = ntSet(handle, {}, buffer, buffer.length, 10); // FileRenameInformation
   const accessDenied = 0xc0000022 | 0, sharingViolation = 0xc0000043 | 0;
   if (replace && allowOpenReaders && (result === accessDenied || result === sharingViolation)) {

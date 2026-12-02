@@ -52,7 +52,7 @@ test('fingerprinting a file uses one chunk buffer and preserves exact bytes past
   const path=join(dir,'fixture');await writeFile(path,data);
   const fd=await open(path,'r');t.after(()=>fd.close());
   const alloc=Buffer.allocUnsafe;let full=0;
-  const spy=t.mock.method(Buffer,'allocUnsafe',function(size){if(size===65536)full++;return alloc(size)});
+  const spy=t.mock.method(Buffer,'allocUnsafe',function(size){if(size>=65536)full++;return alloc(size)});
   try {
     assert.deepEqual(await fingerprint(fd.fd),{size:data.length,sha256:crypto.createHash('sha256').update(data).digest('hex')});
   } finally {spy.mock.restore();await fd.close();}
@@ -70,4 +70,39 @@ test('repeated site URLs reuse their storage key and invalid URLs remain rejecte
     assert.throws(()=>siteStorageKey('https://user@local-a.invalid/r/'),/Invalid/);
     assert.equal(calls,2);
   }finally{spy.mock.restore();syncBuiltinESMExports();}
+});
+
+test('large fingerprints capture two file snapshots and batch complete reads', async t => {
+  const fs = (await import('node:fs')).default;
+  const dir = await mkdtemp(join(tmpdir(), 'redmine-batched-fingerprint-'));
+  const path = join(dir, 'source');
+  const bytes = Buffer.alloc(2 * 1024 * 1024 + 31, 0x5e);
+  bytes[65536] = 4; bytes[1048576] = 0;
+  const expected = crypto.createHash('sha256').update(bytes).digest('hex');
+  await writeFile(path, bytes);
+  const fd = await open(path, 'r');
+  let stats = 0, reads = 0;
+  const stat = fs.fstatSync, read = fs.read;
+  const statHook = t.mock.method(fs, 'fstatSync', function (target, ...options) {
+    if (target === fd.fd) stats++;
+    return stat.call(this, target, ...options);
+  });
+  const readHook = t.mock.method(fs, 'read', function (target, ...args) {
+    if (target === fd.fd) {
+      reads++;
+      // A valid short read can precede more data at the next position.
+      if (reads === 1) args[2] = Math.min(args[2], 1027);
+    }
+    return read.call(this, target, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const { fingerprint } = await import('../dist/storage/posix-archive.js?fd-cost');
+    assert.deepEqual(await fingerprint(fd.fd), { size: bytes.length, sha256: expected });
+    assert.ok(reads < 20, 'issued ' + reads + ' reads for 2 MiB');
+    assert.equal(stats, 2, 'one snapshot on each side of the hash');
+  } finally {
+    statHook.mock.restore(); readHook.mock.restore(); syncBuiltinESMExports();
+    await fd.close(); await rm(dir, { recursive: true, force: true });
+  }
 });

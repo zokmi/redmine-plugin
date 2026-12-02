@@ -3,7 +3,7 @@ import { closeSync, constants as F, fstatSync, fsyncSync, readSync } from 'node:
 import { readdir } from 'node:fs/promises';
 import path from 'node:path/posix';
 import { Writable } from 'node:stream';
-import { fingerprint, signature, verifyArchive, writeAll, writeArchive } from './posix-archive.js';
+import { fileSnapshot, fingerprint, signature, verifyArchive, writeAll, writeArchive } from './posix-archive.js';
 import { assertPrivateAcl, mkdirAt, openAt, openDirectory, renameAt, renameNewAt, tryFlock, unlinkAt } from './posix-handles.js';
 import { isSweepDue, parseItemRecord, sameRecord, type ItemRecord } from './record.js';
 import { siteStorageKey } from './site-key.js';
@@ -95,7 +95,7 @@ function lock(h: Handles, parent: number, name: string): boolean {
 }
 
 function bounded(fd: number, max: number): Buffer {
-  const stamp = signature(fd), size = fstatSync(fd).size;
+  const { signature: stamp, size } = fileSnapshot(fd);
   if (!Number.isSafeInteger(max) || max < 0 || !Number.isSafeInteger(size) || size > max) {
     throw new Error('Attachment exceeds size limit');
   }

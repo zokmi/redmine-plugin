@@ -187,3 +187,53 @@ test('rejects a temporary directory with a null DACL', {skip: process.platform !
     assert.throws(() => verifyPrivateHandle(handle), /Cannot inspect security descriptor/);
   } finally { close(handle); await rm(root, {recursive:true, force:true}); }
 });
+
+test('repeated Windows renames of different lengths reuse their native layout', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const { default: koffi } = await import('koffi');
+  const { readFile } = await import('node:fs/promises');
+  const base = await mkdtemp(join(tmpdir(), 'rm-native-rename-'));
+  const parent = openDirectory(base);
+  const handle = openFile(parent, 'source', 'create');
+  const names = ['a', 'two', '多字元測試', 'x'.repeat(110), 'final'];
+  const original = koffi.struct;
+  let declarations = 0;
+  const spy = t.mock.method(koffi, 'struct', function (...args) {
+    declarations++; return original.apply(this, args);
+  });
+  try {
+    writeHandle(handle, Buffer.from('rename payload'));
+    for (const name of names) renameHandle(handle, parent, name);
+  } finally {
+    spy.mock.restore(); closeHandle(handle); closeHandle(parent);
+  }
+  try {
+    assert.equal(await readFile(join(base, 'final'), 'utf8'), 'rename payload');
+    assert.equal(declarations, 0, 'built a native type for each destination');
+  } finally { await rm(base, { recursive: true, force: true }); }
+});
+
+test('guarded Windows reads reuse a caller buffer and expose only bytes actually read', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const { seekHandle } = await import('../dist/storage/windows-handles.js');
+  const base = await mkdtemp(join(tmpdir(), 'rm-native-read-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const parent = openDirectory(base);
+  const handle = openFile(parent, 'source', 'create');
+  try {
+    writeHandle(handle, Buffer.from('abcdef'));
+    seekHandle(handle, 0);
+    for (const invalid of [null, 'file', { length: 4 }, new Uint8Array(4)]) {
+      assert.throws(() => readHandle(handle, invalid), /Invalid read length/);
+    }
+    const scratch = Buffer.alloc(4, 0x7f);
+    assert.equal(readHandle(handle, scratch), scratch);
+    assert.equal(scratch.toString(), 'abcd');
+    const end = readHandle(handle, scratch);
+    assert.equal(end.toString(), 'ef');
+    assert.equal(end.buffer, scratch.buffer);
+    assert.equal(readHandle(handle, scratch).length, 0);
+  } finally { closeHandle(handle); closeHandle(parent); }
+});

@@ -172,14 +172,24 @@ function readDueRecord(handle: H, key: string, id: string, now: number): ItemRec
     return isSweepDue(record, now) ? record : undefined;
   } finally { closeHandle(handle); }
 }
+const IO_CHUNK = 256 * 1024;
 function streamRange(h: H, start: number, end: number): Readable {
   let position = start;
-  return new Readable({read() { try { if (position >= end) { this.push(null); return; } seekHandle(h, position); const chunk = readHandle(h, Math.min(65536, end-position)); if (!chunk.length) throw new Error('Unexpected end of file'); position += chunk.length; this.push(chunk); } catch (error) { this.destroy(error as Error); } }});
+  return new Readable({read() { try { if (position >= end) { this.push(null); return; } seekHandle(h, position); const chunk = readHandle(h, Math.min(IO_CHUNK, end-position)); if (!chunk.length) throw new Error('Unexpected end of file'); position += chunk.length; this.push(chunk); } catch (error) { this.destroy(error as Error); } }});
 }
 function fingerprint(h: H): {size: number; sha256: string} {
-  seekHandle(h, 0); const hash = createHash('sha256'); let size = 0, b: Buffer;
-  while ((b = readHandle(h, 65536)).length) { size += b.length; if (!Number.isSafeInteger(size)) throw new Error('File too large'); hash.update(b); }
-  return {size, sha256:hash.digest('hex')};
+  seekHandle(h, 0);
+  const hash = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(Math.min(IO_CHUNK, Math.max(1, fileSize(h))));
+  let size = 0;
+  while (true) {
+    const chunk = readHandle(h, buffer);
+    if (!chunk.length) break;
+    size += chunk.length;
+    if (!Number.isSafeInteger(size)) throw new Error('File too large');
+    hash.update(chunk);
+  }
+  return { size, sha256: hash.digest('hex') };
 }
 function verifySource(h: H, r: ItemRecord): void { const v = fingerprint(h); if (v.size !== r.size || v.sha256 !== r.sha256) throw new Error('Original mismatch'); }
 class HandleReader extends RandomAccessReader {

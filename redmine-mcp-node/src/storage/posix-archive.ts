@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { fstatSync, fsyncSync, read, writeSync } from 'node:fs';
+import { fstatSync, fsyncSync, read, writeSync, type BigIntStats } from 'node:fs';
 import { Readable, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
@@ -11,9 +11,19 @@ import type { ItemRecord } from './record.js';
 const crc32 = selectArchiveCrc32();
 const readAt = promisify(read);
 
-export function signature(fd: number): string {
-  const s = fstatSync(fd, { bigint: true });
+const IO_CHUNK = 256 * 1024;
+
+function stamp(s: BigIntStats): string {
   return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join('/');
+}
+
+export function signature(fd: number): string {
+  return stamp(fstatSync(fd, { bigint: true }));
+}
+
+export function fileSnapshot(fd: number): { size: number; signature: string } {
+  const stat = fstatSync(fd, { bigint: true });
+  return { size: Number(stat.size), signature: stamp(stat) };
 }
 
 export function writeAll(fd: number, data: Buffer): void {
@@ -29,26 +39,27 @@ function range(fd: number, start: number, end: number): Readable {
   async function* bytes() {
     let pos = start;
     while (pos < end) {
-      const chunk = Buffer.allocUnsafe(Math.min(65536, end - pos));
+      const chunk = Buffer.allocUnsafe(Math.min(IO_CHUNK, end - pos));
       const { bytesRead } = await readAt(fd, chunk, 0, chunk.length, pos);
       if (!bytesRead) throw new Error('Attachment changed during read');
       pos += bytesRead;
-      yield chunk.subarray(0, bytesRead);
+      yield bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead);
     }
   }
   return Readable.from(bytes());
 }
 
 export async function fingerprint(fd: number) {
-  const before = signature(fd), size = fstatSync(fd).size, hash = createHash('sha256');
+  const { signature: before, size } = fileSnapshot(fd);
+  const hash = createHash('sha256');
   if (!Number.isSafeInteger(size)) throw new Error('Attachment too large');
-  const buffer = Buffer.allocUnsafe(Math.min(65536, size));
+  const buffer = Buffer.allocUnsafe(Math.min(IO_CHUNK, size));
   let pos = 0;
   while (pos < size) {
     const length = Math.min(buffer.length, size - pos);
     const { bytesRead } = await readAt(fd, buffer, 0, length, pos);
     if (!bytesRead) throw new Error('Attachment changed during read');
-    hash.update(buffer.subarray(0, bytesRead));
+    hash.update(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
     pos += bytesRead;
   }
   if (signature(fd) !== before) throw new Error('Attachment changed during hashing');
@@ -62,8 +73,8 @@ class ArchiveReader extends RandomAccessReader {
 }
 
 export async function verifyArchive(fd: number, record: ItemRecord): Promise<string> {
-  const stamp = signature(fd);
-  const zip = await fromRandomAccessReaderPromise(new ArchiveReader(fd), fstatSync(fd).size, {
+  const { signature: stamp, size } = fileSnapshot(fd);
+  const zip = await fromRandomAccessReaderPromise(new ArchiveReader(fd), size, {
     lazyEntries: true, autoClose: false, strictFileNames: true,
   });
   try {

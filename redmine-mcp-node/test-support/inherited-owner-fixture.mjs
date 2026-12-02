@@ -1,4 +1,5 @@
 import { mock } from 'node:test';
+import koffi from 'koffi';
 import assert from 'node:assert/strict';
 let directory = true, releases = 0, creating = true, failCreate = false;
 const functions = {
@@ -7,8 +8,8 @@ const functions = {
   GetFileType() { return 1; },
 };
 mock.module('koffi', {defaultExport:{
+  ...koffi,
   load() { return {func(signature) { const name = Object.keys(functions).find(n => signature.includes(n+'(')); return functions[name] ?? (() => 1); }}; },
-  struct(name) { return name; }, pointer(type) { return type; }, sizeof() { return 48; },
 }});
 mock.module(new URL('../dist/storage/windows-acl.js', import.meta.url), {namedExports:{
   ownerDescriptor() { return {descriptor:'owner-descriptor',release(){releases++;}}; },
