@@ -231,7 +231,7 @@ function explicitCommit(repo, ref) {
   return commits;
 }
 
-function explicitHashRun(repo, refs, withDiff) {
+function explicitHashRun(repo, refs) {
   const unique = [...new Set(refs)];
   const byRef = new Map();
   // Keep refs on argv: Git checks ambiguity with worktree filenames here but
@@ -244,23 +244,26 @@ function explicitHashRun(repo, refs, withDiff) {
       catch { /* Replay individual lookups to report the original Git error. */ }
     }
     // No-walk drops merges and duplicate objects. A hex-named ref can also
-    // resolve elsewhere. Use the original walk unless every input matches.
+    // resolve elsewhere; only reuse partial results for exact object IDs.
     if (rows?.length === batch.length && rows.every((row, i) => row.full_hash.startsWith(batch[i].toLowerCase()))) {
       batch.forEach((ref, i) => byRef.set(ref, [rows[i]]));
     } else {
-      for (const ref of batch) byRef.set(ref, explicitCommit(repo, ref));
+      const exact = new Map();
+      if (rows?.length && rows.length < batch.length) {
+        const ids = new Set(batch.map(ref => ref.toLowerCase()));
+        if (ids.size === batch.length && batch.every(ref => ref.length === rows[0].full_hash.length) &&
+            rows.every(row => ids.has(row.full_hash))) {
+          for (const row of rows) exact.set(row.full_hash, [row]);
+          if (exact.size !== rows.length) exact.clear();
+        }
+      }
+      for (const ref of batch) byRef.set(ref, exact.get(ref.toLowerCase()) ?? explicitCommit(repo, ref));
     }
   }
-  const duplicateDiffs = withDiff && unique.length < refs.length;
-  return refs.flatMap(ref => {
-    const commits = byRef.get(ref);
-    // Labeled commits are cloned per issue in collect. Unlabeled duplicates
-    // also need separate files so a duplicate marker cannot replace a patch.
-    return duplicateDiffs ? commits.map(c => c.issues.length ? c : structuredClone(c)) : commits;
-  });
+  return refs.flatMap(ref => byRef.get(ref));
 }
 
-function explicitCommits(repo, refs, withDiff) {
+function explicitCommits(repo, refs) {
   const commits = [];
   const hash = /^[0-9a-f]{4,64}$/i;
   for (let start = 0; start < refs.length;) {
@@ -269,7 +272,7 @@ function explicitCommits(repo, refs, withDiff) {
     if (hash.test(refs[start])) {
       while (end < refs.length && hash.test(refs[end])) end++;
     }
-    const rows = end === start + 1 ? explicitCommit(repo, refs[start]) : explicitHashRun(repo, refs.slice(start, end), withDiff);
+    const rows = end === start + 1 ? explicitCommit(repo, refs[start]) : explicitHashRun(repo, refs.slice(start, end));
     for (const row of rows) commits.push(row);
     start = end;
   }
@@ -313,7 +316,7 @@ function scopedRange(repo, range, wanted) {
 async function resolve(repo, args, wanted, limit) {
   if (args.commits) {
     const refs = csv(args.commits);
-    return { commits: explicitCommits(repo, refs, args['with-diff']), mode: 'commits', spec: refs.join(','), merges: 0 };
+    return { commits: explicitCommits(repo, refs), mode: 'commits', spec: refs.join(','), merges: 0 };
   }
   if (args.range) {
     // Capped walks can finish before most range headers are read. Git also
@@ -540,35 +543,44 @@ function issueDetail(commits) {
   const merged = new Map();
   for (const commit of commits) {
     for (const file of commit.files) {
-      if (!merged.has(file.path)) merged.set(file.path, { path: file.path, status: file.status, added: 0, deleted: 0, commits: [] });
+      if (!merged.has(file.path)) merged.set(file.path, { path: file.path, status: file.status, added: 0, deleted: 0, commits: new Set() });
       const row = merged.get(file.path);
       row.added += file.added ?? 0;
       row.deleted += file.deleted ?? 0;
-      if (!row.commits.includes(commit.hash)) row.commits.push(commit.hash);
+      row.commits.add(commit.hash);
     }
   }
-  return { commits, files: [...merged.values()].sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path))) };
+  const files = [...merged.values()].sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
+  for (const file of files) file.commits = [...file.commits];
+  return { commits, files };
 }
 
 function collect(repo, args, wanted, range, limits) {
   const groups = new Map();
   const outOfScope = new Map();
   const unlabeled = [];
+  const usedForDiff = args['with-diff'] ? new Set() : null;
+  function forOutput(commit) {
+    if (!usedForDiff) return commit;
+    // addDiffs mutates only file rows, after every output group has been assembled.
+    if (usedForDiff.has(commit)) return { ...commit, files: commit.files.map(file => ({ ...file })) };
+    usedForDiff.add(commit);
+    return commit;
+  }
   function group(issue) {
     if (!groups.has(issue)) groups.set(issue, []);
     return groups.get(issue);
   }
   for (const commit of range.commits) {
     if (!commit.issues.length) {
-      unlabeled.push(args.overview ? { full_hash: commit.full_hash, subject: commit.subject, file_count: commit.files.length } : commit);
+      unlabeled.push(args.overview ? { full_hash: commit.full_hash, subject: commit.subject, file_count: commit.files.length } : forOutput(commit));
     }
     for (const issue of commit.issues) {
       if (wanted.length && !wanted.includes(issue)) {
         if (!outOfScope.has(issue)) outOfScope.set(issue, []);
         outOfScope.get(issue).push(commit.hash);
       } else {
-        // A commit can appear in several output groups with different diff budgets.
-        group(issue).push(args['with-diff'] ? structuredClone(commit) : commit);
+        group(issue).push(forOutput(commit));
       }
     }
   }

@@ -22,7 +22,9 @@ function historyFixture(t, commits) {
     stream.push(Buffer.from(header.join('\n') + '\ndata ' + data.length + '\n'), data, Buffer.from('\n'));
     if (from) stream.push(Buffer.from('from :' + from + '\n'));
     if (merge) stream.push(Buffer.from('merge :' + merge + '\n'));
-    stream.push(Buffer.from('M 100644 inline file-' + i + '.txt\ndata 3\nok\n\n\n'));
+    const { path = 'file-' + i + '.txt', content = 'ok\n' } = commits[i];
+    const bytes = Buffer.from(content);
+    stream.push(Buffer.from('M 100644 inline ' + path + '\ndata ' + bytes.length + '\n'), bytes, Buffer.from('\n\n'));
   }
   stream.push(Buffer.from('done\n'));
   execFileSync('git', ['-C', repo, 'fast-import', '--quiet'], { input: Buffer.concat(stream) });
@@ -222,7 +224,8 @@ test('explicit merges, named revisions and ambiguous SHA spellings retain single
   const prefix = main.slice(0, 8);
   git('config', 'core.warnAmbiguousRefs', 'false');
   git('branch', prefix, base);
-  for (const refs of [[base, merge, main], ['release', 'HEAD^1', 'refs/heads/side'], [main, base, prefix],
+  for (const refs of [[base, merge, main], [git('rev-parse', 'release^{tag}'), merge, base, main],
+    ['release', 'HEAD^1', 'refs/heads/side'], [main, base, prefix],
     [base.slice(0, 10), base, main], [main, merge, 'release', base, prefix]]) {
     const expected = refs.map(ref => git('log', '--no-merges', '-1', '--format=%H', ref));
     assert.deepEqual(run(repo, ['--commits', refs.join(',')]).unlabeled.map(c => c.full_hash), expected);
@@ -267,6 +270,59 @@ test('long explicit SHA lists stay within Windows Git argument limits', t => {
   const logs = events(trace).filter(e => e.event === 'start' && e.argv.includes('log'));
   assert.ok(logs.length > 1 && logs.length < 5);
   assert.ok(logs.every(e => e.argv.join(' ').length < 16000));
+});
+
+test('one full merge ID only replays its own single-ref history walk', t => {
+  const repo = historyFixture(t, [
+    { message: 'base' }, { message: 'side', branch: 'side', from: 1 },
+    { message: 'main', from: 1 }, { message: 'merge', from: 3, merge: 2 }, { message: 'tip' },
+  ]);
+  const rev = ref => execFileSync('git', ['-C', repo, 'rev-parse', ref], { encoding: 'utf8' }).trim();
+  const refs = [rev('side'), rev('main~1'), rev('main~2'), rev('main'), rev('main~3')];
+  const trace = join(repo, '.git', 'partial-full-ids.jsonl');
+  const actual = run(repo, ['--commits', refs.join(','), '--with-diff'], trace);
+  const expected = refs.map(ref => execFileSync('git', ['-C', repo, 'log', '-1', '--no-merges', '--format=%H', ref], { encoding: 'utf8' }).trim());
+  assert.deepEqual(actual.unlabeled.map(c => c.full_hash), expected);
+  assert.match(actual.unlabeled[1].files[0].diff.patch, /\+ok/);
+  assert.equal(actual.unlabeled[2].files[0].diff.omitted, 'duplicate');
+  const reads = events(trace).filter(e => e.event === 'start' && e.argv.includes('log'));
+  assert.equal(reads.length, 2);
+  assert.deepEqual(reads.filter(e => e.argv.includes('-1')).map(e => e.argv.at(-1)), [refs[1]]);
+});
+
+test('file history aggregates recurring paths and duplicate commits without scanning old hash arrays', t => {
+  const repo = historyFixture(t, Array.from({ length: 18 }, (_, i) => ({ message: '#1234', path: 'shared.txt', content: i + '\n' })));
+  const hashes = execFileSync('git', ['-C', repo, 'log', '--format=%H'], { encoding: 'utf8' }).trim().split('\n');
+  const hook = `
+    const includes = Array.prototype.includes;
+    Array.prototype.includes = function(value, ...rest) {
+      if (this.length > 8 && typeof value === 'string' && /^[0-9a-f]{4,64}$/.test(value) && /^[0-9a-f]{4,64}$/.test(this[0])) throw Error('scanned old file hashes');
+      return includes.call(this, value, ...rest);
+    };`;
+  const refs = [...hashes, hashes[1], hashes[0]];
+  const actual = JSON.parse(execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(hook),
+    collector, '--repo', repo, '--commits', refs.join(',')], { encoding: 'utf8' }));
+  const group = actual.issues['1234'];
+  assert.equal(group.files.length, 1);
+  assert.equal(group.files[0].added, refs.length);
+  assert.deepEqual(group.files[0].commits, group.commits.slice(0, hashes.length).map(c => c.hash));
+});
+
+test('diff projections keep independent patches without deep-cloning complete commits', t => {
+  const repo = historyFixture(t, [{ message: '#1234 unique' }, { message: '#1234 #2345 shared' }, { message: 'unlabeled' }]);
+  const [plain, shared, unique] = execFileSync('git', ['-C', repo, 'log', '--format=%H'], { encoding: 'utf8' }).trim().split('\n');
+  const args = ['--repo', repo, '--commits', [unique, shared, plain, shared, plain].join(','), '--with-diff'];
+  const hook = `const clone = globalThis.structuredClone; globalThis.structuredClone = (value, ...args) => {
+    if (value?.full_hash && value?.files) throw Error('deep-cloned an entire commit');
+    return clone(value, ...args);
+  };`;
+  const actual = JSON.parse(execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(hook),
+    collector, ...args], { encoding: 'utf8' }));
+  assert.deepEqual(actual.issues['1234'].commits.map(c => c.full_hash), [unique, shared, shared]);
+  assert.match(actual.unlabeled[0].files[0].diff.patch, /\+ok/);
+  assert.equal(actual.unlabeled[1].files[0].diff.omitted, 'duplicate');
+  assert.match(actual.issues['1234'].commits[1].files[0].diff.patch, /\+ok/);
+  assert.equal(actual.issues['2345'].commits[0].files[0].diff.omitted, 'duplicate');
 });
 
 test('multi-issue history preserves individual Git grep results, order and per-issue limits', t => {
