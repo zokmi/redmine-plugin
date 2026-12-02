@@ -94,8 +94,8 @@ export function dictionary(description: string, item?: Field<unknown>): Field<Js
   };
 }
 
-export const readSite = nullable(string('站台代號；省略則查詢所有已設定的站台。可用 list_sites 取得站台清單。'));
-export const writeSite = nullable(string('要寫入的站台代號；設定多個站台時必填。可用 list_sites 取得站台清單。'));
+export const readSite = nullable(string('站台代號，省略查全部（list_sites）。'));
+export const writeSite = nullable(string('寫入站台，多站必填（list_sites）。'));
 
 type Fields = Record<string, Field<unknown>>;
 type Arguments<F extends Fields> = { [K in keyof F]: ReturnType<F[K]['read']> };

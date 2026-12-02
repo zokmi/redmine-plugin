@@ -13,13 +13,8 @@ const MAX_TOTAL_ROWS = 200;
 // These changes can affect ancestor rollups or move a child between parents.
 const hierarchyFields = new Set(['parent_issue_id', 'start_date', 'due_date', 'priority_id', 'done_ratio', 'status_id']);
 const createNextStep =
-  '若使用者已授權發布診斷或評估，且有可查證的事實，' +
-  '依後段模板（bug 用 stage=diagnose，change 用 stage=assess）撰寫，' +
-  '內容填進 add_issue_note 的 notes，不要覆寫概述。' +
-  '沒有查得到的事實就不要追加註記。' +
-  '驗收標準與待確認在取得更新授權後以 update_issue ' +
-  '補進概述對應的章節，不寫進註記。' +
-  '新需求（kind=feature）的評估結果與後續修正以 update_issue 更新概述。' +
+  '已獲授權且有查證事實才發布 bug 診斷（stage=diagnose）或 change 評估（stage=assess），用 add_issue_note。' +
+  '經授權用 update_issue 將驗收、待確認及 feature 評估與修正寫入概述。' +
   featureDataLocation + '另建子單須明確授權。';
 
 export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeoutMs?: number): void {

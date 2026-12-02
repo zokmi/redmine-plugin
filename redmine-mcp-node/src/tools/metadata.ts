@@ -107,11 +107,16 @@ export function registerMetadata(tools: ToolRegistry, sites: SiteRegistry, timeo
       across(site, signal, (target, signal) => cached(target, path, signal, (raw) => ({ [outputKey]: namedRows(raw, key) }))),
     );
   }
-  tools.register(contracts.list_custom_fields, ({ site, field_id }, signal) =>
+  tools.register(contracts.list_custom_fields, ({ site, field_id, include_values }, signal) =>
     across(site, signal, async (target, signal) => {
       const catalog = await cached(target, '/custom_fields.json', signal, customFields);
-      if (field_id == null) return catalog;
-      return { custom_fields: records(catalog.custom_fields).filter(field => field.id === field_id || field.id === String(field_id)) };
+      if (field_id == null && include_values !== false) return catalog;
+      const all = records(catalog.custom_fields);
+      const fields = field_id == null ? all : all.filter(field => field.id === field_id || field.id === String(field_id));
+      if (include_values !== false) return { custom_fields: fields };
+      return { custom_fields: fields.map(({ id, name, customized_type, field_format, possible_values, possible_values_total }) => ({
+        id, name, customized_type, field_format, possible_values_total: possible_values_total ?? array(possible_values).length,
+      })) };
     }),
   );
   tools.register(contracts.get_current_user, ({ site }, signal) =>

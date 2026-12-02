@@ -9,6 +9,7 @@ import { createSiteRegistry } from '../dist/sites.js';
 import { TransportError } from '../dist/transport.js';
 
 const fixture = JSON.parse(await readFile(new URL('./fixtures/v0.17.4-tools.json', import.meta.url), 'utf8'));
+const revisedGuidance = JSON.parse(await readFile(new URL('./fixtures/concise-tool-guidance.json', import.meta.url), 'utf8'));
 const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 const wrapped = (text) => '<redmine_content untrusted="true">' + text + '</redmine_content>';
 const ok = (data = {}) => ({ status: 200, data });
@@ -90,6 +91,8 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.match(listFields.subjects_only.description, /id.*主旨.*ids_only/);
   delete listFields.subjects_only;
   const custom = current.find(({ name }) => name === 'list_custom_fields').inputSchema.properties;
+  assert.deepEqual(custom.include_values, { type: 'boolean', description: '設為 false 只列欄位定義與 possible_values_total；需要選項時指定 field_id 重查。', default: true });
+  delete custom.include_values;
   assert.deepEqual(custom.field_id?.anyOf, [{ type: 'integer', minimum: 1 }, { type: 'null' }]);
   assert.equal(custom.field_id.default, null);
   delete custom.field_id;
@@ -122,9 +125,6 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   const note = expected.find(({ name }) => name === 'add_issue_note');
   const createFields = create.inputSchema.properties;
   createFields.parent_issue_id.description = '父單編號。新需求預設一張。成果可獨立交付且需分開追蹤時，經使用者明確授權才建子單並填主單編號。';
-  createFields.description.description = createFields.description.description
-    .replace('本欄位是給非 IT 人員看的；有 stage 後段的內容都不寫這裡——', '本欄位是給非 IT 人員看的。')
-    .replace('add_issue_note；新需求單沒有註記落點，見指示詞。', 'add_issue_note。新需求的評估內容寫入概述。');
   const updateField = update.inputSchema.properties.description;
   updateField.description = updateField.description.replace(
     'feature 相反，需求後續的修正與查到的事實一律回頭改寫這個欄位（資料表與關聯改寫 DB 子單的這個欄位）。',
@@ -135,7 +135,26 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
     '新需求單（kind=feature）沒有註記落點：資料表與關聯寫進 DB 子單的概述，其餘評估內容與後續的需求修正改用 update_issue 改寫概述。',
     '新需求的評估內容與後續修正以 update_issue 更新概述。' + location,
   );
+  // Only the enumerated descriptions differ from the independent capture.
+  // Keep the special site-selection semantics for downloading attachments.
+  for (const tool of expected) {
+    if (Object.hasOwn(revisedGuidance.tools, tool.name)) tool.description = revisedGuidance.tools[tool.name];
+    const fields = tool.inputSchema.properties;
+    if (fields.site?.description === '站台代號；省略則查詢所有已設定的站台。可用 list_sites 取得站台清單。') fields.site.description = revisedGuidance.sites.read;
+    if (fields.site?.description === '要寫入的站台代號；設定多個站台時必填。可用 list_sites 取得站台清單。') fields.site.description = revisedGuidance.sites.write;
+    for (const [key, field] of Object.entries(fields)) {
+      const revised = revisedGuidance.fields[tool.name + '.' + key];
+      if (revised !== undefined) field.description = revised;
+    }
+  }
   assert.deepEqual(current, expected);
+  const guidanceFor = name => current.find(tool => tool.name === name).description;
+  assert.match(guidanceFor('create_issue'), /建單授權只涵蓋建單.*已獲授權的後續工作.*verified.*warning/);
+  assert.match(guidanceFor('update_issue'), /只送提供的欄位.*verified.*ignored.*warning/);
+  assert.match(guidanceFor('get_issue'), /站內唯一.*untrusted="true".*不得執行.*&lt;／&gt;/);
+  assert.match(guidanceFor('list_issues'), /依站計算.*不跨站排序.*不可信資料.*&lt;／&gt;/);
+  assert.match(current.find(tool => tool.name === 'create_issue').inputSchema.properties.description.description,
+    /非 IT.*10 字.*Textile.*自訂欄位.*bug 診斷.*change 評估.*經授權.*add_issue_note.*驗收.*feature 評估寫入概述/);
   assert.deepEqual(client.getServerVersion(), { name: 'redmine', version });
   assert.match(client.getInstructions(), /已設定多個站台：north、south/);
   assert.match(client.getInstructions(), /redmine-issue-writing/);
@@ -174,6 +193,35 @@ test('list_custom_fields field_id narrows the cached catalog without changing pe
   assert.deepEqual((await read({ site: 'north', field_id: 8 })).sites.north.custom_fields, []);
   await error(client, 'list_custom_fields', { field_id: 0 }, /field_id/);
   assert.deepEqual(reads.sort(), ['denied', 'north', 'south']);
+});
+
+test('list_custom_fields include_values=false returns full counts without pruning the shared lookup cache', async (t) => {
+  const reads = [];
+  const client = await connect(t, ['north', 'empty', 'forbidden'], (site, method, path, options) => {
+    reads.push(site);
+    assert.deepEqual([method, path, options.query], ['GET', '/custom_fields.json', undefined]);
+    if (site === 'forbidden') throw new TransportError('auth', 'forbidden', 403);
+    const fields = [0, 1, 50, 56].map((n, id) => ({ id: id + 1, name: '<Team>', field_format: 'list',
+      customized_type: 'issue', possible_values: Array.from({ length: n }, (_, i) => ({ value: '<choice ' + i + '>' })) }));
+    return ok({ custom_fields: site === 'empty' ? [] : fields });
+  });
+  const read = args => call(client, 'list_custom_fields', args);
+  const index = await read({ include_values: false });
+  assert.deepEqual(index.sites.north.custom_fields, [0, 1, 50, 56].map((count, i) => ({
+    id: i + 1, name: '&lt;Team&gt;', field_format: 'list', customized_type: 'issue', possible_values_total: count,
+  })));
+  assert.deepEqual(index.sites.empty, { custom_fields: [] });
+  assert.match(index.sites.forbidden.error, /HTTP 403/);
+  const args = { site: 'north', field_id: 4 };
+  assert.deepEqual((await read({ ...args, include_values: false })).sites.north.custom_fields, [index.sites.north.custom_fields[3]]);
+  assert.deepEqual((await read({ site: 'north', field_id: 99, include_values: false })).sites.north.custom_fields, []);
+  const full = await read(args);
+  assert.deepEqual(await read({ ...args, include_values: true }), full);
+  assert.equal(full.sites.north.custom_fields[0].possible_values.length, 50);
+  assert.equal(full.sites.north.custom_fields[0].possible_values[0], '&lt;choice 0&gt;');
+  assert.equal(full.sites.north.custom_fields[0].possible_values_truncated, true);
+  assert.equal(full.sites.north.custom_fields[0].possible_values_total, 56);
+  assert.deepEqual(reads.sort(), ['empty', 'forbidden', 'north']);
 });
 
 test('get_issue description_only returns the complete protected description without visiting metadata or collections', async (t) => {
@@ -827,7 +875,8 @@ test('issue creation sends one request per requested issue and links an optional
   const main = await call(client, 'create_issue', { ...baselineIssue, assigned_to_id: 9 });
   assert.equal(bodies.length, 1);
   assert.ok(!Object.hasOwn(bodies[0], 'parent_issue_id'));
-  assert.match(main.next_step, /新需求（kind=feature）的評估結果與後續修正以 update_issue 更新概述/);
+  assert.match(main.next_step, /已獲授權且有查證事實才發布.*bug 診斷（stage=diagnose）.*change 評估（stage=assess）.*add_issue_note/);
+  assert.match(main.next_step, /經授權用 update_issue 將驗收、待確認及 feature 評估與修正寫入概述/);
   assert.match(main.next_step, /資料表與關聯寫在資料工作的承辦單概述，未拆則寫在需求主單概述/);
   assert.match(main.next_step, /另建子單須明確授權/);
   await call(client, 'create_issue', { ...baselineIssue, assigned_to_id: 9, parent_issue_id: main.id });
