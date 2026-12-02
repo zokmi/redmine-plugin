@@ -1,5 +1,5 @@
 import {
-  array, flattenRef, formatAttachment, isObject, neutralizeUntrustedMarkers, object, records, wrapUntrusted, type JsonObject,
+  array, flattenRef, formatAttachment, isObject, mapRecords, neutralizeUntrustedMarkers, object, records, wrapUntrusted, type JsonObject,
 } from './formatting.js';
 
 export function formatIssueSubjectRow(raw: JsonObject): JsonObject {
@@ -22,6 +22,18 @@ function wrapFieldValue(value: unknown): unknown {
   if (typeof value === 'string') return wrapUntrusted(value);
   if (Array.isArray(value)) return value.map((entry) => typeof entry === 'string' ? wrapUntrusted(entry) : entry);
   return value ?? null;
+}
+
+function formatCustomFields(value: unknown): JsonObject {
+  const fields: JsonObject = {};
+  for (const row of array(value)) {
+    if (!isObject(row)) continue;
+    const name = neutralizeUntrustedMarkers(String(row.name || `#${row.id ?? 'None'}`));
+    const field = { id: row.id ?? null, value: wrapFieldValue(row.value) };
+    if (name === '__proto__') Object.defineProperty(fields, name, { value: field, enumerable: true, configurable: true, writable: true });
+    else fields[name] = field;
+  }
+  return fields;
 }
 
 function preview(value: string, limit: number, prefix: number) {
@@ -170,25 +182,20 @@ export function formatIssueDetail(
       start_date: raw.start_date ?? null,
       due_date: raw.due_date ?? null,
       created_on: raw.created_on ?? null,
-      custom_fields: Object.fromEntries(records(raw.custom_fields).map((item) => [
-        neutralizeUntrustedMarkers(String(item.name || `#${item.id ?? 'None'}`)),
-        { id: item.id ?? null, value: wrapFieldValue(item.value) },
-      ])),
+      custom_fields: formatCustomFields(raw.custom_fields),
     });
   }
   Object.assign(detail, page);
-  const attachments = records(raw.attachments);
-  if (attachments.length) detail.attachments = attachments.map(formatAttachment);
-  const relations = records(raw.relations);
-  if (relations.length) {
-    detail.relations = relations.map(item => {
-      const relation: JsonObject = {};
-      for (const key of relationKeys) if (Object.hasOwn(item, key)) relation[key] = item[key];
-      return relation;
-    });
-  }
-  const children = records(raw.children);
-  if (children.length) detail.children = children.map(({ id, subject }) => ({ id: id ?? null, subject: wrapUntrusted(subject) }));
+  const attachments = mapRecords(raw.attachments, formatAttachment);
+  if (attachments.length) detail.attachments = attachments;
+  const relations = mapRecords(raw.relations, item => {
+    const relation: JsonObject = {};
+    for (const key of relationKeys) if (Object.hasOwn(item, key)) relation[key] = item[key];
+    return relation;
+  });
+  if (relations.length) detail.relations = relations;
+  const children = mapRecords(raw.children, ({ id, subject }) => ({ id: id ?? null, subject: wrapUntrusted(subject) }));
+  if (children.length) detail.children = children;
   const watchers = array(raw.watchers);
   if (watchers.length) detail.watchers = watchers.map(flattenRef);
   return detail;

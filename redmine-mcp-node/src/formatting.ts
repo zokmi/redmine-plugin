@@ -16,6 +16,18 @@ export function records(value: unknown): JsonObject[] {
   return array(value).filter(isObject);
 }
 
+
+/** Map Redmine's object rows while skipping malformed and sparse entries. */
+export function mapRecords<T>(value: unknown, project: (row: JsonObject) => T): T[] {
+  const rows = array(value);
+  // Preallocate ordinary pages without reserving the size of an enormous malformed list.
+  const output = new Array<T>(Math.min(rows.length, 1024));
+  let count = 0;
+  for (const row of rows) if (isObject(row)) output[count++] = project(row);
+  output.length = count;
+  return output;
+}
+
 export function neutralizeUntrustedMarkers(text: string): string {
   // Labels are usually short and contain no markup. On large text use the
   // native replacements, and avoid rescanning an expanded one-sided result.

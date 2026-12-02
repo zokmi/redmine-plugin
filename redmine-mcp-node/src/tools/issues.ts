@@ -1,4 +1,4 @@
-import { flattenRef, isObject, neutralizeUntrustedMarkers, object, paginated, records, wrapUntrusted, type JsonObject } from '../formatting.js';
+import { flattenRef, isObject, mapRecords, neutralizeUntrustedMarkers, object, paginated, wrapUntrusted, type JsonObject } from '../formatting.js';
 import { formatIssueDetail, formatIssueRow, formatIssueSubjectRow } from '../issue-formatting.js';
 import { formatIssueSection } from '../issue-section.js';
 import { attachUploads, issuePayload, uncheckedFields, verifyPayload, warningFor } from '../issue-writes.js';
@@ -52,8 +52,7 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     };
     const result = await fanOut(targets, async (target, signal) => {
       const raw = await requestObject(target, 'GET', '/issues.json', { signal, query });
-      const issues = records(raw.issues);
-      const rows = ids_only ? issues.map(({ id }) => ({ id: id ?? null })) : issues.map(formatRow);
+      const rows = mapRecords(raw.issues, ids_only ? ({ id }) => ({ id: id ?? null }) : formatRow);
       return paginated(raw, 'issues', rows);
     }, { signal, timeoutMs });
     return {

@@ -81,3 +81,15 @@ test('an over-budget container is not enumerated', async () => {
     async () => ({ journals: [{}, {}], marker, tail }), () => ({ journals_next_offset: 1 }));
   assert.deepEqual(page, { journals_next_offset: 1 });
 });
+
+test('projected collections retain malformed-row filtering and isolated special field names in one traversal', () => {
+  function rows(items) { return new Proxy(items, {get(target,key,receiver) {
+    if (key === 'filter') assert.fail('built a separate filtered copy');
+    return Reflect.get(target,key,receiver);
+  }}); }
+  const raw = {children:rows([null,{id:1,subject:'S'}]),relations:rows([{id:7},0]),attachments:rows([false,{id:4}]),
+    custom_fields:rows([[],{id:1,name:'__proto__',value:8},{id:2,name:'__proto__',value:9}])};
+  const result = formatIssueDetail(raw,{summary:false,journals_limit:20,journals_offset:0});
+  assert.deepEqual(result.relations,[{id:7}]);assert.equal(result.children[0].id,1);assert.equal(result.attachments[0].id,4);
+  assert.deepEqual(result.custom_fields.__proto__,{id:2,value:9});assert.equal(Object.getPrototypeOf(result.custom_fields),Object.prototype);
+});
