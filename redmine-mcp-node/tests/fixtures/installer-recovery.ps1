@@ -1,7 +1,7 @@
 ﻿param([string]$Installer)
 $ErrorActionPreference = 'Stop'
 . (& (Join-Path $PSScriptRoot 'installer-functions.ps1') $Installer @(
-    'Get-ProcessEnvironmentEntry','Restore-ProcessEnvironmentVariable','Get-ServiceEnvironmentNames',
+    'Get-ProcessEnvironmentEntry','Restore-ProcessEnvironmentVariable','Get-ServiceEnvironment',
     'Protect-ServiceEnvironment','Enter-ServiceEnvironment','Exit-ServiceEnvironment',
     'Context-Fingerprint','Assert-DoctorContext','Invoke-ServiceDoctor'
 ))
@@ -57,3 +57,63 @@ try { Invoke-ServiceDoctor $item } catch { $failure = $_.Exception.Message }
 if ($failure -ne 'ENVIRONMENT_CHANGED' -or $script:starts -ne 1) { throw 'Doctor bypassed user token guard' }
 Remove-Item $script:configPath
 Write-Output 'PASS: doctor cross-shell recovery, config guard, token guard, environment cleanup'
+
+# A bulk snapshot or v2 fingerprint must not scan the process environment again for each key.
+$lookup = (Get-Command Get-ProcessEnvironmentEntry).ScriptBlock
+$script:singleReads = 0
+function Get-ProcessEnvironmentEntry([string]$name) { $script:singleReads++; & $lookup $name }
+$snap = Protect-ServiceEnvironment
+$previous = Enter-ServiceEnvironment $snap
+try { $null = Context-Fingerprint $item.contextSalt $item $true }
+finally { Exit-ServiceEnvironment $previous }
+if ($script:singleReads -ne 0) { throw "Bulk environment checks repeated $script:singleReads single-entry reads." }
+
+# An unrelated environment variable named Keys must not hide the dictionary's key collection.
+$priorKeys = Get-ProcessEnvironmentEntry 'Keys'
+try {
+    $env:Keys = 'unrelated'
+    $before = Context-Fingerprint $item.contextSalt $item $true
+    $env:REDMINE_TEST_SECRET += '-changed'
+    if ((Context-Fingerprint $item.contextSalt $item $true) -ceq $before) { throw 'Lost fingerprint inputs with an environment variable named Keys.' }
+} finally { Restore-ProcessEnvironmentVariable 'Keys' $priorKeys }
+
+# Keep existing manifest fingerprints byte-compatible with the original Env: provider.
+function Get-ProviderReferenceFingerprint([int]$version, [bool]$identityOnly, [bool]$legacyCombined) {
+    $values = [ordered]@{ token=$token; node=$node }
+    $entries = @(Get-ChildItem Env:)
+    $names = @($entries | Where-Object {
+        ($_.Name -like 'REDMINE_*' -and $_.Name -ne $tokenName) -or
+        $_.Name -in @('APPDATA','LOCALAPPDATA','USERPROFILE','HOME','HOMEDRIVE','HOMEPATH','XDG_CONFIG_HOME') -or
+        (-not $legacyCombined -and $_.Name -in @('PYTHONPATH','PYTHONHOME','NODE_OPTIONS','NODE_PATH','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','SSL_CERT_DIR','REQUESTS_CA_BUNDLE','CURL_CA_BUNDLE','HTTPS_PROXY','HTTP_PROXY','ALL_PROXY','NO_PROXY'))
+    } | ForEach-Object Name | Sort-Object -Unique)
+    foreach ($name in $names) {
+        $values[$name] = if ($version -eq 2) { [string]($entries | Where-Object Name -eq $name | Select-Object -First 1).Value }
+                         else { [Environment]::GetEnvironmentVariable($name, 'Process') }
+    }
+    $values['configPath'] = $script:configPath
+    if (-not $identityOnly) { $values['configBytes'] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($script:configPath)) }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($item.contextSalt + ($values | ConvertTo-Json -Compress)))).Replace('-','').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+$aliases = @('REDMINE_TEST_' + [char]0xe9; 'REDMINE_TEST_e' + [char]0x301; 'REDMINE_TEST_ASCII'; 'REDMINE_TEST_AS' + [char]0xad + 'CII')
+try {
+    Set-Content -LiteralPath $script:configPath -Value 'fixture bytes'
+    foreach ($reverse in $false,$true) {
+        if ($reverse) { [Array]::Reverse($aliases) }
+        for ($n=0; $n -lt $aliases.Length; $n++) { [Environment]::SetEnvironmentVariable($aliases[$n], "fixture-$n", 'Process') }
+        foreach ($version in 1,2) {
+            $item.contextVersion = $version
+            foreach ($identity in $true,$false) {
+                foreach ($legacy in $true,$false) {
+                    $expected = Get-ProviderReferenceFingerprint $version $identity $legacy
+                    if ((Context-Fingerprint $item.contextSalt $item $identity $legacy) -cne $expected) { throw "Unicode environment changed legacy fingerprint: reverse=$reverse version=$version identity=$identity legacy=$legacy" }
+                }
+            }
+        }
+        foreach ($name in $aliases) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
+    }
+} finally {
+    foreach ($name in $aliases) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $script:configPath -ErrorAction SilentlyContinue
+}

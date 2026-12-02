@@ -1,7 +1,7 @@
 ﻿param([string]$Installer, [ValidateSet('write','read','exchange')][string]$Mode, [string]$SnapshotPath, [string]$ReplyPath)
 $ErrorActionPreference = 'Stop'
 . (& (Join-Path $PSScriptRoot 'installer-functions.ps1') $Installer @(
-    'Get-ProcessEnvironmentEntry','Restore-ProcessEnvironmentVariable','Get-ServiceEnvironmentNames',
+    'Get-ProcessEnvironmentEntry','Restore-ProcessEnvironmentVariable','Get-ServiceEnvironment',
     'Protect-ServiceEnvironment','Enter-ServiceEnvironment','Exit-ServiceEnvironment','Context-Fingerprint'
 ))
 function Resolve-ServiceConfig { return 'C:\fixture-config.toml' }

@@ -61,8 +61,11 @@ if (-not $token) {
 }
 if ($token -cnotmatch '\A[A-Za-z0-9_-]{32,}\z') { throw "$tokenName must contain at least 32 URL-safe characters." }
 function Get-ProcessEnvironmentEntry([string]$name) {
-    # Enumerate entries because Windows PowerShell's .NET getter can return null for an inherited empty value.
-    Get-ChildItem Env: | Where-Object Name -eq $name | Select-Object -First 1
+    # The provider preserves an inherited empty value even on Windows PowerShell 5.1.
+    if ([Environment]::GetEnvironmentVariables('Process').psbase.Keys -match '[^\x20-\x7e]') {
+        return Get-ChildItem Env: | Where-Object Name -eq $name | Select-Object -First 1
+    }
+    Get-Item -LiteralPath "Env:$name" -ErrorAction Ignore
 }
 function Restore-ProcessEnvironmentVariable([string]$name, $previous) {
     if ($null -eq $previous) {
@@ -85,8 +88,11 @@ public static extern bool SetEnvironmentVariableW(string name, string value);
 }
 function Get-ServicePaths {
     $paths = @{}
-    foreach ($entry in Get-ChildItem Env:) {
-        if ($entry.Name -in @('REDMINE_CONFIG','REDMINE_MCP_STORAGE_ROOT') -and $entry.Value) { $paths[$entry.Name] = $entry.Value }
+    $entries = if ([Environment]::GetEnvironmentVariables('Process').psbase.Keys -match '[^\x20-\x7e]') {
+        Get-ChildItem Env: | Where-Object { $_.Name -in @('REDMINE_CONFIG','REDMINE_MCP_STORAGE_ROOT') }
+    } else { Get-Item -LiteralPath 'Env:REDMINE_CONFIG','Env:REDMINE_MCP_STORAGE_ROOT' -ErrorAction Ignore }
+    foreach ($entry in $entries) {
+        if ($entry.Value) { $paths[$entry.Name] = $entry.Value }
     }
     return $paths
 }
@@ -125,17 +131,35 @@ function Resolve-ServiceConfig($item, [bool]$legacyCombined = $false) {
     }
     return [IO.Path]::GetFullPath($config)
 }
-function Get-ServiceEnvironmentNames {
-    @(Get-ChildItem Env: | Where-Object {
-        ($_.Name -like 'REDMINE_*' -and $_.Name -ne $tokenName) -or
-        $_.Name -in @('APPDATA','LOCALAPPDATA','USERPROFILE','HOME','HOMEDRIVE','HOMEPATH','XDG_CONFIG_HOME','PYTHONPATH','PYTHONHOME','NODE_OPTIONS','NODE_PATH','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','SSL_CERT_DIR','REQUESTS_CA_BUNDLE','CURL_CA_BUNDLE','HTTPS_PROXY','HTTP_PROXY','ALL_PROXY','NO_PROXY')
-    } | ForEach-Object Name) | Sort-Object -Unique
+function Get-ServiceEnvironment([bool]$legacyCombined = $false, [bool]$forceProvider = $false) {
+    $environment = [Environment]::GetEnvironmentVariables('Process')
+    $keys = $environment.psbase.Keys
+    $provider = $null
+    # Env: and the native dictionary need not enumerate culture-equivalent names
+    # in the same order. Preserve the old spelling and first match, including
+    # Unicode names that compare equal to printable ASCII names.
+    if ($forceProvider -or $keys -match '[^\x20-\x7e]') {
+        $provider = @(Get-ChildItem Env:)
+        $keys = $provider | ForEach-Object Name
+    }
+    $names = @(foreach ($name in $keys) {
+        if (($name -like 'REDMINE_*' -and $name -ne $tokenName) -or
+            $name -in @('APPDATA','LOCALAPPDATA','USERPROFILE','HOME','HOMEDRIVE','HOMEPATH','XDG_CONFIG_HOME') -or
+            (-not $legacyCombined -and $name -in @('PYTHONPATH','PYTHONHOME','NODE_OPTIONS','NODE_PATH','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','SSL_CERT_DIR','REQUESTS_CA_BUNDLE','CURL_CA_BUNDLE','HTTPS_PROXY','HTTP_PROXY','ALL_PROXY','NO_PROXY'))) { $name }
+    }) | Sort-Object -Unique
+    $selected = [ordered]@{}
+    foreach ($name in $names) {
+        $selected[$name] = if ($null -ne $provider) { ($provider | Where-Object Name -eq $name | Select-Object -First 1).Value }
+                           else { $environment[$name] }
+    }
+    return [pscustomobject]@{ Selected=$selected; Provider=$provider }
 }
 function Protect-ServiceEnvironment {
     # Agents launched from PowerShell 7 can pass its module path to Windows PowerShell 5.1.
     Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
     $values = @{}
-    foreach ($name in Get-ServiceEnvironmentNames) { $values[$name] = [string](Get-ProcessEnvironmentEntry $name).Value }
+    $environment = (Get-ServiceEnvironment).Selected
+    foreach ($name in $environment.psbase.Keys) { $values[$name] = [string]$environment[$name] }
     # Windows ConvertFrom-SecureString uses current-user DPAPI, never plaintext secrets.
     ConvertFrom-SecureString (ConvertTo-SecureString ($values | ConvertTo-Json -Compress) -AsPlainText -Force)
 }
@@ -145,10 +169,15 @@ function Enter-ServiceEnvironment([string]$encrypted) {
     $credential = [pscredential]::new('snapshot', $secure)
     $values = $credential.GetNetworkCredential().Password | ConvertFrom-Json
     $previous = @{}
-    $names = @(@(Get-ServiceEnvironmentNames) + @($values.PSObject.Properties.Name) | Sort-Object -Unique)
+    $savedNames = @($values.PSObject.Properties.Name)
+    $snapshot = Get-ServiceEnvironment $false ([bool]($savedNames -match '[^\x20-\x7e]'))
+    $environment = $snapshot.Selected
+    $names = @(@($environment.psbase.Keys) + $savedNames | Sort-Object -Unique)
     foreach ($name in $names) {
         if ($name -eq $tokenName -or ($name -notlike 'REDMINE_*' -and $name -notin @('APPDATA','LOCALAPPDATA','USERPROFILE','HOME','HOMEDRIVE','HOMEPATH','XDG_CONFIG_HOME','PYTHONPATH','PYTHONHOME','NODE_OPTIONS','NODE_PATH','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','SSL_CERT_DIR','REQUESTS_CA_BUNDLE','CURL_CA_BUNDLE','HTTPS_PROXY','HTTP_PROXY','ALL_PROXY','NO_PROXY'))) { throw 'Invalid service environment snapshot.' }
-        $previous[$name] = Get-ProcessEnvironmentEntry $name
+        $previous[$name] = if ($null -ne $snapshot.Provider) { $snapshot.Provider | Where-Object Name -eq $name | Select-Object -First 1 }
+                           elseif ($environment.Contains($name)) { [pscustomobject]@{Value=$environment[$name]} }
+                           else { $null }
     }
     try {
         foreach ($name in $names) {
@@ -164,9 +193,9 @@ function Exit-ServiceEnvironment($previous) {
 }
 function Context-Fingerprint([string]$salt, $item, [bool]$identityOnly = $false, [bool]$legacyCombined = $false) {
     $values = [ordered]@{ token = $token; node = $node }
-    $names = @(Get-ChildItem Env: | Where-Object { ($_.Name -like 'REDMINE_*' -and $_.Name -ne $tokenName) -or $_.Name -in @('APPDATA','LOCALAPPDATA','USERPROFILE','HOME','HOMEDRIVE','HOMEPATH','XDG_CONFIG_HOME') -or (-not $legacyCombined -and $_.Name -in @('PYTHONPATH','PYTHONHOME','NODE_OPTIONS','NODE_PATH','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','SSL_CERT_DIR','REQUESTS_CA_BUNDLE','CURL_CA_BUNDLE','HTTPS_PROXY','HTTP_PROXY','ALL_PROXY','NO_PROXY')) } | ForEach-Object { $_.Name }) | Sort-Object -Unique
-    foreach ($name in $names) {
-        $values[$name] = if ($item.contextVersion -eq 2) { [string](Get-ProcessEnvironmentEntry $name).Value } else { [Environment]::GetEnvironmentVariable($name, 'Process') }
+    $environment = (Get-ServiceEnvironment $legacyCombined).Selected
+    foreach ($name in $environment.psbase.Keys) {
+        $values[$name] = if ($item.contextVersion -eq 2) { [string]$environment[$name] } else { [Environment]::GetEnvironmentVariable($name, 'Process') }
     }
     $config = Resolve-ServiceConfig $item $legacyCombined
     $values['configPath'] = $config
@@ -177,7 +206,7 @@ function Context-Fingerprint([string]$salt, $item, [bool]$identityOnly = $false,
 function Get-PortListeners([int]$port) {
     $lines = @(& (Join-Path $env:SystemRoot 'System32/netstat.exe') -ano)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot verify service port ownership.' }
-    return $lines | Where-Object { $_ -match ('^\s*TCP\s+\S+:' + $port + '\s+\S+\s+LISTENING\s+\d+\s*$') }
+    return $lines -match ('^\s*TCP\s+\S+:' + $port + '\s+\S+\s+LISTENING\s+\d+\s*$')
 }
 function Listener-Owned([int]$port, [int]$pidValue, $listeners = @(Get-PortListeners $port)) {
     $loopback = @($listeners | Where-Object { $_ -match ('^\s*TCP\s+127\.0\.0\.1:' + $port + '\s') })
