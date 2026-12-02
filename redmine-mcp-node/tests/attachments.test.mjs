@@ -206,3 +206,56 @@ test('cancel during staging skips transport and discards', async () => {
   await assert.rejects(handlers.get('download_attachment')({ attachment_id: 2, site: null }, controller.signal));
   assert.equal(discarded, 1); assert.equal(downloads, 0);
 });
+
+test('loading attachment tools leaves the file-upload MIME database on demand', async () => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  // Isolate from earlier file uploads in this test process by importing a fresh module.
+  const path = require.resolve('mime-types');
+  const previous = require.cache[path];
+  delete require.cache[path];
+  try {
+    await import('../dist/tools/attachments.js?attachment-cold-start');
+    assert.ok(!require.cache[path], 'loaded MIME tables before a file upload');
+  } finally {
+    if (previous) require.cache[path] = previous;
+  }
+});
+
+test('a named attachment lookup handles mixed rows with one output pass', async () => {
+  const files = Array.from({ length: 512 }, (_, i) => i % 8 ? { filename: 'other' } : null);
+  files[1] = { filename: 'hit', id: 4 }; files[2] = { filename: 'hit', id: 2 };
+  const handlers = await directHandlers({ json: async () => ({ data: { issue: { attachments: files } } }) });
+  // Reading Redmine's array must not require an intermediate array of all valid rows.
+  Object.defineProperty(files, 'filter', { value() { throw new Error('copied all metadata'); } });
+  const result = await handlers.get('list_attachments')({ issue_id: 1, filename: 'hit' }, new AbortController().signal);
+  assert.deepEqual(result.sites.one.attachments.map(x => x.id), [4, 2]);
+  assert.equal(result.sites.one.total_attachments, 448);
+});
+
+test('upload uses the last component across slash styles and preserves image suffix selection', async () => {
+  const handlers = await directHandlers({ upload: async (name) => {
+    assert.equal(name, 'screen.png'); return { data: { upload: { token: 'ok' } } };
+  } });
+  const result = await handlers.get('upload_attachment')({ content_base64: 'iVBORw0KGgo=', filename: 'a\\b/c\\...scr<een.jpg..' }, new AbortController().signal);
+  assert.equal(result.filename, 'screen.png');
+});
+
+
+test('partial download errors preserve numeric site order and special names as own JSON keys', async () => {
+  const { TransportError } = await import('../dist/transport.js');
+  const { Writable } = await import('node:stream');
+  const handlers = await directHandlers({
+    names: ['one', '11', '2', '__proto__'],
+    json: async name => {
+      if (name !== 'one') throw new TransportError('network', 'offline');
+      return { data: { attachment: { filename: 'file', content_url: 'https://one.invalid/f' } } };
+    },
+    download: async () => 0,
+    store: { async stageDownload() { return { writer: new Writable({ write(_c, _e, done) { done(); } }) }; },
+      async publish() { return 'file'; } },
+  });
+  const result = await handlers.get('download_attachment')({ attachment_id: 1 }, new AbortController().signal);
+  assert.deepEqual(Object.keys(result.site_errors), ['2', '11', '__proto__']);
+  assert.equal(result.site_errors.__proto__, 'offline');
+});

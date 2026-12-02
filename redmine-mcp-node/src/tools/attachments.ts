@@ -2,15 +2,15 @@ import { basename, extname } from 'node:path';
 import { createRequire } from 'node:module';
 import { finished } from 'node:stream/promises';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-const lookupMime = (createRequire(import.meta.url)('mime-types') as { lookup(name: string): string | false }).lookup;
-import { formatAttachment, isObject, object, records, neutralizeUntrustedMarkers } from '../formatting.js';
+import { array, formatAttachment, isObject, object, neutralizeUntrustedMarkers } from '../formatting.js';
 import { fanOut, requestObject, type SiteRegistry } from '../sites.js';
 import { ToolError, type ToolRegistry } from '../tool-registry.js';
 import { attachmentContracts } from './attachment-contracts.js';
 import type { AttachmentStore } from '../storage/store.js';
 
 function filename(value: string): string {
-  const name = value.replaceAll('\\', '/').split('/').pop()!.replace(/[\x00-\x1f\x7f<>:"|?*]/g, '').trim().replace(/^\.+|\.+$/g, '');
+  const lastSeparator = Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'));
+  const name = value.slice(lastSeparator + 1).replace(/[\x00-\x1f\x7f<>:"|?*]/g, '').trim().replace(/^\.+|\.+$/g, '');
   return name || 'attachment';
 }
 const IMAGE_CHUNK = 64 * 1024;
@@ -39,7 +39,16 @@ async function image(payload: string, max: number, signal: AbortSignal): Promise
   const cap = Math.ceil(max / 3) * 4 + 4;
   for (let offset = pos; offset < payload.length; offset += IMAGE_CHUNK) {
     if (offset > pos) await nextTurn(undefined, { signal });
-    const clean = payload.slice(offset, offset + IMAGE_CHUNK).replace(whitespace, '');
+    const block = payload.slice(offset, offset + IMAGE_CHUNK);
+    // Ordinary base64 needs only one validation pass per block. The general
+    // path below also preserves which error wins when invalid input exceeds the cap.
+    if (!padding && block.length <= cap - count && /^[A-Za-z0-9+/]+={0,2}$/.test(block)) {
+      count += block.length;
+      padding = block.endsWith('==') ? 2 : block.endsWith('=') ? 1 : 0;
+      chunks.push(block);
+      continue;
+    }
+    const clean = block.replace(whitespace, '');
     if (!clean) continue;
     // Match the single-character parser's error order even at the size boundary.
     const allowed = clean.slice(0, cap - count);
@@ -71,25 +80,36 @@ async function image(payload: string, max: number, signal: AbortSignal): Promise
   if (data.subarray(0, 4).toString() === 'RIFF' && data.subarray(8, 12).toString() === 'WEBP') return [data, 'image/webp', '.webp'];
   throw new ToolError('content_base64 只接受 PNG／JPEG／GIF／WebP 圖片');
 }
+let lookupMime: ((name: string) => string | false) | undefined;
 function mime(name: string): string {
+  lookupMime ??= (createRequire(import.meta.url)('mime-types') as { lookup(name: string): string | false }).lookup;
   return lookupMime(name) || 'application/octet-stream';
 }
 export function registerAttachments(tools: ToolRegistry, sites: SiteRegistry, store: AttachmentStore, timeoutMs?: number): void {
   tools.register(attachmentContracts.list_attachments, async ({ issue_id, site, filename }, signal) => {
     const result = await fanOut(sites.resolve(site), async (target, signal) => {
       const raw = await requestObject(target, 'GET', `/issues/${issue_id}.json`, { signal, query: { include: 'attachments' } });
-      const rows = records(object(raw.issue).attachments);
-      const selected = filename == null ? rows : rows.filter(row => row.filename === filename);
-      return { ...(filename != null && { total_attachments: rows.length }), attachments: selected.map(formatAttachment) };
+      const attachments = [];
+      let total = 0;
+      for (const row of array(object(raw.issue).attachments)) {
+        if (!isObject(row)) continue;
+        total++;
+        if (filename == null || row.filename === filename) attachments.push(formatAttachment(row));
+      }
+      return { ...(filename != null && { total_attachments: total }), attachments };
     }, { signal, timeoutMs, noneOnNotFound: true });
     return { issue_id, found_in: result.foundIn, sites: result.payload };
   });
   tools.register(attachmentContracts.download_attachment, async ({ attachment_id, site }, signal) => {
     const targets = sites.resolve(site);
     const result = await fanOut(targets, async (target, signal) => object((await requestObject(target, 'GET', `/attachments/${attachment_id}.json`, { signal })).attachment), { signal, timeoutMs, noneOnNotFound: true });
-    const errors = Object.fromEntries(Object.entries(result.payload).filter(([, value]) => isObject(value) && typeof value.error === 'string').map(([key, value]) => [key, (value as { error: string }).error]));
-    if (!result.foundIn.length) throw new ToolError(Object.keys(errors).length ? `查詢附件 ${attachment_id} 時沒有任何站台命中，且部分站台查詢失敗（${Object.entries(errors).map(([name, reason]) => `${neutralizeUntrustedMarkers(name)}：${reason}`).join('；')}）` : `在所有已設定的站台都找不到附件 ${attachment_id}`);
     if (result.foundIn.length > 1) throw new ToolError(`附件 ${attachment_id} 在多個站台都存在（${result.foundIn.join('、')}），請明寫 site 指定要下載哪一個`);
+    let errors: [string, string][] | undefined;
+    for (const name of Object.keys(result.payload)) {
+      const value = result.payload[name];
+      if (isObject(value) && typeof value.error === 'string') (errors ??= []).push([name, value.error]);
+    }
+    if (!result.foundIn.length) throw new ToolError(errors ? `查詢附件 ${attachment_id} 時沒有任何站台命中，且部分站台查詢失敗（${errors.map(([name, reason]) => `${neutralizeUntrustedMarkers(name)}：${reason}`).join('；')}）` : `在所有已設定的站台都找不到附件 ${attachment_id}`);
     const name = result.foundIn[0]; const target = targets.get(name)!; const meta = object(result.payload[name]);
     if (typeof meta.content_url !== 'string') throw new ToolError('Redmine 未提供該附件的下載網址');
     let source: URL;
@@ -106,7 +126,7 @@ export function registerAttachments(tools: ToolRegistry, sites: SiteRegistry, st
       await completion;
       signal.throwIfAborted();
       const path = await store.publish(staged);
-      return { site: name, attachment_id, filename: neutralizeUntrustedMarkers(basename(path)), path, bytes, ...(Object.keys(errors).length ? { site_errors: errors } : {}) };
+      return { site: name, attachment_id, filename: neutralizeUntrustedMarkers(basename(path)), path, bytes, ...(errors && { site_errors: Object.fromEntries(errors) }) };
     } catch (error) { await store.discard(staged); throw error; }
   });
   tools.register(attachmentContracts.upload_attachment, async ({ file_path, content_base64, site, filename: requested }, signal) => {
