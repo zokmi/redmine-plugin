@@ -98,6 +98,69 @@ test('unmapped path ordering preserves UTF-8 ties without encoding paths for eve
   }
 });
 
+test('route discovery joins candidate names and resolves only components used by routes', t => {
+  const repo = workspace(t);
+  for (let i = 0; i < 25; i++) write(repo, 'app/asset-' + i + '.png');
+  write(repo, 'app/routes.ts', [
+    "import { UnusedComponent } from './unused/page';",
+    "import { OneComponent, TwoComponent } from './used/page';",
+    "const routes=[{path:'a',component:OneComponent},{path:'b',component:TwoComponent}];",
+  ].join('\n'));
+  const hook = `
+    import path from 'node:path'; import {syncBuiltinESMExports} from 'node:module';
+    const join = path.join, dirname = path.dirname; let used = 0;
+    path.join = (...parts) => {
+      if (/^asset-/.test(parts.at(-1))) throw Error('joined a non-route file');
+      return join(...parts);
+    };
+    path.dirname = value => {
+      if (value === './unused/page' || (value === './used/page' && ++used > 1)) throw Error('resolved a redundant component import');
+      return dirname(value);
+    }; syncBuiltinESMExports();`;
+  const result = runWithHook('map_features', hook, ['--repo', repo, '--list-all']);
+  assert.deepEqual(result.index, { 'app/used': ['/a', '/b'] });
+});
+
+test('route group sorting encodes each Unicode key at most once', t => {
+  const repo = workspace(t);
+  const dirs = ['𐀀', '\ue001', '文件', ...Array.from({ length: 20 }, (_, i) => 'page-' + ((13 * i) % 21))];
+  write(repo, 'app/routes.ts', dirs.map((dir, i) =>
+    "import { Page" + i + "Component } from './" + dir + "/index'; const r" + i + "={path:'page',component:Page" + i + "Component};").join('\n'));
+  const hook = `const from = Buffer.from, seen = new Set();
+    Buffer.from = function(value, ...rest) {
+      if (typeof value === 'string' && (value === 'app' || value.startsWith('app/'))) {
+        if (seen.has(value)) throw Error('re-encoded the same route sort key'); seen.add(value);
+      }
+      return from.call(this, value, ...rest);
+    };`;
+  const routes = runWithHook('map_features', hook, ['--repo', repo, '--files', ...dirs.map(d => 'app/' + d + '/test.ts')]).routes;
+  assert.deepEqual(routes.map(g => g.dir), dirs.map(d => 'app/' + d).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))));
+});
+
+test('body-only matches skip path parsing and release serialization visits file arrays once', t => {
+  const repo = workspace(t);
+  execFileSync('git', ['init', '-qb', 'main', repo]);
+  const stream = [];
+  for (const [i, [subject, file]] of [['#123 feature', 'included.sql'], ['other\n\n#123', 'excluded.sql']].entries()) {
+    stream.push('commit refs/heads/main\ncommitter Test <test@example.invalid> ' + (1600000000 + i) + ' +0000\ndata ' +
+      Buffer.byteLength(subject) + '\n' + subject + '\nM 100644 inline ' + file + '\ndata 2\nx\n\n');
+  }
+  execFileSync('git', ['-C', repo, 'fast-import', '--quiet'], { input: stream.join('') + '\ndone\n' });
+  const hook = `
+    const split = String.prototype.split, stringify = JSON.stringify;
+    String.prototype.split = function(sep, ...args) {
+      if (sep === '\\t' && this.includes('excluded.sql')) throw Error('parsed an excluded file');
+      return split.call(this, sep, ...args);
+    };
+    JSON.stringify = function(value, replacer, indent) {
+      if (value?.issue_count && typeof replacer === 'function') throw Error('traversed the release with a per-field replacer');
+      return stringify(value, replacer, indent);
+    };`;
+  const result = runWithHook('collect_changes', hook, ['--repo', repo, '--range', 'HEAD', '--issues', '123', '--pretty']);
+  assert.deepEqual(result.issues[0].sql, ['A included.sql']);
+  assert.equal(result.issues[0].commits.length, 1);
+});
+
 test('Git range and history preserve grouping, status, renamed destinations and merge exclusion', (t) => {
   const repo = workspace(t);
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();

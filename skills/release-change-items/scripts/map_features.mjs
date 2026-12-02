@@ -8,7 +8,6 @@ const skip = new Set(['node_modules', 'dist', '.git', 'bin', 'obj', '.angular'])
 const routingFile = /(routing\.module\.ts|(^|[/\\])routes\.ts)$/i;
 const normalize = path => path.replaceAll('\\', '/').replace(/^[./]+/, '');
 // UTF-8 byte order gives the same Unicode code point ordering as Python's sorted().
-const compare = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
 
 function sortPaths(paths) {
   // UTF-16 and UTF-8 order agree throughout the BMP except for surrogate units.
@@ -23,10 +22,9 @@ function* routingFiles(directory) {
   try { entries = readdirSync(directory, { withFileTypes: true }); } catch { return; }
   const children = [];
   for (const entry of entries) {
-    const full = join(directory, entry.name);
     if (entry.isDirectory()) {
-      if (!skip.has(entry.name)) children.push(full);
-    } else if (routingFile.test(full)) yield full;
+      if (!skip.has(entry.name)) children.push(join(directory, entry.name));
+    } else if (routingFile.test(entry.name)) yield join(directory, entry.name);
   }
   for (const child of children) yield* routingFiles(child);
 }
@@ -36,15 +34,22 @@ function buildIndex(repo) {
   for (const file of routingFiles(repo)) {
     let text;
     try { text = readFileSync(file, 'utf8'); } catch { continue; }
-    const directoryOf = spec => normalize(relative(repo, join(dirname(file), dirname(spec))));
+    const base = dirname(file);
+    const resolved = new Map();
+    function directoryOf(spec) {
+      if (!resolved.has(spec)) resolved.set(spec, normalize(relative(repo, join(base, dirname(spec)))));
+      return resolved.get(spec);
+    }
     const components = new Map();
     for (const [, names, spec] of text.matchAll(/import\s*\{([^}]+)\}\s*from\s*['"](\.[^'"]+)['"]/g)) {
       for (const name of names.split(',').map(s => s.trim())) {
-        if (name.endsWith('Component')) components.set(name, directoryOf(spec));
+        if (name.endsWith('Component')) components.set(name, spec);
       }
     }
     for (const [, route, component] of text.matchAll(/path\s*:\s*['"]([^'"]*)['"]\s*,\s*component\s*:\s*([\p{L}\p{N}_]+)/gu)) {
-      const dir = components.get(component);
+      const spec = components.get(component);
+      if (!spec) continue;
+      const dir = directoryOf(spec);
       if (!dir) continue;
       if (!byDir.has(dir)) byDir.set(dir, new Set());
       byDir.get(dir).add(route || '(預設頁)');
@@ -96,8 +101,21 @@ function mapFiles(index, paths, compact) {
     if (!groups.has(probe)) groups.set(probe, { app: path.split('/')[0], dir: probe, routes: index.get(probe), [filesKey]: [] });
     groups.get(probe)[filesKey].push(compact ? path.slice(probe.length + 1) : path);
   }
+  const routes = [...groups.values()];
+  // Both fields participate in the ordering. Memoize non-BMP sort keys once
+  // per string, including app names shared by many groups.
+  const wide = routes.some(group => /[\ud800-\udfff]/.test(group.app) || /[\ud800-\udfff]/.test(group.dir));
+  const keys = new Map();
+  function key(value) {
+    if (!keys.has(value)) keys.set(value, Buffer.from(value));
+    return keys.get(value);
+  }
+  function compare(a, b) {
+    if (a === b) return 0;
+    return wide ? Buffer.compare(key(a), key(b)) : a < b ? -1 : 1;
+  }
   return {
-    routes: [...groups.values()].sort((a, b) => compare(a.app, b.app) || compare(a.dir, b.dir)),
+    routes: routes.sort((a, b) => compare(a.app, b.app) || compare(a.dir, b.dir)),
     unmapped: sortPaths([...missing]),
   };
 }

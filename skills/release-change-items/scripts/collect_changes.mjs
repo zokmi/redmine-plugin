@@ -13,7 +13,7 @@ const rules = [
 const numericOrder = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 
 // Read one commit at a time, so a large diff cannot hit a child-process output buffer limit.
-async function readLog(repo, range, ids, consume, { ranks, tentative = false } = {}) {
+async function readLog(repo, range, ids, selectIssues, consume, { ranks, tentative = false } = {}) {
   const format = '--pretty=format:\x02%H\x01%s\x01%an\x01%ad' + (ranks ? '%x00%B%x00' : '');
   const args = ['log', '--no-merges', '--name-status', '--date=short', format];
   for (const id of ids) if (id) args.push('--grep', '#' + id);
@@ -48,13 +48,13 @@ async function readLog(repo, range, ids, consume, { ranks, tentative = false } =
       if (commit) consume(commit);
       const start = ranks ? line.indexOf('\0') : line.length;
       const [sha, subject, , date] = line.slice(1, start).split('\x01');
-      commit = date === undefined ? undefined : { sha: sha.slice(0, 8), subject, date, files: [] };
+      commit = date === undefined ? undefined : { sha: sha.slice(0, 8), subject, date, issues: selectIssues(subject), files: [] };
       if (ranks) {
         if (start < 0 || !commit) { retry = true; return; }
         commit.rank = Infinity;
         readMessage(line.slice(start + 1));
       }
-    } else if (commit) {
+    } else if (commit?.issues.length) {
       const columns = line.trim().split('\t');
       if (columns.length >= 2) commit.files.push([columns[0], columns.at(-1)]);
     }
@@ -83,14 +83,14 @@ async function readLog(repo, range, ids, consume, { ranks, tentative = false } =
   return true;
 }
 
-async function readRankedHistory(repo, ids, groups, add) {
+async function readRankedHistory(repo, ids, groups, selectIssues, add) {
   // Git returns matching commits in history order. The original queries visit
   // each ID in lexical order, including hits in the body or a longer number.
   const ranks = new Map(ids.map((id, index) => [id, index]));
   const buckets = ids.map(() => new Map());
   const seen = new Set();
   let collision = false;
-  const ok = await readLog(repo, null, ids, commit => {
+  const ok = await readLog(repo, null, ids, selectIssues, commit => {
     if (seen.has(commit.sha)) collision = true;
     seen.add(commit.sha);
     add(commit, buckets[commit.rank]);
@@ -123,11 +123,14 @@ async function main() {
   if (!opts.range && !wanted.size) throw new Error('請至少提供 --range 或 --issues 其中之一。');
 
   const groups = new Map();
+  function selectIssues(subject) {
+    const ids = [...subject.matchAll(/#(\p{Decimal_Number}{3,6})/gu)].map(m => m[1]).filter(id => id !== '0000');
+    if (!ids.length) ids.push('未標號');
+    return wanted.size ? ids.filter(id => wanted.has(id)) : ids;
+  }
   function add(commit, target = groups) {
-    const ids = [...commit.subject.matchAll(/#(\p{Decimal_Number}{3,6})/gu)].map(m => m[1]).filter(id => id !== '0000');
     const recipients = [];
-    for (const issue of ids.length ? ids : ['未標號']) {
-      if (wanted.size && !wanted.has(issue)) continue;
+    for (const issue of commit.issues) {
       if (!target.has(issue)) target.set(issue, { issue, commits: [], sql: new Set(), config: new Set(), code: new Set(), doc: new Set(), build: new Set() });
       recipients.push(target.get(issue));
     }
@@ -145,14 +148,14 @@ async function main() {
   const literal = ids.length > 0 && ids.every(id => /^[0-9]{3,6}$/.test(id)) &&
     ids.reduce((size, id) => size + 10 + id.length, opts.repo.length + (opts.range?.length ?? 0)) < 16000;
   if (opts.range) {
-    if (!literal || !await readLog(opts.repo, opts.range, ids, add, { tentative: true })) {
+    if (!literal || !await readLog(opts.repo, opts.range, ids, selectIssues, add, { tentative: true })) {
       groups.clear();
-      await readLog(opts.repo, opts.range, [], add);
+      await readLog(opts.repo, opts.range, [], selectIssues, add);
     }
-  } else if (!literal || ids.length === 1 || !await readRankedHistory(opts.repo, ids, groups, add)) {
+  } else if (!literal || ids.length === 1 || !await readRankedHistory(opts.repo, ids, groups, selectIssues, add)) {
     const seen = new Set();
     for (const issue of ids) {
-      await readLog(opts.repo, null, [issue], commit => {
+      await readLog(opts.repo, null, [issue], selectIssues, commit => {
         if (seen.has(commit.sha)) return;
         seen.add(commit.sha);
         add(commit);
@@ -162,7 +165,10 @@ async function main() {
   const issues = [...groups.values()].sort((a, b) =>
     Number(a.issue === '未標號') - Number(b.issue === '未標號') || numericOrder.compare(a.issue, b.issue));
   const output = { repo: opts.repo, range: opts.range ?? null, issue_count: issues.length, issues };
-  console.log(JSON.stringify(output, (_, v) => v instanceof Set ? [...v] : v, opts.pretty ? 1 : undefined));
+  for (const group of issues) {
+    for (const field of ['sql', 'config', 'code', 'doc', 'build']) group[field] = [...group[field]];
+  }
+  console.log(JSON.stringify(output, null, opts.pretty ? 1 : undefined));
 }
 
 main().catch(error => { console.error(error.message); process.exitCode = 1; });
