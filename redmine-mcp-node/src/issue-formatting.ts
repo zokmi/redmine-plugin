@@ -76,50 +76,60 @@ function summaryText(value: unknown) {
 
 const journalValueFields = [['old_value', '原值'], ['new_value', '新值']] as const;
 
-function journalValueTable(journals: JsonObject[]) {
-  // Only original strings carry the text wrapper. Keep native JSON values
-  // inline, and compare whole strings before generating potentially equal previews.
-  const counts = new Map<string, number>();
-  for (const journal of journals) {
-    for (const detail of records(journal.details)) {
-      for (const [field] of journalValueFields) {
-        const raw = detail[field];
-        if (typeof raw === 'string') counts.set(raw, (counts.get(raw) ?? 0) + 1);
-      }
+function journalValueTable(journals: JsonObject[], start: number, end: number) {
+  // A reference adds at most 4 suffix bytes and 10 index digits. Even the
+  // shortest wrapped JSON string exceeds 50 bytes. Its second occurrence
+  // covers the table header at index zero, and every later duplicate saves bytes.
+  const repeats = new Map<string, boolean>();
+  let hasDuplicates = false;
+  function count(value: unknown) {
+    if (typeof value !== 'string') return;
+    const prior = repeats.get(value);
+    if (prior === undefined) repeats.set(value, false);
+    else if (!prior) { repeats.set(value, true); hasDuplicates = true; }
+  }
+  for (let i = start; i < end; i++) {
+    for (const detail of array(journals[i].details)) {
+      if (isObject(detail)) { count(detail.old_value); count(detail.new_value); }
     }
   }
-
+  if (!hasDuplicates) return undefined;
   const indexes = new Map<string, number>();
   const values: unknown[] = [];
-  // Charge the table key, brackets and separators. Each reference adds "_ref"
-  // to the field name and substitutes its zero-based index for the inline value.
-  let savings = -Buffer.byteLength(',"journal_detail_values":[]') + 1;
-  for (const [raw, count] of counts) {
-    if (count < 2) continue;
-    const formatted = formatJournalValue(raw);
-    const bytes = Buffer.byteLength(JSON.stringify(formatted));
-    const saved = count * (bytes - '_ref'.length - String(values.length).length) - bytes - 1;
-    if (saved <= 0) continue;
-    savings += saved;
-    indexes.set(raw, values.length);
-    values.push(formatted);
+  for (const [raw, repeated] of repeats) {
+    if (repeated) { indexes.set(raw, values.length); values.push(formatJournalValue(raw)); }
   }
-  return savings > 0 ? { indexes, values } : undefined;
+  return { indexes, values };
 }
 
-function formatJournal(raw: JsonObject, summary: boolean, indexes?: Map<string, number>): JsonObject {
+// A page often repeats the same long field before and after successive edits.
+// Keep a bounded page-local cache; return independent objects to in-process clients.
+function pageValueFormatter() {
+  let previews: Map<string, unknown> | undefined;
+  return (value: unknown) => {
+    if (typeof value !== 'string' || value.length <= 500) return formatJournalValue(value);
+    previews ??= new Map();
+    const previous = previews.get(value);
+    if (previous !== undefined) return isObject(previous) ? { ...previous } : previous;
+    const formatted = formatJournalValue(value);
+    if (previews.size < 64) previews.set(value, formatted);
+    return formatted;
+  };
+}
+
+function formatJournal(raw: JsonObject, summary: boolean, formatValue: (value: unknown) => unknown, indexes?: Map<string, number>): JsonObject {
   const details: JsonObject[] = [];
   for (const item of array(raw.details)) {
     if (!isObject(item)) continue;
     if (!indexes) {
-      details.push({ 欄位: item.name ?? null, 原值: formatJournalValue(item.old_value), 新值: formatJournalValue(item.new_value) });
+      details.push({ 欄位: item.name ?? null, 原值: formatValue(item.old_value), 新值: formatValue(item.new_value) });
       continue;
     }
     const detail: JsonObject = { 欄位: item.name ?? null };
     for (const [field, label] of journalValueFields) {
       const value = item[field];
       const index = typeof value === 'string' ? indexes.get(value) : undefined;
-      if (index === undefined) detail[label] = formatJournalValue(value);
+      if (index === undefined) detail[label] = formatValue(value);
       else detail[label + '_ref'] = index;
     }
     details.push(detail);
@@ -137,13 +147,15 @@ function journalPage(journals: JsonObject[], summary: boolean, limit: number, of
   if (!journals.length) return {};
   const end = Math.max(0, journals.length - offset);
   const start = Math.max(0, end - limit);
-  const kept = journals.slice(start, end);
-  const table = compact ? journalValueTable(kept) : undefined;
+  const table = compact ? journalValueTable(journals, start, end) : undefined;
+  const page: JsonObject[] = [];
+  const formatValue = pageValueFormatter();
+  for (let i = start; i < end; i++) page.push(formatJournal(journals[i], summary, formatValue, table?.indexes));
   return {
-    journals: kept.map((journal) => formatJournal(journal, summary, table?.indexes)),
+    journals: page,
     ...(table && { journal_detail_values: table.values }),
-    ...(start > 0 && { journals_next_offset: offset + kept.length }),
-    ...(kept.length < journals.length && { journals_total: journals.length, journals_truncated: true }),
+    ...(start > 0 && { journals_next_offset: offset + page.length }),
+    ...(page.length < journals.length && { journals_total: journals.length, journals_truncated: true }),
   };
 }
 

@@ -174,3 +174,26 @@ test('a section lookup streams the description and preserves multi-line Setext s
     content:wrapUntrusted('  First   \rSecond\n---\r\n後續！\r')});
   assert.equal(formatIssueSection({description:'## x\rh2. y\r'+padding}, 'x').section_status, 'mixed_format');
 });
+
+test('compact journal tables preserve first occurrence order without serializing previews to price references', t => {
+  const body = '文'.repeat(800);
+  const raw = {journals:[{details:[{old_value:'',new_value:body},{old_value:body,new_value:''}]}]};
+  const stringify = JSON.stringify;
+  t.mock.method(JSON,'stringify',function(value,...rest){
+    if (typeof value === 'string' || value?.truncated) assert.fail('serialized a wrapped value just to estimate savings');
+    return stringify(value,...rest);
+  });
+  const page=formatIssueDetail(raw,{summary:false,journals_limit:20,journals_offset:0,compact_journal_values:true});
+  assert.equal(page.journal_detail_values[0],wrapUntrusted(''));
+  assert.equal(page.journal_detail_values[1].length,800);
+  assert.deepEqual(page.journals[0].details.map(d=>[d.原值_ref,d.新值_ref]),[[0,1],[1,0]]);
+});
+
+test('repeated long journal previews remain independent within one call', () => {
+  const s='資料'.repeat(800);
+  const raw={journals:[{details:[{old_value:s,new_value:s}]}]};
+  const result=formatIssueDetail(raw,{summary:false,journals_limit:20,journals_offset:0});
+  const detail=result.journals[0].details[0];
+  assert.deepEqual(detail.原值,detail.新值); detail.原值.preview='changed';
+  assert.notEqual(detail.新值.preview,'changed');
+});
