@@ -1,5 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { types } from 'node:util';
+import { selectArchiveCrc32 } from './archive-crc.js';
 import { Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AttachmentStore, StagedDownload } from './store.js';
@@ -27,14 +29,11 @@ function file(parent: H, name: string, mode: 'open' | 'create', access: 'read' |
   }
   return h;
 }
-function bounded(h: H, max: number, purpose: 'record' | 'upload' = 'record'): Buffer {
+function bounded(h: H, max: number): Buffer {
   if (!Number.isSafeInteger(max) || max < 0) throw new Error('Invalid size limit');
   const chunkSize = 65536;
-  let expected: number | undefined;
-  if (purpose === 'upload') {
-    const bytes = fileSize(h);
-    if (bytes <= max && bytes <= 16 * 1024 * 1024) expected = bytes;
-  }
+  const bytes = fileSize(h);
+  const expected = bytes <= max && bytes <= 16 * 1024 * 1024 ? bytes : undefined;
   const chunks: Buffer[] = [];
   let size = 0, request = expected === undefined ? chunkSize : Math.max(1, expected);
   while (true) {
@@ -81,7 +80,19 @@ export function createWindowsAttachmentStore(options: {root: string; clock?: () 
         const r = root(handles), site = child(r, key, true, handles), active = child(site, 'active', true, handles), item = child(active, id, true, handles), records = child(site, 'records', true, handles), locks = child(site, 'locks', true, handles);
         const l = lock(locks, id, handles), f = file(item, '.download.part', 'create', 'modify', handles);
         const stage = {handles, item, records, file:f, lock:l, size:0, done:false, hash:createHash('sha256'), record:{site_key:key,item_id:id,filename:name,created_at:now,last_used_at:now,state:'active',size:0,sha256:'',archived_at:null,schema_version:1}} as Stage;
-        stage.writer = new Writable({write(chunk: Buffer, _encoding, cb) { try { if (stage.done) throw new Error('Stage closed'); const data = Buffer.from(chunk); writeHandle(f, data); stage.hash.update(data); stage.size += data.length; cb(); } catch (e) { cb(e as Error); } }});
+        stage.writer = new Writable({
+          write(chunk: Buffer, _encoding, done) {
+            try {
+              if (stage.done) throw new Error('Stage closed');
+              // A different thread can change shared bytes between the synchronous write and hash.
+              const data = types.isSharedArrayBuffer(chunk.buffer) ? Buffer.from(chunk) : chunk;
+              writeHandle(f, data);
+              stage.hash.update(data);
+              stage.size += data.length;
+              done();
+            } catch (error) { done(error as Error); }
+          },
+        });
         stages.add(stage); return stage;
       } catch (e) { closeAll(handles); throw e; }
     },
@@ -109,7 +120,7 @@ export function createWindowsAttachmentStore(options: {root: string; clock?: () 
           filename(parts[3]); const r = root(handles), site = child(r, parts[0], false, handles), locks = child(site, 'locks', false, handles); lock(locks, parts[2], handles);
           const records = child(site, 'records', false, handles), rh = file(records, `${parts[2]}.json`, 'open', 'read', handles), rec = parseItemRecord(JSON.parse(bounded(rh, 65536).toString('utf8')));
           if (rec.site_key !== parts[0] || rec.item_id !== parts[2] || rec.filename !== parts[3] || !['active','archive_published'].includes(rec.state)) throw new Error('Invalid managed record');
-          const active = child(site, 'active', false, handles), item = child(active, parts[2], false, handles), fh = file(item, parts[3], 'open', 'read', handles), data = bounded(fh, max, 'upload');
+          const active = child(site, 'active', false, handles), item = child(active, parts[2], false, handles), fh = file(item, parts[3], 'open', 'read', handles), data = bounded(fh, max);
           closeHandle(rh); handles.splice(handles.indexOf(rh), 1);
           const updated = {...rec, last_used_at: timestamp(clock)};
           const refresh = () => jsonWrite(records, `${parts[2]}.json`, updated, 'refresh');
@@ -133,7 +144,7 @@ export function createWindowsAttachmentStore(options: {root: string; clock?: () 
         }
         if (target.toLowerCase() === rootPath.toLowerCase()) throw new Error('Invalid source');
         if (uploadRoot === null) throw new Error('Upload root required for unmanaged source');
-        { const boundary = path.win32.resolve(uploadRoot), relative = path.win32.relative(boundary, target); if (!relative || relative === '..' || relative.startsWith('..\\') || path.win32.isAbsolute(relative)) throw new Error('Source outside upload root'); const b = openDirectory(boundary); handles.push(b); verifyPrivateHandle(b, true); const components = relative.split(path.win32.sep); const leaf = components.pop()!; let current = b; for (const component of components) current = child(current, component, false, handles); const h = file(current, leaf, 'open', 'read', handles); return bounded(h, max, 'upload'); }
+        { const boundary = path.win32.resolve(uploadRoot), relative = path.win32.relative(boundary, target); if (!relative || relative === '..' || relative.startsWith('..\\') || path.win32.isAbsolute(relative)) throw new Error('Source outside upload root'); const b = openDirectory(boundary); handles.push(b); verifyPrivateHandle(b, true); const components = relative.split(path.win32.sep); const leaf = components.pop()!; let current = b; for (const component of components) current = child(current, component, false, handles); const h = file(current, leaf, 'open', 'read', handles); return bounded(h, max); }
       } finally { closeAll(handles); }
     },
   };
@@ -141,13 +152,10 @@ export function createWindowsAttachmentStore(options: {root: string; clock?: () 
 import { readdir } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import zlib from 'node:zlib';
 import { ZipFile as ZipWriter } from 'yazl';
 import { RandomAccessReader, fromRandomAccessReaderPromise } from 'yauzl';
-import { createRequire } from 'node:module';
 import { OpenRecordReaderError, openGuardedFile, openReplaceableReadFile, openDurableFile, openDurableDirectory, verifyNtfs, seekHandle, fileSize } from './windows-handles.js';
-// Node 22.0 and 22.1 still need the incremental JavaScript implementation.
-const crc32: typeof zlib.crc32 = zlib.crc32 ?? createRequire(import.meta.url)('buffer-crc32').unsigned;
+const crc32 = selectArchiveCrc32();
 
 function guarded(parent: H, name: string, handles: H[]): H {
   const h = openGuardedFile(parent, name); handles.push(h); verifyPrivateHandle(h); return h;
@@ -189,8 +197,7 @@ async function verifyZip(h: H, r: ItemRecord): Promise<void> {
       count++;
       if (entry.fileName !== r.filename || entry.uncompressedSize !== r.size) throw new Error('Archive member mismatch');
       const stream = await zip.openReadStreamPromise(entry); const hash = createHash('sha256'); let size = 0, crc = 0;
-      for await (const raw of stream) {
-        const chunk = Buffer.from(raw);
+      for await (const chunk of stream) {
         size += chunk.length;
         if (size > r.size) throw new Error('Archive size exceeded');
         hash.update(chunk);
@@ -203,7 +210,7 @@ async function verifyZip(h: H, r: ItemRecord): Promise<void> {
 }
 async function writeZip(source: H, output: H, record: ItemRecord): Promise<void> {
   const zip = new ZipWriter(); zip.addReadStream(streamRange(source, 0, record.size), record.filename, {size:record.size, forceZip64Format:true}); zip.end();
-  await pipeline(zip.outputStream, new Writable({write(chunk: Buffer, _encoding, cb) { try { writeHandle(output, Buffer.from(chunk)); cb(); } catch (e) { cb(e as Error); } }}));
+  await pipeline(zip.outputStream, new Writable({write(chunk: Buffer, _encoding, cb) { try { writeHandle(output, chunk); cb(); } catch (e) { cb(e as Error); } }}));
   flushHandle(output); await verifyZip(output, record);
 }
 async function sweepWindows(rootPath: string, openRoot: (handles: H[]) => H, now: Date, signal?: Pick<AbortSignal, 'aborted'>): Promise<void> {

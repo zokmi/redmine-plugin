@@ -320,3 +320,60 @@ test('sweep resumes after injected interruption during expiry', {skip:process.pl
   const result = spawnSync(process.execPath,['--experimental-test-module-mocks','test-support/sweep-expiry-fixture.mjs'],{encoding:'utf8'});
   assert.equal(result.status,0,result.stderr);
 });
+
+test('reading a fresh Windows record uses a bounded buffer sized for metadata', { skip: process.platform !== 'win32' }, async t => {
+  const { createWindowsAttachmentStore } = await import('../dist/storage/windows-store.js');
+  const { writeFile } = await import('node:fs/promises');
+  const dir = await mkdtemp(join(tmpdir(), 'rm-record-size-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const parent = openDirectory(dir);
+  try { closeHandle(createPrivateDirectory(parent, 'cache')); } finally { closeHandle(parent); }
+  const store = createWindowsAttachmentStore({root: join(dir, 'cache')});
+  const stage = await store.stageDownload('https://example.test', 'record.bin');
+  stage.writer.end('payload');
+  await once(stage.writer, 'finish');
+  const published = await store.publish(stage);
+  const item = dirname(published);
+  const record = join(dirname(dirname(item)), 'records', basename(item) + '.json');
+  const raw = await readFile(record, 'utf8');
+  const alloc = Buffer.alloc;
+  const sizes = [];
+  const mock = t.mock.method(Buffer, 'alloc', function (size, ...rest) {
+    sizes.push(size);
+    return alloc(size, ...rest);
+  });
+  await store.sweep();
+  mock.mock.restore();
+  assert.ok(!sizes.includes(65536), 'allocated a full 64 KiB for a small record');
+  assert.equal(await readFile(record, 'utf8'), raw);
+  await writeFile(record, raw.padEnd(65537));
+  await assert.rejects(store.borrowSource(published, 10, null), /size limit/);
+});
+
+test('Windows stage writes ordinary Buffer views directly and snapshots shared memory', { skip: process.platform !== 'win32' }, async t => {
+  const { createWindowsAttachmentStore } = await import('../dist/storage/windows-store.js');
+  const dir = await mkdtemp(join(tmpdir(), 'rm-stage-views-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const parent = openDirectory(dir);
+  try { closeHandle(createPrivateDirectory(parent, 'cache')); } finally { closeHandle(parent); }
+  const store = createWindowsAttachmentStore({root: join(dir, 'cache')});
+  const stage = await store.stageDownload('https://example.test', 'view.bin');
+  t.after(() => store.discard(stage));
+  const ordinary = Buffer.alloc(12, 97).subarray(4, 8);
+  const shared = Buffer.from(new SharedArrayBuffer(4)).fill(98);
+  let ordinaryCopies = 0, sharedCopies = 0;
+  const from = Buffer.from;
+  const mock = t.mock.method(Buffer, 'from', function (value, ...rest) {
+    if (value === ordinary) ordinaryCopies++;
+    if (value === shared) sharedCopies++;
+    return from.call(this, value, ...rest);
+  });
+  stage.writer.write(ordinary);
+  stage.writer.end(shared);
+  await once(stage.writer, 'finish');
+  mock.mock.restore();
+  ordinary.fill(0); shared.fill(0);
+  assert.equal((await readFile(await store.publish(stage))).toString(), 'aaaabbbb');
+  assert.equal(ordinaryCopies, 0);
+  assert.equal(sharedCopies, 1);
+});

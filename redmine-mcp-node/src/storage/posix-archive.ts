@@ -1,14 +1,14 @@
 import { createHash } from 'node:crypto';
 import { fstatSync, fsyncSync, read, writeSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { Readable, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { ZipFile as ZipWriter } from 'yazl';
 import { RandomAccessReader, fromRandomAccessReaderPromise } from 'yauzl';
+import { selectArchiveCrc32 } from './archive-crc.js';
 import type { ItemRecord } from './record.js';
 
-const crc32 = createRequire(import.meta.url)('buffer-crc32') as { unsigned(data: Buffer, previous: number): number };
+const crc32 = selectArchiveCrc32();
 const readAt = promisify(read);
 
 export function signature(fd: number): string {
@@ -71,7 +71,7 @@ export async function verifyArchive(fd: number, record: ItemRecord): Promise<str
         size += chunk.length;
         if (size > record.size) throw new Error('ZIP exceeds recorded size');
         hash.update(chunk);
-        crc = crc32.unsigned(chunk, crc);
+        crc = crc32(chunk, crc);
       }
       if (size !== record.size || crc !== entry.crc32 || hash.digest('hex') !== record.sha256) {
         throw new Error('ZIP content mismatch');
