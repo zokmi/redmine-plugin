@@ -47,11 +47,14 @@ function buildIndex(repo) {
   }
   const index = new Map();
   for (const [dir, routes] of byDir) {
-    let prefix = '', best = -1;
-    for (const [parent, label] of prefixes) {
-      if ((dir === parent || dir.startsWith(parent + '/')) && parent.length > best) {
-        best = parent.length; prefix = label;
-      }
+    // Only the component directory and its ancestors can own its lazy route.
+    let parent = dir;
+    let prefix = prefixes.get(parent);
+    while (prefix === undefined) {
+      const slash = parent.lastIndexOf('/');
+      if (slash < 0) break;
+      parent = parent.slice(0, slash);
+      prefix = prefixes.get(parent);
     }
     index.set(dir, [...routes].map(route => prefix ? ('/' + prefix + '/' + route).replaceAll('//', '/') : '/' + route).sort(compare));
   }

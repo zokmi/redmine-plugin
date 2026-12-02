@@ -55,6 +55,7 @@ test('Git range and history preserve grouping, status, renamed destinations and 
   assert.deepEqual(first.doc, ['A docs/readme.md']);
   assert.deepEqual(first.build, ['A api.csproj']);
   assert.deepEqual(first.code, ['A lib.cs', 'R100 renamed file.txt']);
+  assert.deepEqual(result.issues[1], { ...first, issue: '456' });
   const history = run('collect_changes', ['--repo', repo, '--issues', '#456,321']);
   assert.equal(history.range, null);
   assert.deepEqual(history.issues, result.issues.slice(0, 2));
@@ -225,4 +226,20 @@ test('route discovery runs only when the request can use the index', t => {
   assert.equal(all.status, 0, all.stderr);
   assert.deepEqual(JSON.parse(all.stdout), { route_count: 1, index: { 'app/leaf': ['/page'] } });
   assert.ok(all.scans > 0);
+});
+
+test('lazy routes take the closest directory prefix, including an explicitly empty prefix', t => {
+  const repo = workspace(t);
+  write(repo, 'app/routes.ts', `
+    import { OuterComponent } from './mod/reports/index';
+    import { NestedComponent } from './mod/deep/page/index';
+    import { SiblingComponent } from './modular/page/index';
+    const r = [{ path: 'outer', loadChildren: () => import('./mod/index') },
+      { path: '', loadChildren: () => import('./mod/deep/index') },
+      { path: 'report', component: OuterComponent }, { path: 'leaf', component: NestedComponent },
+      { path: 'sibling', component: SiblingComponent }];`);
+  const result = run('map_features', ['--repo', repo, '--list-all']);
+  assert.deepEqual(result.index, {
+    'app/mod/reports': ['/outer/report'], 'app/mod/deep/page': ['/leaf'], 'app/modular/page': ['/sibling'],
+  });
 });

@@ -123,6 +123,17 @@ def test_一致性查核支援動態_skill_選擇與放行閘門():
         assert marker in text, f"一致性 skill 缺少動態選擇契約：{marker}"
 
 
+def test_BDD_回寫閘門可從主文件按需取得():
+    text = CONSISTENCY_SKILL_MD.read_text(encoding="utf-8")
+    ref = "references/bdd-write-gate.md"
+    assert f"({ref})" in text
+    gate = (CONSISTENCY_SKILL_MD.parent / ref).read_text(encoding="utf-8")
+    for marker in ("verification.json", "select_skill(context)", "can_update_redmine(evidence)", "審核子代理必須唯讀"):
+        assert marker in gate and marker not in text
+    for status in ("PASS", "FAIL", "UNVERIFIED", "UNAVAILABLE"):
+        assert status in text and status in gate
+
+
 def test_一致性報告要求逐項證據與檔案行號_commit():
     text = CONSISTENCY_REPORT.read_text(encoding="utf-8")
 

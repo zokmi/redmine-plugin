@@ -110,15 +110,19 @@ async function main() {
   const groups = new Map();
   function add(commit, target = groups) {
     const ids = [...commit.subject.matchAll(/#(\p{Decimal_Number}{3,6})/gu)].map(m => m[1]).filter(id => id !== '0000');
+    const recipients = [];
     for (const issue of ids.length ? ids : ['未標號']) {
       if (wanted.size && !wanted.has(issue)) continue;
       if (!target.has(issue)) target.set(issue, { issue, commits: [], sql: new Set(), config: new Set(), code: new Set(), doc: new Set(), build: new Set() });
-      const group = target.get(issue);
-      group.commits.push([commit.sha, commit.date, commit.subject].join(' '));
-      for (const [status, path] of commit.files) {
-        const bucket = rules.find(([, rule]) => rule.test(path))?.[0] ?? 'code';
-        group[bucket].add(status + ' ' + path);
-      }
+      recipients.push(target.get(issue));
+    }
+    if (!recipients.length) return;
+    const label = [commit.sha, commit.date, commit.subject].join(' ');
+    for (const group of recipients) group.commits.push(label);
+    for (const [status, path] of commit.files) {
+      const bucket = rules.find(([, rule]) => rule.test(path))?.[0] ?? 'code';
+      const entry = status + ' ' + path;
+      for (const group of recipients) group[bucket].add(entry);
     }
   }
   const ids = [...wanted].sort();

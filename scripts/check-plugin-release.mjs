@@ -30,6 +30,7 @@ for (const file of [
   'scripts/validate-service-config.py', 'scripts/doctor.ps1',
   'skills/issue-code-consistency-check/scripts/collect_issue_changes.mjs',
   'skills/issue-code-consistency-check/scripts/consistency_gate.mjs',
+  'skills/issue-code-consistency-check/references/bdd-write-gate.md',
   'skills/release-change-items/scripts/collect_changes.mjs',
   'skills/release-change-items/scripts/map_features.mjs',
 ]) {
