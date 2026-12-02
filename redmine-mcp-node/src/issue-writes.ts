@@ -107,6 +107,10 @@ function decimalDigit(char: string): string {
 }
 
 function customFieldId(key: string): number {
+  if (/^[0-9]+$/.test(key)) {
+    const id = Number(key);
+    if (Number.isSafeInteger(id)) return id;
+  }
   const candidate = key.trim().replace(/\p{Decimal_Number}/gu, decimalDigit);
   const number = Number(candidate.replaceAll('_', ''));
   if (!/^[+-]?\d+(?:_\d+)*$/.test(candidate) || !Number.isSafeInteger(number)) {
@@ -173,6 +177,7 @@ function checkedValue(field: string, sent: unknown, issue: JsonObject): Ignored[
   }
   const nested = nestedIds.get(field);
   const actual = nested ? object(issue[nested]).id : issue[field];
+  if (sent === actual) return [];
   const same = field === 'description' ? normalizedText(sent) === normalizedText(actual) : sameValue(sent, actual);
   return same ? [] : [{ field, sent, actual }];
 }

@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { formatIssueDetail } from '../dist/issue-formatting.js';
-import { attachUploads, issuePayload } from '../dist/issue-writes.js';
+import { attachUploads, issuePayload, verifyPayload } from '../dist/issue-writes.js';
+import { formatIssueSection } from '../dist/issue-section.js';
 import { wrapUntrusted } from '../dist/formatting.js';
 
 test('journal-only response skips issue fields and represents an empty history explicitly', () => {
@@ -76,4 +77,46 @@ test('documents attached to a note skip Markdown scans while mixed uploads still
   assert.equal(attachUploads(mixed, [document, image]), 2);
   assert.deepEqual(mixed.uploads, [document, image]);
   assert.equal(mixed.notes, notes + '\n\n![](capture.png)');
+});
+
+test('a description without any possible heading can return absence before splitting paragraphs', t => {
+  const body = '驗收紀錄，版本 2026-12。\r\n'.repeat(128);
+  const match = String.prototype.match;
+  t.mock.method(String.prototype, 'match', function (pattern) {
+    assert.ok(this.valueOf() !== body, 'materialized every line in a heading-free description');
+    return match.call(this, pattern);
+  });
+  const section = description => formatIssueSection({id: 7, description}, '驗收');
+  assert.deepEqual(section(body), {id: 7, updated_on: null, section_status: 'not_found'});
+  for (const heading of ['   ## 驗收', 'h2(foo). 驗收', '驗收\r   ---']) {
+    assert.equal(section(body + '\r\n' + heading + '\r內文').section_status, 'found');
+  }
+  assert.equal(section('## 其他\rh2. 驗收').section_status, 'mixed_format');
+});
+
+test('ordinary numeric custom field IDs bypass Unicode digit conversion', t => {
+  const codePointAt = String.prototype.codePointAt;
+  const mock = t.mock.method(String.prototype, 'codePointAt', function (index) {
+    assert.ok(!/^[0-9]$/.test(this.valueOf()), 'walked the Unicode digit table for an ASCII ID');
+    return codePointAt.call(this, index);
+  });
+  const payload = key => issuePayload({description: null, custom_fields: {[key]: '內容'}}).custom_fields;
+  assert.deepEqual(payload('00217'), [{id: 217, value: '內容'}]);
+  mock.mock.restore();
+  assert.deepEqual(payload('  +２_١٧  '), [{id: 217, value: '內容'}]);
+  for (const invalid of ['9007199254740992', '21x7', '１２__３']) assert.throws(() => payload(invalid), /custom_fields/);
+});
+
+test('an identical Redmine description verifies before allocating normalized copies', t => {
+  const text = ' 既有說明\r\n'.repeat(512);
+  const replace = String.prototype.replace;
+  const mock = t.mock.method(String.prototype, 'replace', function (...args) {
+    assert.ok(this.valueOf() !== text, 'normalized an exact round trip');
+    return replace.apply(this, args);
+  });
+  const verify = (sent, actual) => verifyPayload({description: sent}, {description: actual});
+  assert.deepEqual(verify(text, text), {applied: ['description'], ignored: [], unchecked: []});
+  mock.mock.restore();
+  assert.deepEqual(verify('說明\r\n完成 ', ' 說明\n完成'), {applied: ['description'], ignored: [], unchecked: []});
+  assert.equal(verify('說明\r\n完成', '說明\n未完成').ignored[0].field, 'description');
 });

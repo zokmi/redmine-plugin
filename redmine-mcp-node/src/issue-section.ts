@@ -104,6 +104,8 @@ function headings(lines: string[]): Heading[] {
 export function formatIssueSection(issue: JsonObject, title: string): JsonObject {
   const identity = { id: issue.id ?? null, updated_on: issue.updated_on ?? null };
   const source = typeof issue.description === 'string' ? issue.description : '';
+  // Markdown ATX, Setext underlines and Textile headings all start with one of these markers.
+  if (!/^(?: {0,3}[#=-]|h[1-6])/m.test(source)) return { ...identity, section_status: 'not_found' };
   // Keep the exact line endings, including an unterminated final line.
   const lines = source.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? [];
   const all = headings(lines);
