@@ -107,8 +107,12 @@ export function registerMetadata(tools: ToolRegistry, sites: SiteRegistry, timeo
       across(site, signal, (target, signal) => cached(target, path, signal, (raw) => ({ [outputKey]: namedRows(raw, key) }))),
     );
   }
-  tools.register(contracts.list_custom_fields, ({ site }, signal) =>
-    across(site, signal, (target, signal) => cached(target, '/custom_fields.json', signal, customFields)),
+  tools.register(contracts.list_custom_fields, ({ site, field_id }, signal) =>
+    across(site, signal, async (target, signal) => {
+      const catalog = await cached(target, '/custom_fields.json', signal, customFields);
+      if (field_id == null) return catalog;
+      return { custom_fields: records(catalog.custom_fields).filter(field => field.id === field_id || field.id === String(field_id)) };
+    }),
   );
   tools.register(contracts.get_current_user, ({ site }, signal) =>
     across(site, signal, async (target, signal) => {

@@ -2,15 +2,20 @@ import {
   array, flattenRef, formatAttachment, neutralizeUntrustedMarkers, object, records, wrapUntrusted, type JsonObject,
 } from './formatting.js';
 
-export function formatIssueRow(raw: JsonObject): JsonObject {
+export function formatIssueSubjectRow(raw: JsonObject): JsonObject {
   return {
     id: raw.id ?? null,
     subject: wrapUntrusted(raw.subject),
-    status: flattenRef(raw.status),
-    tracker: flattenRef(raw.tracker),
-    assigned_to: flattenRef(raw.assigned_to),
-    updated_on: raw.updated_on ?? null,
   };
+}
+
+export function formatIssueRow(raw: JsonObject): JsonObject {
+  const row = formatIssueSubjectRow(raw);
+  row.status = flattenRef(raw.status);
+  row.tracker = flattenRef(raw.tracker);
+  row.assigned_to = flattenRef(raw.assigned_to);
+  row.updated_on = raw.updated_on ?? null;
+  return row;
 }
 
 function wrapFieldValue(value: unknown): unknown {

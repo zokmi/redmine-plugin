@@ -1,5 +1,5 @@
 import { isObject, neutralizeUntrustedMarkers, object, paginated, records, wrapUntrusted, type JsonObject } from '../formatting.js';
-import { formatIssueDetail, formatIssueRow } from '../issue-formatting.js';
+import { formatIssueDetail, formatIssueRow, formatIssueSubjectRow } from '../issue-formatting.js';
 import { formatIssueSection } from '../issue-section.js';
 import { attachUploads, issuePayload, uncheckedFields, verifyPayload, warningFor } from '../issue-writes.js';
 import { journalSnapshots } from '../journal-snapshots.js';
@@ -25,8 +25,10 @@ const createNextStep =
 export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeoutMs?: number): void {
   const snapshots = journalSnapshots(sites);
   tools.register(contracts.list_issues, async ({
-    site, limit, ids_only, subject_keyword: subject, custom_field_filters: filters, ...queryFields
+    site, limit, ids_only, subjects_only, subject_keyword: subject, custom_field_filters: filters, ...queryFields
   }, signal) => {
+    if (ids_only && subjects_only) throw new ToolError('ids_only 與 subjects_only 請擇一使用');
+    const formatRow = subjects_only ? formatIssueSubjectRow : formatIssueRow;
     const targets = sites.resolve(site);
     const requested = clampLimit(limit);
     const effective = targets.size <= 1 ? requested : Math.min(requested, Math.ceil(MAX_TOTAL_ROWS / targets.size));
@@ -39,12 +41,13 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     const result = await fanOut(targets, async (target, signal) => {
       const raw = await requestObject(target, 'GET', '/issues.json', { signal, query });
       const issues = records(raw.issues);
-      const rows = ids_only ? issues.map(({ id }) => ({ id: id ?? null })) : issues.map(formatIssueRow);
+      const rows = ids_only ? issues.map(({ id }) => ({ id: id ?? null })) : issues.map(formatRow);
       return paginated(raw, 'issues', rows);
     }, { signal, timeoutMs });
     return {
       sites: result.payload,
       ...(ids_only && { ids_only: true }),
+      ...(subjects_only && { subjects_only: true }),
       ...(effective < requested && {
         limit_per_site: effective,
         limit_reduced_for_multi_site: true,
@@ -53,14 +56,15 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     };
   });
 
-  tools.register(contracts.get_issue, async ({ issue_id, site, include, description_section, journals_snapshot: token, ...options }, signal) => {
+  tools.register(contracts.get_issue, async ({ issue_id, site, include, description_section, description_only, journals_snapshot: token, ...options }, signal) => {
     const section = description_section?.trim();
     if (description_section != null) {
+      if (description_only) throw new ToolError('description_only 與 description_section 請擇一使用');
       if (!section || /[\r\n]/.test(description_section)) throw new ToolError('description_section 須為單行非空白標題');
-      if (include?.length || options.summary || options.journals_only || options.compact_journal_values || token !== null ||
-          options.journals_offset !== 0 || options.journals_limit !== defaultJournalLimit) {
-        throw new ToolError('description_section 不可併用 summary、include 或歷程分頁');
-      }
+    }
+    if ((description_only || section) && (include?.length || options.summary || options.journals_only ||
+        options.compact_journal_values || token !== null || options.journals_offset !== 0 || options.journals_limit !== defaultJournalLimit)) {
+      throw new ToolError(`${description_only ? 'description_only' : 'description_section'} 不可併用 summary、include 或歷程分頁`);
     }
     const invalid = (include ?? []).filter((name) => !ALLOWED_INCLUDES.includes(name)).map(neutralizeUntrustedMarkers);
     if (invalid.length) {
@@ -83,6 +87,10 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
         return raw.issue;
       };
       if (section) return formatIssueSection(await load(), section);
+      if (description_only) {
+        const issue = await load();
+        return { id: issue.id ?? null, updated_on: issue.updated_on ?? null, description_only: true, description: wrapUntrusted(issue.description) };
+      }
       if (token === null && !include?.includes('journals')) return formatIssueDetail(await load(), options);
       return snapshots.page({ site: target, issueId: issue_id, includes }, token, signal, load,
         (issue, journals) => formatIssueDetail(issue, options, journals));

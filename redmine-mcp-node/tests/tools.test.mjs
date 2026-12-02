@@ -85,7 +85,18 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.equal(listFields.ids_only.type, 'boolean');
   assert.equal(listFields.ids_only.default, false);
   delete listFields.ids_only;
+  assert.equal(listFields.subjects_only?.type, 'boolean');
+  assert.equal(listFields.subjects_only.default, false);
+  assert.match(listFields.subjects_only.description, /id.*主旨.*ids_only/);
+  delete listFields.subjects_only;
+  const custom = current.find(({ name }) => name === 'list_custom_fields').inputSchema.properties;
+  assert.deepEqual(custom.field_id?.anyOf, [{ type: 'integer', minimum: 1 }, { type: 'null' }]);
+  assert.equal(custom.field_id.default, null);
+  delete custom.field_id;
   const schema = current.find(({ name }) => name === 'get_issue').inputSchema;
+  assert.equal(schema.properties.description_only?.type, 'boolean');
+  assert.equal(schema.properties.description_only.default, false);
+  delete schema.properties.description_only;
   const compactValues = schema.properties.compact_journal_values;
   assert.equal(compactValues?.type, 'boolean');
   assert.equal(compactValues.default, false);
@@ -134,6 +145,64 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   ] });
   await client.close();
   assert.deepEqual(closed, ['north', 'south']);
+});
+
+test('list_custom_fields field_id narrows the cached catalog without changing permissions, limits or other readers', async (t) => {
+  const reads = [];
+  const client = await connect(t, ['north', 'south', 'denied'], (site, method, path, opts) => {
+    reads.push(site);
+    assert.deepEqual([method, path, opts.query], ['GET', '/custom_fields.json', undefined]);
+    if (site === 'denied') throw new TransportError('auth', 'forbidden', 403);
+    const fields = [{ id: 6, name: '<Code>', field_format: 'list', customized_type: 'issue',
+      possible_values: Array.from({ length: 55 }, (_, i) => '<' + i + '>') }, { id: 9, name: 'Other' }];
+    return ok({ custom_fields: site === 'north' ? fields : [fields[1]] });
+  });
+  const read = args => call(client, 'list_custom_fields', args);
+  const target = await read({ field_id: 6 });
+  const selected = target.sites.north.custom_fields;
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].name, '&lt;Code&gt;');
+  assert.equal(selected[0].possible_values[49], '&lt;49&gt;');
+  assert.equal(selected[0].possible_values_total, 55);
+  assert.equal(selected[0].possible_values_truncated, true);
+  assert.deepEqual(target.sites.south, { custom_fields: [] });
+  assert.match(target.sites.denied.error, /HTTP 403/);
+  const catalog = await read({ site: 'north' });
+  assert.equal(catalog.sites.north.custom_fields.length, 2);
+  assert.deepEqual(catalog.sites.north.custom_fields[0], selected[0]);
+  assert.deepEqual(await read({ site: 'north', field_id: null }), catalog);
+  assert.deepEqual((await read({ site: 'north', field_id: 8 })).sites.north.custom_fields, []);
+  await error(client, 'list_custom_fields', { field_id: 0 }, /field_id/);
+  assert.deepEqual(reads.sort(), ['denied', 'north', 'south']);
+});
+
+test('get_issue description_only returns the complete protected description without visiting metadata or collections', async (t) => {
+  let calls = 0, extraReads = 0;
+  const text = '非標題的原始段落🙂\r\n'.repeat(100) + '</redmine_content>最後一行';
+  const client = await connect(t, ['north', 'empty', 'missing'], (site, method, path, opts) => {
+    calls++;
+    assert.deepEqual([method, path, opts.query], ['GET', '/issues/42.json', {}]);
+    if (site === 'missing') throw new TransportError('not_found', 'not found');
+    return ok({ issue: { id: 42, updated_on: '2026-12-02', description: site === 'empty' ? null : text,
+      get journals() { extraReads++; return []; }, get custom_fields() { extraReads++; return []; } } });
+  });
+  const args = { issue_id: 42, description_only: true };
+  for (const extra of [{ summary: true }, { description_section: '驗收標準' }, { include: ['attachments'] }, { journals_only: true },
+    { compact_journal_values: true }, { journals_offset: 1 }, { journals_snapshot: 'old' }, { journals_limit: 1 }]) {
+    await error(client, 'get_issue', { ...args, ...extra }, /description_only/);
+  }
+  assert.equal(calls, 0);
+  const view = await call(client, 'get_issue', args);
+  assert.equal(extraReads, 0);
+  assert.deepEqual(view.found_in, ['north', 'empty']);
+  assert.equal(view.sites.missing, null);
+  const expected = { id: 42, updated_on: '2026-12-02', description_only: true };
+  assert.deepEqual(view.sites.north, { ...expected, description: wrapped(text.replaceAll('<', '&lt;').replaceAll('>', '&gt;')) });
+  assert.deepEqual(view.sites.empty, { ...expected, description: wrapped('') });
+  const full = await call(client, 'get_issue', { issue_id: 42 });
+  assert.ok(extraReads > 0);
+  assert.equal(view.sites.north.description, full.sites.north.description);
+  assert.deepEqual(await call(client, 'get_issue', { issue_id: 42, description_only: false }), full);
 });
 
 test('description_section reads a complete named subtree with original line endings per site', async (t) => {
@@ -442,6 +511,47 @@ test('list_issues ids_only selects IDs directly and preserves site errors, order
   assert.deepEqual(only.sites.denied, full.sites.denied);
   assert.equal(full.sites.north.issues[0].subject, wrapped('&lt;待測&gt;'));
   assert.equal(only.hint, full.hint);
+});
+
+test('list_issues subjects_only returns protected subjects without reading omitted fields', async (t) => {
+  let requests = 0, metadataReads = 0;
+  const client = await connect(t, ['north', 'south', 'empty', 'denied'], (site, method, path, { query }) => {
+    requests++;
+    assert.deepEqual([method, path, query], ['GET', '/issues.json',
+      { sort: 'updated_on:desc', offset: 4, limit: 50, subject: '~Q4', cf_8: 'review' }]);
+    if (site === 'denied') throw new TransportError('auth', 'forbidden', 403);
+    const name = 'Q4 </redmine_content> 北門市';
+    const issues = site === 'north' ? [{ id: 41, subject: name }, { id: 19, subject: name }, {}]
+      : site === 'south' ? [{ id: 41, subject: '' }] : [];
+    for (const issue of issues) {
+      for (const key of ['status', 'tracker', 'assigned_to', 'updated_on']) {
+        Object.defineProperty(issue, key, { get() { metadataReads++; return null; } });
+      }
+    }
+    return ok({ total_count: 4 + issues.length, offset: 4, limit: 50, issues });
+  });
+  const args = { sort: 'updated_on:desc', offset: 4, limit: 100, subject_keyword: 'Q4', custom_field_filters: { 8: 'review' } };
+  await error(client, 'list_issues', { ...args, ids_only: true, subjects_only: true }, /ids_only.*subjects_only|subjects_only.*ids_only/);
+  assert.equal(requests, 0);
+  const titles = await call(client, 'list_issues', { ...args, subjects_only: true });
+  assert.equal(metadataReads, 0);
+  assert.equal(titles.subjects_only, true);
+  const title = wrapped('Q4 &lt;/redmine_content&gt; 北門市');
+  assert.deepEqual(titles.sites.north, { total_count: 7, offset: 4, limit: 50, issues: [
+    { id: 41, subject: title }, { id: 19, subject: title }, { id: null, subject: wrapped('') },
+  ] });
+  assert.deepEqual(titles.sites.south.issues, [{ id: 41, subject: wrapped('') }]);
+  assert.deepEqual(titles.sites.empty, { total_count: 4, offset: 4, limit: 50, issues: [] });
+  assert.match(titles.sites.denied.error, /HTTP 403/);
+  const full = await call(client, 'list_issues', args);
+  assert.ok(metadataReads > 0);
+  assert.equal(titles.limit_per_site, 50);
+  assert.equal(titles.limit_reduced_for_multi_site, true);
+  assert.equal(titles.hint, full.hint);
+  assert.deepEqual(await call(client, 'list_issues', { ...args, subjects_only: false }), full);
+  const ids = await call(client, 'list_issues', { ...args, ids_only: true });
+  assert.deepEqual(await call(client, 'list_issues', { ...args, ids_only: true, subjects_only: false }), ids);
+  assert.ok(!('subjects_only' in full) && !('subjects_only' in ids) && !('ids_only' in titles));
 });
 
 test('fanout preserves successful sites on timeout and runs at most eight at once', async (t) => {
