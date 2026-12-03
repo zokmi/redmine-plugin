@@ -459,3 +459,26 @@ test('release summary counts the complete grouped evidence with repeated labels,
     assert.deepEqual([compact.repo,compact.range,compact.issue_count],[full.repo,full.range,full.issue_count]);
   }
 });
+
+test('selected release fields preserve grouped values and commits-only Git skips file stats', t => {
+  const repo = workspace(t);
+  execFileSync('git', ['init','-qb','main',repo]);
+  importFixtureHistory(repo, [
+    {message:'#123 #123 #456 first',files:{'a.sql':'select 1','a.js':'code','appsettings.json':'{}'}},
+    {message:'#456 second',files:{'a.sql':'select 2','a.js':'changed'}},
+  ]);
+  for (const scope of [['--range','HEAD'],['--issues','456,123']]) {
+    const args = ['--repo',repo,...scope];
+    const full = run('collect_changes',args);
+    const sql = run('collect_changes',[...args,'--fields','sql']);
+    assert.deepEqual(sql.issues, full.issues.map(({issue,sql})=>({issue,sql})));
+    const trace = join(repo,'.git','fields-trace-'+scope[0]+'.jsonl');
+    const commits = run('collect_changes',[...args,'--fields','commits'],undefined,{...process.env,GIT_TRACE2_EVENT:trace});
+    assert.deepEqual(commits.issues, full.issues.map(({issue,commits})=>({issue,commits})));
+    const gitLogs = readFileSync(trace,'utf8').trim().split('\n').map(JSON.parse).filter(e=>e.event==='start'&&e.argv?.includes('log'));
+    assert.ok(gitLogs.length && gitLogs.every(e=>e.argv.includes('--no-patch')&&!e.argv.includes('--name-status')));
+    const summary = run('collect_changes',[...args,'--summary','--fields','commits,sql']);
+    assert.deepEqual(summary.issues, full.issues.map(({issue,commits,sql})=>({issue,commit_count:commits.length,file_counts:{sql:sql.length}})));
+  }
+  assert.notEqual(invoke('collect_changes',['--repo',repo,'--range','HEAD','--fields','unknown']).status,0);
+});

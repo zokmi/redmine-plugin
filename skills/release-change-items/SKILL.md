@@ -21,7 +21,7 @@ changes=$(mktemp /tmp/release-changes.XXXXXXXX) &&
   printf '%s\n' "$changes" && cat "$changes" || { unset changes; false; }
 ```
 
-保存成功輸出的暫存路徑，後續映射沿用同一份 JSON 與 repo。各單的 `sql`、`config`、`code`、`doc`、`build` 都要判讀。`未標號`（含 `#0000`）也會進正式環境，合併填為「無單號」，備註列出相關 commits。
+保存成功輸出的暫存路徑，後續映射沿用同一份 JSON 與 repo。只需核對特定證據時，可用 `--fields commits,sql` 等欄位組合，亦可搭配 `--summary`。完整交付須逐類確認。各單的 `sql`、`config`、`code`、`doc`、`build` 都要判讀。`未標號`（含 `#0000`）也會進正式環境，合併填為「無單號」，備註列出相關 commits。
 
 ## 3. 讀 Redmine 意圖
 
