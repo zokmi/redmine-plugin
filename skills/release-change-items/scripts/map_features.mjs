@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, posix, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
-const help = '用法：node map_features.mjs [--repo 目錄] [--files 路徑 ...] [--files-from changes.json | -] [--list-all | --summary] [--index-from index.json] [--unmapped-limit N] [--compact]';
+const help = '用法：node map_features.mjs [--repo 目錄] [--files 路徑 ...] [--files-from changes.json | -] [--list-all | --summary | --mapped-limit N] [--index-from index.json] [--unmapped-limit N] [--compact]\n--mapped-limit 限制每個路由的檔案範例數，file_count 保留含重複檔名的原始總數。';
 const skip = new Set(['node_modules', 'dist', '.git', 'bin', 'obj', '.angular']);
 const routingFile = /(routing\.module\.ts|(^|[/\\])routes\.ts)$/i;
 function normalize(path) {
@@ -103,25 +103,42 @@ function buildIndex(repo) {
 function savedIndex(source) {
   const { index } = JSON.parse(readFileSync(source === '-' ? 0 : source, 'utf8'));
   if (!index || Array.isArray(index) || typeof index !== 'object') throw new Error('--index-from 需要 --list-all 的 index 物件');
-  const byDir = new Map(Object.entries(index));
-  for (const routes of byDir.values()) {
+  const dirs = Object.keys(index);
+  for (const dir of dirs) {
+    const routes = index[dir];
     if (!Array.isArray(routes) || !routes.every(route => typeof route === 'string')) throw new Error('--index-from 路由必須是字串陣列');
   }
-  return { byDir, routesFor: dir => byDir.get(dir) };
+  // A saved JSON object is already a directory lookup; avoid a second table.
+  return { byDir: { size: dirs.length, has: dir => Object.hasOwn(index, dir), keys: () => dirs }, routesFor: dir => index[dir] };
+}
+
+function unicodeOrder(a, b) {
+  // UTF-8 sorts by scalar value; Buffer.from replaces lone surrogates with U+FFFD.
+  let i = 0, j = 0;
+  while (i < a.length && j < b.length) {
+    let left = a.codePointAt(i), right = b.codePointAt(j);
+    i += left > 0xffff ? 2 : 1;
+    j += right > 0xffff ? 2 : 1;
+    if (left >= 0xd800 && left <= 0xdfff) left = 0xfffd;
+    if (right >= 0xd800 && right <= 0xdfff) right = 0xfffd;
+    if (left !== right) return left - right;
+  }
+  return (a.length - i) - (b.length - j);
 }
 
 function unmappedPaths(missing, limit) {
   if (limit === undefined || limit >= missing.size) return sortPaths([...missing]);
   if (limit === 0) return [];
-  // For a short preview keep only the smallest BMP paths. Unpaired surrogates
-  // can tie in UTF-8, so delegate those inputs to the same stable full sort.
+  // Equal UTF-8 keys keep insertion order, including distinct lone surrogates.
   if (limit <= 32 && missing.size > 8 * limit) {
     const smallest = [];
+    let wide = false;
     for (const path of missing) {
-      if (/[\ud800-\udfff]/.test(path)) return sortPaths([...missing]).slice(0, limit);
-      if (smallest.length === limit && path >= smallest[limit - 1]) continue;
+      wide ||= /[\ud800-\udfff]/.test(path);
+      const last = smallest[limit - 1];
+      if (smallest.length === limit && (wide ? unicodeOrder(path, last) >= 0 : path >= last)) continue;
       let at = smallest.length;
-      while (at && path < smallest[at - 1]) at--;
+      while (at && (wide ? unicodeOrder(path, smallest[at - 1]) < 0 : path < smallest[at - 1])) at--;
       smallest.splice(at, 0, path);
       if (smallest.length > limit) smallest.pop();
     }
@@ -130,13 +147,13 @@ function unmappedPaths(missing, limit) {
   return sortPaths([...missing]).slice(0, limit);
 }
 
-function mapFiles(index, paths, compact, summary, routesFor, unmappedLimit) {
+function mapFiles(paths, loadIndex, compact, summary, unmappedLimit, mappedLimit) {
   // A file directly in a route directory needs no ancestor index. Build it
   // only for indirect queries and stop once another route has visited a parent.
-  let containers;
+  let catalogue, containers;
   function containerDirs() {
     const parents = new Set();
-    for (const dir of index.keys()) {
+    for (const dir of catalogue.byDir.keys()) {
       for (let parent = posix.dirname(dir); parent !== '.' && !parents.has(parent); parent = posix.dirname(parent)) {
         parents.add(parent);
       }
@@ -147,6 +164,7 @@ function mapFiles(index, paths, compact, summary, routesFor, unmappedLimit) {
   const filesKey = compact ? 'relative_files' : 'files';
   const owners = new Map();
   function routeDirectory(dir) {
+    const index = catalogue.byDir;
     if (dir === '.' || index.has(dir)) return dir;
     const known = owners.get(dir);
     if (known !== undefined) return known;
@@ -162,19 +180,29 @@ function mapFiles(index, paths, compact, summary, routesFor, unmappedLimit) {
     for (let i = 0; i < Math.min(4096, visited.length); i++) owners.set(visited[i], parent);
     return parent;
   }
-  for (const path of paths) {
-    const probe = index.size ? routeDirectory(posix.dirname(path)) : '.';
+  let inputCount = 0;
+  for (const raw of paths) {
+    inputCount++;
+    const path = normalize(raw);
+    const dir = catalogue?.byDir.size === 0 || !path.includes('/') ? '.' : posix.dirname(path);
+    if (dir !== '.') catalogue ??= loadIndex();
+    const probe = dir !== '.' && catalogue.byDir.size ? routeDirectory(dir) : '.';
     if (probe === '.') { missing.add(path); continue; }
     let group = groups.get(probe);
     if (!group) {
-      group = { app: path.slice(0, path.indexOf('/')), dir: probe, routes: routesFor(probe) };
-      if (summary) group.file_count = 0;
-      else group[filesKey] = [];
+      group = { app: path.slice(0, path.indexOf('/')), dir: probe, routes: catalogue.routesFor(probe) };
+      if (summary || mappedLimit !== undefined) group.file_count = 0;
+      if (!summary) group[filesKey] = [];
       groups.set(probe, group);
     }
-    if (summary) group.file_count++;
-    else group[filesKey].push(compact ? path.slice(probe.length + 1) : path);
+    if (summary || mappedLimit !== undefined) group.file_count++;
+    if (!summary && (mappedLimit === undefined || group.file_count <= mappedLimit)) {
+      group[filesKey].push(compact ? path.slice(probe.length + 1) : path);
+    }
   }
+  if (!inputCount) throw new Error('請提供 --files 或 --files-from，或改用 --list-all。');
+  // Explicit indexes are validated even when all requested files are at the root.
+  if (!catalogue) loadIndex(true);
   const routes = [...groups.values()];
   // Both fields participate in the ordering. Memoize non-BMP sort keys once
   // per string, including app names shared by many groups.
@@ -195,6 +223,46 @@ function mapFiles(index, paths, compact, summary, routesFor, unmappedLimit) {
   };
 }
 
+const mappedFields = ['code', 'config', 'sql', 'build'];
+
+function sourceIssues(report) {
+  const issues = report.issues ?? [];
+  if (report.next_offset != null || report.offset > 0 || report.issue_count > issues.length) {
+    throw new Error('--files-from 需要指定範圍的全部單號，請使用未分頁的版更 JSON');
+  }
+  if (report.limit_per_field !== undefined) {
+    for (const issue of issues) {
+      for (const field of mappedFields) {
+        const count = issue.item_counts?.[field];
+        const rows = issue[field];
+        // An explicitly projected-out field has neither a list nor a count.
+        if (count === undefined && rows === undefined) continue;
+        if (!Array.isArray(rows) || count !== rows.length) {
+          throw new Error('--files-from 的 ' + field + ' 缺少完整檔名，請使用未截斷的版更 JSON');
+        }
+      }
+    }
+  }
+  return issues;
+}
+
+function* inputFiles(files, issues) {
+  yield* files;
+  for (const issue of issues) {
+    for (const bucket of mappedFields) {
+      for (const record of issue[bucket] ?? []) yield record.slice(record.indexOf(' ') + 1);
+    }
+  }
+}
+
+function limitOption(opts, name) {
+  const raw = opts[name];
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value)) throw new Error('--' + name + ' 需要非負整數');
+  return value;
+}
+
 function main() {
   // --files accepts zero or more paths. As with argparse, its last occurrence wins.
   const args = process.argv.slice(2), other = [];
@@ -208,14 +276,13 @@ function main() {
   }
   const { values: opts } = parseArgs({ args: other, options: {
     repo: { type: 'string', default: '.' }, 'files-from': { type: 'string' },
-    'index-from': { type: 'string' }, 'unmapped-limit': { type: 'string' },
+    'index-from': { type: 'string' }, 'unmapped-limit': { type: 'string' }, 'mapped-limit': { type: 'string' },
     'list-all': { type: 'boolean' }, compact: { type: 'boolean' }, summary: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   } });
   if (opts.help) { console.log(help); return; }
   const source = opts['index-from'];
-  const rawLimit = opts['unmapped-limit'];
-  const limit = rawLimit === undefined ? undefined : Number(rawLimit);
-  if (rawLimit !== undefined && (!/^\d+$/.test(rawLimit) || !Number.isSafeInteger(limit))) throw new Error('--unmapped-limit 需要非負整數');
+  const limit = limitOption(opts, 'unmapped-limit'), mappedLimit = limitOption(opts, 'mapped-limit');
+  if (mappedLimit !== undefined && (opts.summary || opts['list-all'])) throw new Error('--mapped-limit 用於檔案映射，不能與 --summary 或 --list-all 併用');
   if (source === '-' && opts['files-from'] === '-') throw new Error('index 與 files 不能同時從標準輸入讀取');
   if (opts['list-all'] && (source !== undefined || limit !== undefined)) throw new Error('--index-from 與 --unmapped-limit 用於檔案映射');
   const indent = opts.compact ? 0 : 1;
@@ -231,23 +298,21 @@ function main() {
     console.log(JSON.stringify({ route_count, index }, null, indent));
     return;
   }
+  let issues = [], sourceScope;
   if (opts['files-from']) {
     const input = readFileSync(opts['files-from'] === '-' ? 0 : opts['files-from'], 'utf8');
-    for (const issue of JSON.parse(input).issues ?? []) {
-      for (const bucket of ['code', 'config', 'sql', 'build']) {
-        for (const record of issue[bucket] ?? []) files.push(record.slice(record.indexOf(' ') + 1));
-      }
+    const report = JSON.parse(input);
+    issues = sourceIssues(report);
+    if (Object.hasOwn(report, 'selected_issues') || Object.hasOwn(report, 'source_issue_count')) {
+      sourceScope = {};
+      if (Object.hasOwn(report, 'selected_issues')) sourceScope.selected_issues = report.selected_issues;
+      if (Object.hasOwn(report, 'source_issue_count')) sourceScope.source_issue_count = report.source_issue_count;
     }
   }
-  if (!files.length) throw new Error('請提供 --files 或 --files-from，或改用 --list-all。');
-  // mapFiles reports paths whose parent is "." as unmapped without consulting routes.
-  let needsRoutes = false;
-  for (let i = 0; i < files.length; i++) {
-    files[i] = normalize(files[i]);
-    needsRoutes ||= posix.dirname(files[i]) !== '.';
-  }
-  const { byDir, routesFor } = source !== undefined ? savedIndex(source) : needsRoutes ? buildIndex(opts.repo) : { byDir: new Map() };
-  console.log(JSON.stringify({ repo: opts.repo, ...mapFiles(byDir, files, opts.compact, opts.summary, routesFor, limit) }, null, indent));
+  const loadIndex = rootsOnly => source !== undefined ? savedIndex(source) : rootsOnly ? undefined : buildIndex(opts.repo);
+  const mapped = mapFiles(inputFiles(files, issues), loadIndex, opts.compact, opts.summary, limit, mappedLimit);
+  if (sourceScope) mapped.source_scope = sourceScope;
+  console.log(JSON.stringify({ repo: opts.repo, ...mapped }, null, indent));
 }
 
 try { main(); } catch (error) { console.error(error.message); process.exitCode = 1; }
