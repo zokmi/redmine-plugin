@@ -207,7 +207,7 @@ test('cancel during staging skips transport and discards', async () => {
   assert.equal(discarded, 1); assert.equal(downloads, 0);
 });
 
-test('loading attachment tools leaves the file-upload MIME database on demand', async () => {
+test('loading attachment tools and uploading common images leave the MIME database on demand', async () => {
   const { createRequire } = await import('node:module');
   const require = createRequire(import.meta.url);
   // Isolate from earlier file uploads in this test process by importing a fresh module.
@@ -215,8 +215,16 @@ test('loading attachment tools leaves the file-upload MIME database on demand', 
   const previous = require.cache[path];
   delete require.cache[path];
   try {
-    await import('../dist/tools/attachments.js?attachment-cold-start');
-    assert.ok(!require.cache[path], 'loaded MIME tables before a file upload');
+    const { registerAttachments } = await import('../dist/tools/attachments.js?attachment-cold-start');
+    const handlers = new Map();
+    const target = { settings: {maxAttachmentBytes:10}, transport: {upload:async () => ({data:{upload:{token:'ok'}}})} };
+    registerAttachments({register(def, handler) { handlers.set(def.name, handler); }},
+      {resolveForWrite: () => ['one', target]}, {borrowSource: async () => Buffer.from('x')});
+    for (const [suffix, type] of Object.entries({PNG:'png',jpg:'jpeg',JPEG:'jpeg',gif:'gif',webp:'webp'})) {
+      const result = await handlers.get('upload_attachment')({file_path:'picture.'+suffix},new AbortController().signal);
+      assert.equal(result.content_type, 'image/'+type);
+    }
+    assert.ok(!require.cache[path], 'loaded MIME tables for a known image extension');
   } finally {
     if (previous) require.cache[path] = previous;
   }
@@ -316,4 +324,28 @@ test('large base64 blocks preserve bytes across raw and normalized boundaries', 
   }
   assert.equal(uploaded,5);
   await assert.rejects(handlers.get('upload_attachment')({content_base64:'data:;base64,data:;base64,'+image.slice(0,12)},signal),/base64/);
+});
+
+test('attachment IDs keep filtered pagination and do not read formatted fields', async () => {
+  const rows = [{id:2,filename:'other'}, {id:4,filename:'hit'}, null, {filename:'hit'}, {id:8,filename:'hit'}];
+  for (const row of rows.filter(Boolean)) Object.defineProperty(row,'author',{get(){throw new Error('unrequested field');}});
+  const tools = await directHandlers({json:async () => ({data:{issue:{attachments:rows}}})});
+  const list = (args) => tools.get('list_attachments')({issue_id:1,output:'ids',filename:'hit',fields:['author'],...args},new AbortController().signal);
+  const first = await list({limit:2});
+  assert.deepEqual(first.sites.one,{total_attachments:4,matched_attachments:3,next_offset:2,attachments:[4,null]});
+  assert.ok(!('columns' in first));
+  assert.deepEqual((await list({limit:2,offset:2})).sites.one.attachments,[8]);
+});
+
+test('unrecognized plain images are rejected before allocating the decoded payload', async t => {
+  const tools = await directHandlers({max:60000});
+  const encoded = Buffer.alloc(32768, 63).toString('base64');
+  const alloc = Buffer.allocUnsafe;
+  const spy = t.mock.method(Buffer, 'allocUnsafe', size => {
+    assert.ok(size < 32768, 'allocated the invalid payload');
+    return alloc(size);
+  });
+  try {
+    await assert.rejects(tools.get('upload_attachment')({content_base64:encoded},new AbortController().signal), /只接受/);
+  } finally { spy.mock.restore(); }
 });

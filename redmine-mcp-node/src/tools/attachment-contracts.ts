@@ -5,10 +5,10 @@ export const attachmentContracts = {
     issue_id: integer("issue 編號。"),
     filename: nullable(string("精確比對原始檔名，保留所有同名附件。total_attachments 為該站本單的附件總數。"), { parseJsonStrings: false }),
     output: defaulted({
-      schema: { type: 'string', enum: ['rows', 'table', 'count'], description: 'rows 為物件，table 依 columns 排列，count 只回各站總數與檔名命中數並忽略分頁。' },
-      read(value: unknown, path: string): 'rows' | 'table' | 'count' {
-        if (value === 'rows' || value === 'table' || value === 'count') return value;
-        throw new ToolError(path + ' 必須是 rows、table 或 count');
+      schema: { type: 'string', enum: ['rows', 'table', 'count', 'ids'], description: 'rows 為物件，table 依 columns 排列，ids 只回附件編號，count 忽略分頁回總數與檔名命中數。' },
+      read(value: unknown, path: string): 'rows' | 'table' | 'count' | 'ids' {
+        if (value === 'rows' || value === 'table' || value === 'count' || value === 'ids') return value;
+        throw new ToolError(path + ' 必須是 rows、table、count 或 ids');
       },
     }, 'rows'),
     fields: selectFields(attachmentFields, "只傳回指定的附件欄位。"),

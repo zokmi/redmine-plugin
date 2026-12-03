@@ -57,9 +57,10 @@ async function image(payload: string, max: number, signal: AbortSignal): Promise
     const padding = plain.endsWith('==') ? 2 : plain.endsWith('=') ? 1 : 0;
     const size = plain.length / 4 * 3 - padding;
     if (size > max) throw new ToolError('圖片內容為空或超過大小上限');
+    const type = size > 1024 ? imageType(Buffer.from(plain.slice(0, 16), 'base64')) : undefined;
     const data = Buffer.allocUnsafe(size);
     data.write(plain, 0, 'base64');
-    return [data, ...imageType(data)];
+    return [data, ...(type ?? imageType(data))];
   }
   let pos = await findInChunks(payload, 0, nonWhitespace, signal);
   if (payload.slice(pos, pos + 5).toLowerCase() === 'data:') {
@@ -114,18 +115,36 @@ async function image(payload: string, max: number, signal: AbortSignal): Promise
     if (offset > pos) await nextTurn(undefined, { signal });
     written += data.write(payload.slice(offset, Math.min(offset + decodeChunk, plainEnd)), written, 'base64');
   }
-  let carry = '';
+  let carry = '', sinceYield = 0;
   for (const chunk of chunks) {
-    if (written) await nextTurn(undefined, { signal });
-    const encoded = carry + chunk;
-    const end = encoded.length - encoded.length % 4;
-    written += data.write(encoded.slice(0, end), written, 'base64');
-    carry = encoded.slice(end);
+    if (sinceYield >= decodeChunk) {
+      await nextTurn(undefined, { signal });
+      sinceYield = 0;
+    }
+    sinceYield += chunk.length;
+    let start = 0;
+    if (carry) {
+      start = Math.min(4 - carry.length, chunk.length);
+      carry += chunk.slice(0, start);
+      if (carry.length < 4) continue;
+      written += data.write(carry, written, 'base64');
+    }
+    const end = chunk.length - (chunk.length - start) % 4;
+    if (end > start) written += data.write(chunk.slice(start, end), written, 'base64');
+    carry = chunk.slice(end);
   }
   return [data, ...type];
 }
 let lookupMime: ((name: string) => string | false) | undefined;
+const imageExtensions = new Map([
+  ['.png', 'image/png'], ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'],
+  ['.gif', 'image/gif'], ['.webp', 'image/webp'],
+]);
 function mime(name: string): string {
+  if (!lookupMime) {
+    const common = imageExtensions.get(extname(name).toLowerCase());
+    if (common) return common;
+  }
   lookupMime ??= (createRequire(import.meta.url)('mime-types') as { lookup(name: string): string | false }).lookup;
   return lookupMime(name) || 'application/octet-stream';
 }
@@ -154,7 +173,8 @@ export function registerAttachments(tools: ToolRegistry, sites: SiteRegistry, st
         if (filename != null && row.filename !== filename) continue;
         matched++;
         if (output === 'count' || matched <= offset || (limit != null && attachments.length >= limit)) continue;
-        if (output === 'table') attachments.push(columns.map(key => attachmentValue(row, key)));
+        if (output === 'ids') attachments.push(row.id ?? null);
+        else if (output === 'table') attachments.push(columns.map(key => attachmentValue(row, key)));
         else attachments.push(fields ? projectAttachment(row, fields) : formatAttachment(row));
       }
       if (output === 'count') return { total_attachments: total, ...(filename != null && { matched_attachments: matched }) };
