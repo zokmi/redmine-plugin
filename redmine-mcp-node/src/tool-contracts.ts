@@ -107,6 +107,7 @@ export const contracts = {
       fields: selectFields(detailColumns, '只讀指定基本欄及 id、updated_on。不可併用摘要、概述模式、關聯或歷程分頁。'),
       description_only: defaulted(boolean('只讀完整概述、單號與更新時間。不可併用摘要、指定章節、關聯或歷程分頁。'), false),
       journals_only: defaulted(boolean('只回傳歷程頁與工單識別，include 須含 journals。'), false),
+      journal_fields: selectFields(['id','user','created_on','notes','details'] as const, 'include 須含 journals。歷程每筆保留 id 及所選欄，分頁順序照舊。'),
       compact_journal_values: defaulted(boolean('include 須含 journals。原值_ref／新值_ref 是該站本頁 journal_detail_values 的零起算索引，其餘原值／新值直接讀取。'), false),
       journals_offset: defaulted(integer('從最新紀錄跳過幾筆；以 journals_next_offset 讀較早一批。', { minimum: 0 }), 0),
       journals_snapshot: nullable(string('續讀時帶入該站的快照，把 journals_next_offset 填入 journals_offset，' +

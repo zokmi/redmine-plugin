@@ -114,6 +114,10 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.equal(schema.properties.description_only?.type, 'boolean');
   assert.equal(schema.properties.description_only.default, false);
   delete schema.properties.description_only;
+  const journalFields = schema.properties.journal_fields;
+  assert.deepEqual(journalFields?.anyOf, [{ type:'array', items:{type:'string',enum:['id','user','created_on','notes','details']}, minItems:1 }, {type:'null'}]);
+  assert.equal(journalFields.default,null);
+  delete schema.properties.journal_fields;
   const compactValues = schema.properties.compact_journal_values;
   assert.equal(compactValues?.type, 'boolean');
   assert.equal(compactValues.default, false);
@@ -1279,4 +1283,10 @@ test('registration captures required fields before parsing defaults and advertis
   assert.equal(Object.getPrototypeOf(bag), Object.prototype);
   assert.equal(bag.__proto__, 'plain');
   assert.equal(bag.constructor, 'text');
+});
+
+test('an SDK client can request just journal note text with the advertised projection', async t => {
+  const client=await connect(t,['one'],()=>ok({issue:{id:7,journals:[{id:3,notes:'<hello>',details:[{name:'wide'}]}]}}));
+  const page=await call(client,'get_issue',{issue_id:7,include:['journals'],journals_only:true,journal_fields:'["notes"]'});
+  assert.deepEqual(page.sites.one.journals,[{id:3,notes:wrapped('&lt;hello&gt;')}]);
 });

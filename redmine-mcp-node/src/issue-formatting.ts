@@ -74,26 +74,27 @@ function summaryText(value: unknown) {
   return typeof value === 'string' ? preview(value, 600, 600) : wrapUntrusted(value);
 }
 
-const journalValueFields = [['old_value', '原值'], ['new_value', '新值']] as const;
-
 function journalValueTable(journals: JsonObject[], start: number, end: number) {
   // A reference adds at most 4 suffix bytes and 10 index digits. Even the
   // shortest wrapped JSON string exceeds 50 bytes. Its second occurrence
   // covers the table header at index zero, and every later duplicate saves bytes.
-  const repeats = new Map<string, boolean>();
+  let repeats: Map<string, boolean> | undefined;
   let hasDuplicates = false;
   function count(value: unknown) {
     if (typeof value !== 'string') return;
+    repeats ??= new Map();
     const prior = repeats.get(value);
     if (prior === undefined) repeats.set(value, false);
     else if (!prior) { repeats.set(value, true); hasDuplicates = true; }
   }
   for (let i = start; i < end; i++) {
-    for (const detail of array(journals[i].details)) {
+    const details = journals[i].details;
+    if (!Array.isArray(details)) continue;
+    for (const detail of details) {
       if (isObject(detail)) { count(detail.old_value); count(detail.new_value); }
     }
   }
-  if (!hasDuplicates) return undefined;
+  if (!hasDuplicates || !repeats) return undefined;
   const indexes = new Map<string, number>();
   const values: unknown[] = [];
   for (const [raw, repeated] of repeats) {
@@ -117,40 +118,51 @@ function pageValueFormatter() {
   };
 }
 
-function formatJournal(raw: JsonObject, summary: boolean, formatValue: (value: unknown) => unknown, indexes?: Map<string, number>): JsonObject {
+type JournalColumns = { user: boolean; created_on: boolean; notes: boolean; details: boolean };
+const allJournalColumns: JournalColumns = { user: true, created_on: true, notes: true, details: true };
+
+function formatJournal(raw: JsonObject, summary: boolean, columns: JournalColumns,
+  formatValue: (value: unknown) => unknown, indexes?: Map<string, number>): JsonObject {
+  const journal: JsonObject = { id: raw.id ?? null };
+  if (columns.user) journal.user = flattenRef(raw.user);
+  if (columns.created_on) journal.created_on = raw.created_on ?? null;
+  if (columns.notes && raw.notes) journal.notes = summary ? summaryText(raw.notes) : wrapUntrusted(raw.notes);
+  if (!columns.details || !Array.isArray(raw.details) || !raw.details.length) return journal;
   const details: JsonObject[] = [];
-  for (const item of array(raw.details)) {
+  for (const item of raw.details) {
     if (!isObject(item)) continue;
     if (!indexes) {
       details.push({ 欄位: item.name ?? null, 原值: formatValue(item.old_value), 新值: formatValue(item.new_value) });
       continue;
     }
     const detail: JsonObject = { 欄位: item.name ?? null };
-    for (const [field, label] of journalValueFields) {
-      const value = item[field];
-      const index = typeof value === 'string' ? indexes.get(value) : undefined;
-      if (index === undefined) detail[label] = formatValue(value);
-      else detail[label + '_ref'] = index;
-    }
+    const oldIndex = typeof item.old_value === 'string' ? indexes.get(item.old_value) : undefined;
+    const newIndex = typeof item.new_value === 'string' ? indexes.get(item.new_value) : undefined;
+    if (oldIndex === undefined) detail.原值 = formatValue(item.old_value);
+    else detail.原值_ref = oldIndex;
+    if (newIndex === undefined) detail.新值 = formatValue(item.new_value);
+    else detail.新值_ref = newIndex;
     details.push(detail);
   }
-  return {
-    id: raw.id ?? null, user: flattenRef(raw.user), created_on: raw.created_on ?? null,
-    ...(raw.notes ? { notes: summary ? summaryText(raw.notes) : wrapUntrusted(raw.notes) } : {}),
-    ...(details.length ? { details } : {}),
-  };
+  if (details.length) journal.details = details;
+  return journal;
 }
 
 const relationKeys = ['id', 'issue_id', 'issue_to_id', 'relation_type', 'delay'];
 
-function journalPage(journals: JsonObject[], summary: boolean, limit: number, offset: number, compact: boolean): JsonObject {
+function journalPage(journals: JsonObject[], summary: boolean, limit: number, offset: number, compact: boolean, fields?: readonly string[] | null): JsonObject {
   if (!journals.length) return {};
   const end = Math.max(0, journals.length - offset);
   const start = Math.max(0, end - limit);
-  const table = compact ? journalValueTable(journals, start, end) : undefined;
+  if (end === 0 && start === 0) return { journals: [], journals_total: journals.length, journals_truncated: true };
+  const columns = fields == null ? allJournalColumns : {
+    user: fields.includes('user'), created_on: fields.includes('created_on'),
+    notes: fields.includes('notes'), details: fields.includes('details'),
+  };
+  const table = compact && columns.details ? journalValueTable(journals, start, end) : undefined;
   const page: JsonObject[] = [];
-  const formatValue = pageValueFormatter();
-  for (let i = start; i < end; i++) page.push(formatJournal(journals[i], summary, formatValue, table?.indexes));
+  const formatValue = columns.details ? pageValueFormatter() : formatJournalValue;
+  for (let i = start; i < end; i++) page.push(formatJournal(journals[i], summary, columns, formatValue, table?.indexes));
   return {
     journals: page,
     ...(table && { journal_detail_values: table.values }),
@@ -161,12 +173,12 @@ function journalPage(journals: JsonObject[], summary: boolean, limit: number, of
 
 export function formatIssueDetail(
   raw: JsonObject,
-  { summary, journals_limit: limit, journals_offset: offset, journals_only, compact_journal_values = false }: {
-    summary: boolean; journals_limit: number; journals_offset: number; journals_only?: boolean; compact_journal_values?: boolean;
+  { summary, journals_limit: limit, journals_offset: offset, journals_only, journal_fields, compact_journal_values = false }: {
+    summary: boolean; journals_limit: number; journals_offset: number; journals_only?: boolean; journal_fields?: readonly string[] | null; compact_journal_values?: boolean;
   },
   journals = records(raw.journals),
 ): JsonObject {
-  const page = journalPage(journals, summary, limit, offset, compact_journal_values);
+  const page = journalPage(journals, summary, limit, offset, compact_journal_values, journal_fields);
   if (journals_only) {
     return {
       id: raw.id ?? null, updated_on: raw.updated_on ?? null, journals_only: true,

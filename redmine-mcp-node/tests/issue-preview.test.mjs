@@ -197,3 +197,32 @@ test('repeated long journal previews remain independent within one call', () => 
   assert.deepEqual(detail.原值,detail.新值); detail.原值.preview='changed';
   assert.notEqual(detail.新值.preview,'changed');
 });
+
+async function issueReadTools(request) {
+  const {registerIssues} = await import('../dist/tools/issues.js');
+  const {createSiteRegistry} = await import('../dist/sites.js');
+  const registry = createSiteRegistry({sites:new Map([['one',{name:'one',url:'https://example.invalid',apiKey:'fixture'}]])},()=>({json:request,close(){}}));
+  const calls = new Map();
+  registerIssues({register(def,handler){calls.set(def.name,async input=>{
+    const args=Object.fromEntries(Object.entries(def.fields).map(([key,field])=>[key,field.read(input[key],key)]));
+    return handler(args,new AbortController().signal);
+  });}},registry);
+  return calls;
+}
+
+test('journal column reads retain pagination and allow a different projection on the same snapshot', async () => {
+  const journals=Array.from({length:4}, (_,i)=>({id:i+1,user:{id:9,name:'<U>'},created_on:'today',
+    notes:'<note'+i+'>',details:[{name:'large',old_value:'s'.repeat(501),new_value:'s'.repeat(501)}]}));
+  let gets=0;
+  const tools=await issueReadTools(async()=>{gets++;return {status:200,data:{issue:{id:1,updated_on:'D',journals}}};});
+  const read=async extra=>(await tools.get('get_issue')({issue_id:1,site:'one',include:['journals'],journals_only:true,journals_limit:2,...extra})).sites.one;
+  const first=await read({journal_fields:['notes'],compact_journal_values:true});
+  assert.deepEqual(first.journals,[{id:3,notes:wrapUntrusted('<note2>')},{id:4,notes:wrapUntrusted('<note3>')}]);
+  assert.equal(first.journals_total,4);assert.equal(first.journals_next_offset,2);assert.equal(first.journal_detail_values,undefined);
+  const next=await read({journal_fields:['user','created_on'],journals_snapshot:first.journals_snapshot,journals_offset:2});
+  assert.deepEqual(next.journals,[1,2].map(id=>({id,user:'&lt;U&gt; (#9)',created_on:'today'})));assert.equal(gets,1);
+  assert.deepEqual((await read({journal_fields:['id']})).journals,[{id:3},{id:4}]);
+  const empty=await read({journal_fields:['details'],journals_offset:20});
+  assert.deepEqual(empty.journals,[]);assert.equal(empty.journals_total,4);
+  await assert.rejects(read({journal_fields:['notes'],include:null}),/include.*journals/);
+});
