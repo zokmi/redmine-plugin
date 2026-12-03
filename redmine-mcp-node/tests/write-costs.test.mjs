@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { attachUploads, issuePayload, verifyPayload } from '../dist/issue-writes.js';
+import { attachUploads, issuePayload, uncheckedFields, verifyPayload } from '../dist/issue-writes.js';
 import { pythonRepr, wrapUntrusted } from '../dist/formatting.js';
 
 test('valid dates skip diagnostic quoting, invalid input still escapes markup', t => {
@@ -73,4 +73,36 @@ test('removing inline code can join parts of an image name regardless of upload 
     attachUploads(payload, images);
     assert.equal(payload.notes, notes);
   }
+});
+
+test('compact verification checks all values while suppressing large mismatch echoes', () => {
+  const sent = '作業紀錄'.repeat(300), actual = '先前內容'.repeat(300);
+  const verified = verifyPayload({description:sent, status_id:1, notes:'a'}, {description:actual,status:{id:1}}, true);
+  assert.deepEqual(verified, {applied:['status_id'], ignored:[{field:'description'}], unchecked:['notes']});
+  assert.ok(!JSON.stringify(verified).includes(sent));
+});
+
+test('multi-field verification only reads requested values and uses the last duplicate', () => {
+  const other = {id:9,get value(){ assert.fail('read unrelated custom field'); }};
+  const result = verifyPayload({custom_fields:[{id:2,value:'last'}, {id:3,value:'yo'}]},
+    {custom_fields:[other,{id:2,value:'first'},null,{id:3,value:'yo'},{id:2,value:'last'},other]});
+  assert.deepEqual(result, {applied:['custom_fields'],ignored:[],unchecked:[]});
+});
+
+test('image names with long dotted stems keep their extension without splitting the full name', t => {
+  const filename = 'attachment' + '.a'.repeat(1024) + '.png';
+  const split = String.prototype.split;
+  t.mock.method(String.prototype,'split',function(...args){
+    assert.notEqual(this.valueOf(),filename);
+    return split.apply(this,args);
+  });
+  const payload = {notes:'見附件'};
+  attachUploads(payload,[{token:'demo',filename}]);
+  assert.ok(payload.notes.endsWith('![](' + filename + ')'));
+});
+
+test('standalone unchecked-field classification and custom ID equality preserve existing callers', () => {
+  assert.deepEqual(uncheckedFields({uploads:[],notes:'n',subject:'s'}),['notes','uploads']);
+  const custom_fields = [{id:'4',value:'x'}, {id:4,value:'y'}];
+  assert.deepEqual(verifyPayload({custom_fields},{custom_fields}).ignored,[]);
 });

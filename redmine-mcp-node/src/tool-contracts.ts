@@ -8,6 +8,7 @@ export const defaultJournalLimit = 20;
 // The tools/list contract test covers both the captured legacy schema and its intentional revisions.
 const exactName = nullable(string('精確比對原名，保留所有同名結果。'), { parseJsonStrings: false });
 
+const compactVerification = defaulted(boolean('仍查核所有欄位。未套用時只列欄名與警告，省略送出值、實際值。'), false);
 const selectedCustomIds = list(integer('', { minimum: 1 }), '只回所選自訂欄位的 id、名稱、值清單及工單識別，不可併用其他模式。');
 
 export const contracts = {
@@ -121,6 +122,7 @@ export const contracts = {
     description: '在指定站建立一張工單。先讀 redmine-issue-writing 或 ~/.redmine-issue-guides/SKILL.md 的單別與階段骨架，確認專案與欄位。建單授權只涵蓋建單，依 next_step 執行已獲授權的後續工作。以 verified 確認實際結果，有 warning 勿回報完成。',
     annotations: WRITE,
     fields: {
+      compact_verification: compactVerification,
       project_id: string('專案 identifier 或數字 id（必填）。'),
       subject: string('主旨（必填）。'),
       due_date: string('預計完成日，格式 YYYY-MM-DD（必填）。由開單者決定，不知道就先問，不可自行推定。'),
@@ -141,6 +143,7 @@ export const contracts = {
     description: '在指定站更新一張工單，只送提供的欄位。updated 與 fields 只表示已送出，實際結果看 verified。ignored 為未套用欄位，有 warning 勿回報完成。',
     annotations: WRITE,
     fields: {
+      compact_verification: compactVerification,
       issue_id: integer('要更新的 issue 編號（必填）。'),
       site: writeSite,
       subject: nullable(string('主旨，未提供則不異動。')),

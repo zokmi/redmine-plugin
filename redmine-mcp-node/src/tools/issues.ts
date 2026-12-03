@@ -132,7 +132,7 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     return { issue_id, found_in: result.foundIn, sites: result.payload };
   });
 
-  tools.register(contracts.create_issue, async ({ site, uploads, ...fields }, signal) => {
+  tools.register(contracts.create_issue, async ({ site, uploads, compact_verification, ...fields }, signal) => {
     const [siteName, target] = sites.resolveForWrite(site);
     if (!fields.subject.trim()) throw new ToolError('subject 不可為空白');
     const issue = issuePayload(fields);
@@ -148,14 +148,14 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     const raw = await requestObject(target, 'POST', '/issues.json', { signal, body: { issue } })
       .finally(() => snapshots.invalidate(target));
     const created = object(raw.issue);
-    const verified = verifyPayload(issue, created);
+    const verified = verifyPayload(issue, created, compact_verification);
     return {
       site: siteName, id: created.id ?? null, subject: wrapUntrusted(created.subject),
-      uploads: attached, verified, next_step: createNextStep, ...warningFor(verified),
+      uploads: attached, verified, next_step: createNextStep, ...warningFor(verified, compact_verification),
     };
   });
 
-  tools.register(contracts.update_issue, async ({ issue_id, site, notes, uploads, ...fields }, signal) => {
+  tools.register(contracts.update_issue, async ({ issue_id, site, notes, uploads, compact_verification, ...fields }, signal) => {
     const [siteName, target] = sites.resolveForWrite(site);
     const issue = issuePayload(fields);
     if (notes?.trim()) issue.notes = notes;
@@ -166,14 +166,14 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     const affectedIssue = keys.some(key => hierarchyFields.has(key)) ? undefined : issue_id;
     await requestJson(target, 'PUT', path, { signal, body: { issue } })
       .finally(() => snapshots.invalidate(target, affectedIssue, keys.includes('subject')));
-    const unchecked = uncheckedFields(issue);
+    const unchecked = uncheckedFields(issue, keys);
     let verified: ReturnType<typeof verifyPayload>;
     if (keys.length === unchecked.length) {
       verified = { applied: [], ignored: [], unchecked };
     } else {
       try {
         const raw = await requestObject(target, 'GET', path, { signal });
-        verified = verifyPayload(issue, object(raw.issue));
+        verified = verifyPayload(issue, object(raw.issue), compact_verification, unchecked);
       } catch (error) {
         // The update succeeded. Keep the write result even when the later verification fails.
         const detail = error instanceof TransportError
@@ -183,7 +183,7 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
       }
     }
     return {
-      site: siteName, issue_id, updated: true, fields: keys, verified, ...warningFor(verified),
+      site: siteName, issue_id, updated: true, fields: keys, verified, ...warningFor(verified, compact_verification),
     };
   });
 

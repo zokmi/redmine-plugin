@@ -1,4 +1,4 @@
-import { array, isObject, neutralizeUntrustedMarkers, object, pythonRepr, pythonString, records, wrapUntrusted, type JsonObject } from './formatting.js';
+import { array, isObject, neutralizeUntrustedMarkers, object, pythonRepr, pythonString, wrapUntrusted, type JsonObject } from './formatting.js';
 import { ToolError } from './tool-registry.js';
 
 const uploadKeys = ['token', 'filename', 'content_type', 'description'];
@@ -21,8 +21,8 @@ function embedImages(text: string, uploads: Upload[]): string {
   for (const { filename, content_type: mime } of uploads) {
     if (!filename) continue;
     const contentType = mime?.trim().toLowerCase();
-    const extension = filename.includes('.') ? filename.split('.').at(-1)?.toLowerCase() : undefined;
-    const isImage = contentType ? contentType.startsWith('image/') : extension && imageExtensions.has(extension);
+    const dot = contentType ? -1 : filename.lastIndexOf('.');
+    const isImage = contentType ? contentType.startsWith('image/') : dot >= 0 && imageExtensions.has(filename.slice(dot + 1).toLowerCase());
     if (!isImage) continue;
     // Removing a code span can join parts of a filename. Plain notes need no stripping.
     prose ??= text.includes('`') || text.includes('~~~') ? text.replace(fencedBlock, '').replace(inlineCode, '') : text;
@@ -120,24 +120,29 @@ function customFieldId(key: string): number {
   return number;
 }
 
-export function issuePayload({
-  project_id, subject, description, tracker_id, status_id, priority_id, assigned_to_id, parent_issue_id,
-  done_ratio, start_date, due_date, custom_fields,
-}: {
+const issueFields = [
+  'project_id','subject','description','tracker_id','status_id','priority_id','assigned_to_id','parent_issue_id',
+  'done_ratio','start_date','due_date',
+] as const;
+
+export function issuePayload(fields: {
   project_id?: string; subject: string | null; description: string | null; tracker_id: number | null;
   status_id: number | null; priority_id: number | null; assigned_to_id: number | null; parent_issue_id: number | null;
   done_ratio?: number | null; start_date: string | null; due_date: string | null; custom_fields: JsonObject | null;
 }): JsonObject {
-  validateDate(start_date, 'start_date');
-  validateDate(due_date, 'due_date');
-  validateDescription(description);
-  const fields = {
-    project_id, subject, description, tracker_id, status_id, priority_id, assigned_to_id, parent_issue_id,
-    done_ratio, start_date, due_date,
-  };
-  const payload = Object.fromEntries(Object.entries(fields).filter(([, value]) => value != null));
-  const customFields = Object.entries(custom_fields ?? {}).map(([id, value]) => ({ id: customFieldId(id), value }));
-  return customFields.length ? { ...payload, custom_fields: customFields } : payload;
+  validateDate(fields.start_date, 'start_date');
+  validateDate(fields.due_date, 'due_date');
+  validateDescription(fields.description);
+  const payload: JsonObject = {};
+  for (const key of issueFields) {
+    const value = fields[key];
+    if (value != null) payload[key] = value;
+  }
+  if (fields.custom_fields) {
+    const customFields = Object.entries(fields.custom_fields).map(([id, value]) => ({id: customFieldId(id), value}));
+    if (customFields.length) payload.custom_fields = customFields;
+  }
+  return payload;
 }
 
 const nestedIds = new Map([
@@ -148,7 +153,7 @@ const comparable = new Set([
   ...nestedIds.keys(), 'subject', 'start_date', 'due_date', 'done_ratio', 'project_id', 'description', 'custom_fields',
 ]);
 
-type Ignored = { field: string; sent: unknown; actual: unknown };
+type Ignored = { field: string; sent?: unknown; actual?: unknown };
 type Verification = { unchecked: string[] } & ({ applied: string[]; ignored: Ignored[] } | { error: string });
 
 function sameValue(sent: unknown, actual: unknown): boolean {
@@ -179,11 +184,27 @@ function ignoredCustomFields(sent: CustomField[], actual: unknown): Ignored[] {
     }
     return sameValue(value, current) ? [] : [{ field: 'custom_field_' + id, sent: value, actual: current }];
   }
-  const byId = new Map(records(actual).map(({ id, value }) => [id, value]));
-  return sent.flatMap(({ id, value }) => {
-    const current = byId.get(id);
-    return sameValue(value, current) ? [] : [{ field: `custom_field_${id}`, sent: value, actual: current }];
-  });
+  // Resolve only requested IDs. Walking backwards preserves last-match semantics
+  // and lets a sparse update stop as soon as every requested field is found.
+  const missing = Symbol();
+  const byId = new Map<unknown, unknown>();
+  for (const { id } of sent) byId.set(id, missing);
+  let remaining = byId.size;
+  const rows = array(actual);
+  for (let i = rows.length - 1; i >= 0 && remaining; i--) {
+    const row = rows[i];
+    if (isObject(row) && byId.get(row.id) === missing) {
+      byId.set(row.id, row.value);
+      remaining--;
+    }
+  }
+  const ignored: Ignored[] = [];
+  for (const { id, value } of sent) {
+    const found = byId.get(id);
+    const current = found === missing ? undefined : found;
+    if (!sameValue(value, current)) ignored.push({field: 'custom_field_' + id, sent: value, actual: current});
+  }
+  return ignored;
 }
 
 function checkedValue(field: string, sent: unknown, issue: JsonObject): Ignored[] {
@@ -200,8 +221,8 @@ function checkedValue(field: string, sent: unknown, issue: JsonObject): Ignored[
   return same ? [] : [{ field, sent, actual }];
 }
 
-export function uncheckedFields(payload: JsonObject): string[] {
-  return Object.keys(payload).filter((field) => !comparable.has(field)).sort();
+export function uncheckedFields(payload: JsonObject, sortedKeys = Object.keys(payload).sort()): string[] {
+  return sortedKeys.filter(field => !comparable.has(field));
 }
 
 function formattedIgnoredValue(value: unknown): unknown {
@@ -212,26 +233,31 @@ function formattedIgnoredValue(value: unknown): unknown {
   return value ?? null;
 }
 
-export function verifyPayload(payload: JsonObject, issue: JsonObject): Verification {
-  const unchecked = uncheckedFields(payload);
+export function verifyPayload(payload: JsonObject, issue: JsonObject, compact = false, knownUnchecked?: string[]): Verification {
+  const unchecked = knownUnchecked ?? [];
   if (!Object.keys(issue).length) {
-    return { error: 'Redmine 未回傳 issue 內容，本次無法確認欄位是否實際套用', unchecked };
+    return { error: 'Redmine 未回傳 issue 內容，本次無法確認欄位是否實際套用', unchecked: knownUnchecked ?? uncheckedFields(payload) };
   }
   const applied: string[] = [];
   const ignored: Ignored[] = [];
   for (const [field, sent] of Object.entries(payload)) {
-    if (!comparable.has(field)) continue;
+    if (!comparable.has(field)) {
+      if (!knownUnchecked) unchecked.push(field);
+      continue;
+    }
     const mismatches = checkedValue(field, sent, issue);
     if (!mismatches.length) applied.push(field);
     for (const item of mismatches) {
-      ignored.push({ field: item.field, sent: formattedIgnoredValue(item.sent), actual: formattedIgnoredValue(item.actual) });
+      ignored.push(compact ? {field: item.field} :
+        { field: item.field, sent: formattedIgnoredValue(item.sent), actual: formattedIgnoredValue(item.actual) });
     }
   }
-  return { applied: applied.sort(), ignored, unchecked };
+  return { applied: applied.sort(), ignored, unchecked: knownUnchecked ?? unchecked.sort() };
 }
 
-export function warningFor(verified: Verification): { warning: string } | Record<string, never> {
+export function warningFor(verified: Verification, compact = false): { warning: string } | Record<string, never> {
   if (!('ignored' in verified) || !verified.ignored.length) return {};
+  if (compact) return {warning: 'verified.ignored 列出未套用的欄位，請確認權限與專案設定後重送，勿回報完成。'};
   const detail = verified.ignored.map(({ field, sent, actual }) =>
     `${field} 未套用（送出 ${pythonRepr(sent)}，實際 ${pythonRepr(actual)}）`,
   ).join('；');

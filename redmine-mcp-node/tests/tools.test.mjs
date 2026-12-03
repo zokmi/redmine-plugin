@@ -83,6 +83,13 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
     assert.deepEqual(props.name?.anyOf,[{type:'string'},{type:'null'}]); assert.equal(props.name.default,null);
     assert.match(props.name.description,key === 'list_projects' ? /當頁.*總數/ : /精確.*同名/); delete props.name;
   }
+  for (const name of ['create_issue','update_issue']) {
+    const props = current.find(tool => tool.name === name).inputSchema.properties;
+    assert.equal(props.compact_verification.type,'boolean');
+    assert.equal(props.compact_verification.default,false);
+    assert.match(props.compact_verification.description,/查核.*欄名.*警告/);
+    delete props.compact_verification;
+  }
   const attachmentFields = current.find(({ name }) => name === 'list_attachments').inputSchema.properties;
   assert.deepEqual(attachmentFields.filename?.anyOf, [{ type: 'string' }, { type: 'null' }]);
   assert.equal(attachmentFields.filename.default, null);
@@ -1310,4 +1317,25 @@ test('narrow issue queries retain per-site counts, access failures and missing i
   const row=await call(client,'get_issue',{issue_id:7,custom_field_ids:'[2]'});
   assert.deepEqual(row.found_in,['ok']);assert.equal(row.sites.missing,null);assert.match(row.sites.denied.error,/403/);
   assert.deepEqual(row.sites.ok.custom_fields,[{id:2,name:'&lt;tag&gt;',value:wrapped('&lt;value&gt;')}]);
+});
+
+test('compact create and update still verify writes without echoing mismatched content', async t => {
+  const calls = [];
+  const original = {...baselineIssue, assigned_to_id:7};
+  const old = '舊版概述'.repeat(300);
+  const created = {id:42, subject:original.subject, project:{identifier:'demo'}, due_date:original.due_date, assigned_to:{id:7},description:old};
+  const client = await connect(t,['one'],(_,method,path,{body}) => {
+    calls.push(method);
+    if (body) assert.equal(Object.hasOwn(body.issue,'compact_verification'),false);
+    return ok(method === 'PUT' ? {} : {issue:created});
+  });
+  const create = await call(client,'create_issue',{...original,compact_verification:true});
+  const update = await call(client,'update_issue',{issue_id:42,description:original.description,notes:'reply',compact_verification:true});
+  for (const item of [create,update]) {
+    assert.deepEqual(item.verified.ignored,[{field:'description'}]);
+    assert.match(item.warning,/未套用/);
+    assert.ok(!JSON.stringify(item).includes(old));
+  }
+  assert.deepEqual(update.verified.unchecked,['notes']);
+  assert.deepEqual(calls,['POST','PUT','GET']);
 });
