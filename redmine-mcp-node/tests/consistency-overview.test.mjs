@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { importFixtureHistory } from '../test-support/git-fixture-history.mjs';
 
 const tool = fileURLToPath(new URL('../../skills/issue-code-consistency-check/scripts/collect_issue_changes.mjs', import.meta.url));
 
@@ -90,6 +91,36 @@ test('overview and patch output are mutually exclusive before Git is invoked', (
   assert.match(result.stderr, /--overview.*--with-diff/);
   assert.equal(result.stdout, '');
   assert.equal(existsSync(trace), false);
+});
+
+test('range overviews read numstat alone and can bound neighboring evidence without losing totals', t => {
+  const repo = mkdtempSync(join(tmpdir(), 'overview-context-'));
+  t.after(() => rmSync(repo, {recursive:true,force:true}));
+  importFixtureHistory(repo, [
+    {message:'#123 #456 original',files:{'before.sql':'x\n','image.bin':'\0abc'}},
+    {message:'manual one',files:{'manual.txt':'1'}},
+    {message:'#456 standalone',files:{'extra.ts':'2'}},
+    {message:'#123 #456 rename',files:{'before.sql':null,'after.sql':'x\n'}},
+    {message:'manual two',files:{'next.txt':'2'}},
+  ]);
+  const trace = join(repo,'.git','overview-trace.jsonl');
+  const args = [tool,'--repo',repo,'--range','main','--issues','123'];
+  const run = (extra,env=process.env) => JSON.parse(execFileSync(process.execPath,[...args,...extra],{env,encoding:'utf8'}));
+  const full = run(['--overview'],{...process.env,GIT_TRACE2_EVENT:trace});
+  const logs = readFileSync(trace,'utf8').trim().split('\n').map(JSON.parse).filter(e=>e.event==='start'&&e.argv.includes('log'));
+  assert.equal(logs.length,1);
+  assert.ok(logs[0].argv.includes('--numstat') && !logs[0].argv.includes('--raw'));
+  const detail = run([]);
+  assert.equal(full.issues['123'].file_count, detail.issues['123'].files.length);
+  for (const field of ['added','deleted']) assert.equal(full.issues['123'][field],detail.issues['123'].files.reduce((n,f)=>n+f[field],0));
+  for (const limit of [0,1,20]) {
+    const sample = run(['--overview','--context-limit',String(limit)]);
+    assert.deepEqual(sample,{...full,context_limit:limit,out_of_scope_counts:{456:3},
+      unlabeled:full.unlabeled.slice(0,limit),out_of_scope_issues:{456:full.out_of_scope_issues['456'].slice(0,limit)}});
+  }
+  for (const extra of [['--context-limit','1'],['--overview','--context-limit','-1']]) {
+    assert.equal(spawnSync(process.execPath,[...args,...extra]).status,1);
+  }
 });
 
 

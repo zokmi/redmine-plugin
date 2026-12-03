@@ -4,7 +4,7 @@ import { isAscii } from 'node:buffer';
 import { parseArgs } from 'node:util';
 
 const options = Object.fromEntries(
-  ['repo', 'range', 'issues', 'commits', 'max-commits', 'max-diff-lines', 'max-total-diff-lines', 'max-total-diff-chars']
+  ['repo', 'range', 'issues', 'commits', 'max-commits', 'max-diff-lines', 'max-total-diff-lines', 'max-total-diff-chars', 'context-limit']
     .map((name) => [name, { type: 'string' }]),
 );
 options['with-diff'] = { type: 'boolean' };
@@ -85,16 +85,36 @@ function fileChanges(block, strict) {
   return stats;
 }
 
-function logArguments(revisions, limit, { rangeHeaders, rangeStats }) {
+function logArguments(revisions, limit, { rangeHeaders, rangeStats, overviewScope }) {
   const fields = ['%H', '%h', '%an', '%ad', '%s', '%b'];
   if (rangeHeaders || rangeStats) fields.push('%P');
   const format = '\x1e' + fields.join('\x1f') + '\x1e';
   const filter = rangeHeaders ? '--no-patch' : rangeStats ? '--diff-merges=off' : '--no-merges';
   return ['log', filter, '--pretty=format:' + format, '--date=short',
-    ...(rangeHeaders ? [] : ['--raw', '--numstat', '-M']), ...(limit ? ['-n' + limit] : []), ...revisions];
+    ...(rangeHeaders ? [] : overviewScope ? ['--numstat', '-M'] : ['--raw', '--numstat', '-M']), ...(limit ? ['-n' + limit] : []), ...revisions];
 }
 
-function parseCommitLog(bytes, { verifyHeaders, rangeHeaders, rangeStats, keepPlaceholder }) {
+function overviewStats(bytes, issues, scope) {
+  const selected = issues.length && (!scope.size || issues.some(id => scope.has(id)));
+  const paths = selected ? [] : undefined;
+  let fileCount = 0, added = 0, deleted = 0;
+  for (const line of splitLines(decode(bytes))) {
+    if (!line) continue;
+    const first = line.indexOf('\t'), second = line.indexOf('\t', first + 1);
+    if (first < 1 || second < 0) return null;
+    const plus = line.slice(0, first), minus = line.slice(first + 1, second);
+    if (!/^(?:-|\d+)$/.test(plus) || !/^(?:-|\d+)$/.test(minus)) return null;
+    fileCount++;
+    if (paths) {
+      paths.push(line.slice(line.lastIndexOf('\t') + 1));
+      if (plus !== '-') added += Number(plus);
+      if (minus !== '-') deleted += Number(minus);
+    }
+  }
+  return { paths, fileCount, added, deleted };
+}
+
+function parseCommitLog(bytes, { verifyHeaders, rangeHeaders, rangeStats, keepPlaceholder, overviewScope }) {
   const countMerges = rangeHeaders || rangeStats;
   const commits = [];
   let merges = 0;
@@ -121,7 +141,11 @@ function parseCommitLog(bytes, { verifyHeaders, rangeHeaders, rangeStats, keepPl
       const [full_hash, hash, author, date, subject, body] = header;
       const issues = issuesIn(subject, body, keepPlaceholder);
       if (rangeHeaders) commits.push({ hash, full_hash, issues });
-      else {
+      else if (overviewScope) {
+        const totals = overviewStats(changes, issues, overviewScope);
+        if (!totals) return null;
+        commits.push({ hash, full_hash, subject, issues, totals });
+      } else {
         const files = fileChanges(decode(changes), rangeStats);
         if (!files) return null;
         commits.push({ hash, full_hash, author, date, subject, body: body.trim(), issues, files });
@@ -136,8 +160,8 @@ function readCommitLog(repo, revisions, limit, options = {}) {
   return parseCommitLog(git(repo, logArguments(revisions, limit, options), false, options.input), options);
 }
 
-async function readRangeStats(repo, revision) {
-  const options = { verifyHeaders: true, rangeStats: true };
+async function readRangeStats(repo, revision, overviewScope) {
+  const options = { verifyHeaders: true, rangeStats: true, overviewScope };
   const args = logArguments(['--stdin', revision], undefined, options);
   const child = spawn('git', ['-C', repo, ...args], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
   const closed = new Promise(resolve => { child.once('error', resolve); child.once('close', resolve); });
@@ -424,7 +448,7 @@ async function resolve(repo, args, wanted, limit) {
     // merge message, unsupported output, or Git error replays the original walks.
     if (!args['scoped-file-stats'] && !limit && /^[\p{L}\p{N}_][\p{L}\p{N}_./~^-]*$/u.test(args.range)) {
       try {
-        range = await readRangeStats(repo, args.range);
+        range = await readRangeStats(repo, args.range, args.overview ? new Set(wanted) : undefined);
       } catch { /* Replay with the original error and formatting semantics. */ }
     }
     if (!range) {
@@ -663,6 +687,12 @@ function issueOverview(commits) {
   let added = 0;
   let deleted = 0;
   for (const commit of commits) {
+    if (commit.totals) {
+      for (const path of commit.totals.paths) paths.add(path);
+      added += commit.totals.added;
+      deleted += commit.totals.deleted;
+      continue;
+    }
     for (const file of commit.files) {
       paths.add(file.path);
       added += file.added ?? 0;
@@ -701,11 +731,13 @@ function issueDetail(commits) {
   return { commits, files };
 }
 
-function collect(repo, args, wanted, range, limits) {
+function collect(repo, args, wanted, range, limits, contextLimit) {
   const groups = new Map();
   const scope = new Set(wanted);
   const outOfScope = new Map();
   const unlabeled = [];
+  let unlabeledCount = 0;
+  const outOfScopeCounts = contextLimit === undefined ? null : Object.create(null);
   const selected = args['diff-path'] ? new Set(args['diff-path']) : null;
   const usedForDiff = args['with-diff'] ? new Set() : null;
   function forOutput(commit) {
@@ -721,12 +753,17 @@ function collect(repo, args, wanted, range, limits) {
   }
   for (const commit of range.commits) {
     if (!commit.issues.length) {
-      unlabeled.push(args.overview ? { full_hash: commit.full_hash, subject: commit.subject, file_count: commit.files.length } : forOutput(commit));
+      unlabeledCount++;
+      if (contextLimit === undefined || unlabeledCount <= contextLimit) {
+        unlabeled.push(args.overview ? { full_hash: commit.full_hash, subject: commit.subject, file_count: commit.totals?.fileCount ?? commit.files.length } : forOutput(commit));
+      }
     }
     for (const issue of commit.issues) {
       if (scope.size && !scope.has(issue)) {
         if (!outOfScope.has(issue)) outOfScope.set(issue, []);
-        outOfScope.get(issue).push(commit.hash);
+        const hashes = outOfScope.get(issue);
+        if (outOfScopeCounts) outOfScopeCounts[issue] = (outOfScopeCounts[issue] ?? 0) + 1;
+        if (contextLimit === undefined || hashes.length < contextLimit) hashes.push(commit.hash);
       } else {
         group(issue).push(forOutput(commit));
       }
@@ -749,7 +786,11 @@ function collect(repo, args, wanted, range, limits) {
   }
   const output = { repo, mode: range.mode, spec: range.spec, merge_commits: range.merges, ...(args.overview && { overview: true }), issues,
     unlabeled, out_of_scope_issues: Object.fromEntries(outOfScope),
-    summary: { issue_count: groups.size, commit_count: range.commits.length, unlabeled_count: unlabeled.length } };
+    summary: { issue_count: groups.size, commit_count: range.commits.length, unlabeled_count: unlabeledCount } };
+  if (outOfScopeCounts) {
+    output.context_limit = contextLimit;
+    output.out_of_scope_counts = outOfScopeCounts;
+  }
   if (selected) output.diff_paths = [...selected];
   if (args['with-diff']) output.diff_budget = addDiffs(repo, [...groups.values(), unlabeled], limits, selected);
   return output;
@@ -764,10 +805,12 @@ function integer(raw, name, fallback) {
 try {
   const { values: args } = parseArgs({ options });
   if (args.help) {
-    console.log('node collect_issue_changes.mjs [--repo DIR] --range REV|--issues IDS|--commits REFS [--scoped-file-stats] [--max-commits N] [--overview | --with-diff [--diff-path PATH]...] [--max-diff-lines N] [--max-total-diff-lines N] [--max-total-diff-chars N] [--pretty]');
+    console.log('node collect_issue_changes.mjs [--repo DIR] --range REV|--issues IDS|--commits REFS [--scoped-file-stats] [--max-commits N] [--overview [--context-limit N] | --with-diff [--diff-path PATH]...] [--max-diff-lines N] [--max-total-diff-lines N] [--max-total-diff-chars N] [--pretty]\n--context-limit 限制未標號提交與各範圍外單號的提交範例數，保留實際筆數。');
   } else {
     if (args.overview && args['with-diff']) throw new Error('--overview 與 --with-diff 請擇一使用');
     if (args['diff-path'] && !args['with-diff']) throw new Error('--diff-path 需要 --with-diff');
+    const contextLimit = integer(args['context-limit'], 'context-limit');
+    if (contextLimit !== undefined && (!args.overview || contextLimit < 0)) throw new Error('--context-limit 需要 --overview 與非負整數');
     const repo = args.repo ?? '.';
     const wanted = csv(args.issues).map((id) => id.replace(/^#+/, ''));
     if (args['scoped-file-stats'] && (!args.range || !wanted.length || args.commits)) {
@@ -778,7 +821,7 @@ try {
       totalChars: integer(args['max-total-diff-chars'], 'max-total-diff-chars', 48000) };
     if (Math.min(...Object.values(limits)) < 1) throw new Error('diff 行數上限必須大於 0');
     const range = await resolve(repo, args, wanted, integer(args['max-commits'], 'max-commits'));
-    console.log(JSON.stringify(collect(repo, args, wanted, range, limits), null, args.pretty ? 2 : undefined));
+    console.log(JSON.stringify(collect(repo, args, wanted, range, limits, contextLimit), null, args.pretty ? 2 : undefined));
   }
 } catch (error) {
   console.error(error.message);
