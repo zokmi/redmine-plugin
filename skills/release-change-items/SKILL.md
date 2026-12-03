@@ -37,7 +37,7 @@ changes=$(mktemp /tmp/release-changes.XXXXXXXX) &&
 node "$skill/scripts/map_features.mjs" --repo "$repo" --files-from "$changes"
 ```
 
-`routes` 說明哪些前台路由受影響。`--compact` 回傳單行 JSON，各群組以 `dir + '/' + relative_file` 將 `relative_files` 還原為 repo 相對路徑；`unmapped` 已是 repo 相對路徑。只需先看功能範圍時，加 `--summary --compact` 取得各路由群組的 `file_count` 與完整 `unmapped`；逐檔舉證時使用原始檔案清單。`--list-all` 可盤點所有路由，也支援 `--compact`。
+`routes` 說明哪些前台路由受影響。`--compact` 回傳單行 JSON，各群組以 `dir + '/' + relative_file` 將 `relative_files` 還原為 repo 相對路徑；`unmapped` 已是 repo 相對路徑。只需先看功能範圍時，加 `--summary --compact` 取得各路由群組的 `file_count` 與完整 `unmapped`；逐檔舉證時使用原始檔案清單。`--unmapped-limit N` 可只列排序後前 N 個未映射路徑，`unmapped_count` 仍是完整相異數。`--list-all --compact` 可保存路由索引，同一次程式版本與工作樹重複映射可帶 `--index-from index.json`，路由可能變動時重新產生。
 
 對 `unmapped` 的共用元件、helper、service 或後端 Controller／BLL，有 `codegraph_explore` 時查呼叫端，或用 `rg`／語言服務查符號、import、DI 與路由，再讀呼叫端確認。設定鍵可能影響單一服務或全站；建置與部署檔依 diff 查相依、編譯、資源與部署流程。純測試或說明通常無正式行為影響，需求明訂時仍列出。動態或跨 repo 關係未能證實時標待確認。
 

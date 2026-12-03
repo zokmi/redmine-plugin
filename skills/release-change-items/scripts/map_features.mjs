@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, posix, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
-const help = '用法：node map_features.mjs [--repo 目錄] [--files 路徑 ...] [--files-from changes.json | -] [--list-all | --summary] [--compact]';
+const help = '用法：node map_features.mjs [--repo 目錄] [--files 路徑 ...] [--files-from changes.json | -] [--list-all | --summary] [--index-from index.json] [--unmapped-limit N] [--compact]';
 const skip = new Set(['node_modules', 'dist', '.git', 'bin', 'obj', '.angular']);
 const routingFile = /(routing\.module\.ts|(^|[/\\])routes\.ts)$/i;
 function normalize(path) {
@@ -38,10 +38,19 @@ function buildIndex(repo) {
     let text;
     try { text = readFileSync(file, 'utf8'); } catch { continue; }
     const base = dirname(file);
-    const resolved = new Map();
+    const resolved = new Map(), folders = new Map();
     function directoryOf(spec) {
-      if (!resolved.has(spec)) resolved.set(spec, normalize(relative(repo, join(base, dirname(spec)))));
-      return resolved.get(spec);
+      let dir = resolved.get(spec);
+      if (dir === undefined) {
+        const folder = dirname(spec);
+        dir = folders.get(folder);
+        if (dir === undefined) {
+          dir = normalize(relative(repo, join(base, folder)));
+          folders.set(folder, dir);
+        }
+        resolved.set(spec, dir);
+      }
+      return dir;
     }
     if (text.includes('component')) {
       const components = new Map();
@@ -91,7 +100,37 @@ function buildIndex(repo) {
   return { byDir, routesFor };
 }
 
-function mapFiles(index, paths, compact, summary, routesFor) {
+function savedIndex(source) {
+  const { index } = JSON.parse(readFileSync(source === '-' ? 0 : source, 'utf8'));
+  if (!index || Array.isArray(index) || typeof index !== 'object') throw new Error('--index-from 需要 --list-all 的 index 物件');
+  const byDir = new Map(Object.entries(index));
+  for (const routes of byDir.values()) {
+    if (!Array.isArray(routes) || !routes.every(route => typeof route === 'string')) throw new Error('--index-from 路由必須是字串陣列');
+  }
+  return { byDir, routesFor: dir => byDir.get(dir) };
+}
+
+function unmappedPaths(missing, limit) {
+  if (limit === undefined || limit >= missing.size) return sortPaths([...missing]);
+  if (limit === 0) return [];
+  // For a short preview keep only the smallest BMP paths. Unpaired surrogates
+  // can tie in UTF-8, so delegate those inputs to the same stable full sort.
+  if (limit <= 32 && missing.size > 8 * limit) {
+    const smallest = [];
+    for (const path of missing) {
+      if (/[\ud800-\udfff]/.test(path)) return sortPaths([...missing]).slice(0, limit);
+      if (smallest.length === limit && path >= smallest[limit - 1]) continue;
+      let at = smallest.length;
+      while (at && path < smallest[at - 1]) at--;
+      smallest.splice(at, 0, path);
+      if (smallest.length > limit) smallest.pop();
+    }
+    return smallest;
+  }
+  return sortPaths([...missing]).slice(0, limit);
+}
+
+function mapFiles(index, paths, compact, summary, routesFor, unmappedLimit) {
   // A file directly in a route directory needs no ancestor index. Build it
   // only for indirect queries and stop once another route has visited a parent.
   let containers;
@@ -111,10 +150,9 @@ function mapFiles(index, paths, compact, summary, routesFor) {
     if (dir === '.' || index.has(dir)) return dir;
     const known = owners.get(dir);
     if (known !== undefined) return known;
-    containers ??= containerDirs();
     const visited = [dir];
     let parent = posix.dirname(dir);
-    while (parent !== '.' && (!index.has(parent) || containers.has(parent))) {
+    while (parent !== '.' && (!index.has(parent) || (containers ??= containerDirs()).has(parent))) {
       const owner = owners.get(parent);
       if (owner !== undefined) { parent = owner; break; }
       visited.push(parent);
@@ -152,7 +190,8 @@ function mapFiles(index, paths, compact, summary, routesFor) {
   }
   return {
     routes: routes.sort((a, b) => compare(a.app, b.app) || compare(a.dir, b.dir)),
-    unmapped: sortPaths([...missing]),
+    unmapped: unmappedPaths(missing, unmappedLimit),
+    ...(unmappedLimit !== undefined && { unmapped_count: missing.size }),
   };
 }
 
@@ -169,9 +208,16 @@ function main() {
   }
   const { values: opts } = parseArgs({ args: other, options: {
     repo: { type: 'string', default: '.' }, 'files-from': { type: 'string' },
+    'index-from': { type: 'string' }, 'unmapped-limit': { type: 'string' },
     'list-all': { type: 'boolean' }, compact: { type: 'boolean' }, summary: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   } });
   if (opts.help) { console.log(help); return; }
+  const source = opts['index-from'];
+  const rawLimit = opts['unmapped-limit'];
+  const limit = rawLimit === undefined ? undefined : Number(rawLimit);
+  if (rawLimit !== undefined && (!/^\d+$/.test(rawLimit) || !Number.isSafeInteger(limit))) throw new Error('--unmapped-limit 需要非負整數');
+  if (source === '-' && opts['files-from'] === '-') throw new Error('index 與 files 不能同時從標準輸入讀取');
+  if (opts['list-all'] && (source !== undefined || limit !== undefined)) throw new Error('--index-from 與 --unmapped-limit 用於檔案映射');
   const indent = opts.compact ? 0 : 1;
   if (opts['list-all'] && opts.summary) throw new Error('--summary 與 --list-all 請擇一使用。');
   if (opts['list-all']) {
@@ -200,8 +246,8 @@ function main() {
     files[i] = normalize(files[i]);
     needsRoutes ||= posix.dirname(files[i]) !== '.';
   }
-  const { byDir, routesFor } = needsRoutes ? buildIndex(opts.repo) : { byDir: new Map() };
-  console.log(JSON.stringify({ repo: opts.repo, ...mapFiles(byDir, files, opts.compact, opts.summary, routesFor) }, null, indent));
+  const { byDir, routesFor } = source !== undefined ? savedIndex(source) : needsRoutes ? buildIndex(opts.repo) : { byDir: new Map() };
+  console.log(JSON.stringify({ repo: opts.repo, ...mapFiles(byDir, files, opts.compact, opts.summary, routesFor, limit) }, null, indent));
 }
 
 try { main(); } catch (error) { console.error(error.message); process.exitCode = 1; }

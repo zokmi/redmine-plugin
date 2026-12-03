@@ -482,3 +482,25 @@ test('selected release fields preserve grouped values and commits-only Git skips
   }
   assert.notEqual(invoke('collect_changes',['--repo',repo,'--range','HEAD','--fields','unknown']).status,0);
 });
+
+test('a saved route index reproduces live mapping and bounds the unmapped evidence', t => {
+  const repo = workspace(t);
+  write(repo, 'app/routes.ts',
+    "import { AComponent } from './page/a'; import { BComponent } from './page/b'; const routes = [{path:'a',component:AComponent},{path:'b',component:BComponent}];");
+  const index = join(repo, 'route-index.json');
+  writeFileSync(index,JSON.stringify(run('map_features',['--repo',repo,'--list-all'])));
+  const paths = ['app/page/one.ts',...Array.from({length:140},(_,i)=>'api/file-'+(139-i)+'.ts'),'api/file-5.ts'];
+  const args = ['--repo',repo,'--files',...paths,'--compact'];
+  const full = run('map_features',args);
+  const noScan = `import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';
+    fs.readdirSync = () => { throw Error('unexpected filesystem scan'); }; syncBuiltinESMExports();`;
+  assert.deepEqual(runWithHook('map_features',noScan,[...args,'--index-from',index]),full);
+  for (const n of [0,1,8,120,1000]) {
+    const clipped=run('map_features',[...args,'--index-from',index,'--unmapped-limit',String(n)]);
+    assert.deepEqual(clipped,{...full,unmapped:full.unmapped.slice(0,n),unmapped_count:full.unmapped.length});
+  }
+  assert.deepEqual(run('map_features',[...args,'--index-from','-'],readFileSync(index)),full);
+  assert.notEqual(invoke('map_features',[...args,'--unmapped-limit','-1']).status,0);
+  writeFileSync(index,JSON.stringify({index:{'app/page':[42]}}));
+  assert.notEqual(invoke('map_features',[...args,'--index-from',index]).status,0);
+});
