@@ -1,25 +1,26 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-async function digest(root, names) {
+function digest(root, names) {
   const hash = createHash('sha256');
-  async function visit(name, entry) {
+  function visit(name, entry) {
     const path = join(root, name);
     // stat follows links, including Windows junctions. Ordinary entries already have their type.
-    const type = !entry || entry.isSymbolicLink() ? await stat(path) : entry;
+    const type = !entry || entry.isSymbolicLink() ? statSync(path) : entry;
     if (type.isDirectory()) {
-      const children = await readdir(path, {withFileTypes:true});
+      const children = readdirSync(path, {withFileTypes:true});
       children.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
-      for (const child of children) await visit(name + '/' + child.name, child);
+      for (const child of children) visit(name + '/' + child.name, child);
     } else {
-      const bytes = await readFile(path);
+      const bytes = readFileSync(path);
       hash.update(JSON.stringify([name, bytes.length])).update(bytes);
     }
   }
-  for (const name of names) await visit(name);
+  for (const name of names) visit(name);
   return hash.digest('hex');
 }
 
@@ -28,11 +29,16 @@ function missing(error) {
 }
 
 export async function buildDeployment(deployment, cache, build) {
-  const inputs = await digest(deployment, ['package.json', 'package-lock.json', 'tsconfig.json', 'src']);
+  const inputs = digest(deployment, ['package.json', 'package-lock.json', 'tsconfig.json', 'src']);
   const manifest = join(cache, 'checksums'), cached = join(cache, 'dist'), output = join(deployment, 'dist');
   const saved = await readFile(manifest, 'utf8').catch(missing);
   const [original, expected] = saved?.split('\n') ?? [];
-  if (inputs === original && expected && expected === await digest(cache, ['dist']).catch(missing)) {
+  let restored = false;
+  if (inputs === original && expected) {
+    try { restored = expected === digest(cache, ['dist']); }
+    catch (error) { missing(error); }
+  }
+  if (restored) {
     await cp(cached, output, {recursive:true, force:false, errorOnExist:true});
     return 'restored';
   }
@@ -40,7 +46,7 @@ export async function buildDeployment(deployment, cache, build) {
   // All deployments of this test share its first successful fixture build.
   // A different set of staged inputs always goes through npm.
   if (!original || original === inputs) {
-    const checksum = await digest(deployment, ['dist']);
+    const checksum = digest(deployment, ['dist']);
     await mkdir(cache, {recursive:true});
     await rm(cached, {recursive:true, force:true});
     await cp(output, cached, {recursive:true});

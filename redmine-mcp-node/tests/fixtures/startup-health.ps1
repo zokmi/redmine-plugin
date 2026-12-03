@@ -1,9 +1,8 @@
 param([string]$Installer, [int]$Port, [int]$OwnerPid)
 $ErrorActionPreference = 'Stop'
-$tree = [Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$null, [ref]$null)
-foreach ($fn in $tree.FindAll({ param($ast) $ast -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
-    . ([scriptblock]::Create($fn.Extent.Text))
-}
+. (& (Join-Path $PSScriptRoot 'installer-functions.ps1') $Installer @(
+    'Get-PortListeners','Listener-Owned','Get-ProbeTimeoutSeconds','Test-Authorized'
+))
 
 function Assert-Probe([string]$scenario, [bool]$valid, [bool]$retry, [bool]$proxyFailure, [int]$expectedOwner = $OwnerPid) {
     $token = $scenario

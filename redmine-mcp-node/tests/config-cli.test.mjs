@@ -4,6 +4,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { editConfig } from '../dist/config-cli.js';
 
 test('config show reads legacy and multisite files without exposing API keys', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'redmine-cli-'));
@@ -53,8 +54,7 @@ test('config set-site updates description without altering other fields', async 
   try {
     const file = join(dir, 'config.toml');
     await writeFile(file, '[sites.main]\nurl = "https://example.test"\napi_key = "secret-value"\ndescription = "old#key#fragment" # comment\n');
-    const result = spawnSync(process.execPath, ['dist/cli.js', 'config', 'set-site', 'main', '--description', 'new', '--yes'], {env:{...process.env, REDMINE_CONFIG:file},encoding:'utf8'});
-    assert.equal(result.status, 0, result.stderr);
+    await editConfig(['set-site', 'main', '--description', 'new', '--yes'], {...process.env, REDMINE_CONFIG:file});
     const text = await (await import('node:fs/promises')).readFile(file, 'utf8');
     assert.match(text, /description = "new" # comment/);
     assert.match(text, /api_key = "secret-value"/);
@@ -86,8 +86,7 @@ test('set-global preserves unrelated multiline TOML verbatim', async () => {
     const file = join(dir, 'config.toml');
     const source = 'note = """first\n[sites.fake]\nmax_attachment_mb = 999\nlast"""\nmax_attachment_mb = 10\n[sites.main]\nurl = "https://example.test"\napi_key = "secret-value"\n';
     await writeFile(file, source);
-    const result = spawnSync(process.execPath, ['dist/cli.js','config','set-global','--max-attachment-mb','20','--yes'], {env:{...process.env,REDMINE_CONFIG:file},encoding:'utf8'});
-    assert.equal(result.status, 0, result.stderr);
+    await editConfig(['set-global', '--max-attachment-mb', '20', '--yes'], {...process.env, REDMINE_CONFIG:file});
     const text = await (await import('node:fs/promises')).readFile(file,'utf8');
     assert.equal(text, source.replace('max_attachment_mb = 10','max_attachment_mb = 20'));
   } finally { await rm(dir,{recursive:true,force:true}); }
@@ -202,8 +201,7 @@ test('set-global accepts repeated --clear for the supported global key', async (
   try {
     const file = join(dir, 'config.toml');
     await writeFile(file, 'max_attachment_mb = 10\n[sites.main]\nurl = "https://example.test"\napi_key = "secret-value"\n');
-    const result = spawnSync(process.execPath, ['dist/cli.js','config','set-global','--clear','max_attachment_mb','--clear','max_attachment_mb','--yes'], {env:{...process.env,REDMINE_CONFIG:file},encoding:'utf8'});
-    assert.equal(result.status, 0, result.stderr);
+    await editConfig(['set-global', '--clear', 'max_attachment_mb', '--clear', 'max_attachment_mb', '--yes'], {...process.env, REDMINE_CONFIG:file});
     assert.doesNotMatch(await (await import('node:fs/promises')).readFile(file,'utf8'), /max_attachment_mb/);
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
@@ -243,8 +241,8 @@ test('clearing a field retains its inline comment', async () => {
   const {readFile} = await import('node:fs/promises'); const dir = await mkdtemp(join(tmpdir(), 'redmine-cli-'));
   try {
     const file = join(dir,'config.toml'); await writeFile(file,'[sites.main]\nurl = "https://example.test"\napi_key = "fixture-key"\ndescription = "something # value" # keep this note\n');
-    const result = spawnSync(process.execPath,['dist/cli.js','config','set-site','main','--clear-description','--yes'],{env:{...process.env,REDMINE_CONFIG:file},encoding:'utf8'});
-    assert.equal(result.status,0,result.stderr); const text = await readFile(file,'utf8'); assert.match(text,/^\s*# keep this note$/m); assert.doesNotMatch(text,/description/);
+    await editConfig(['set-site', 'main', '--clear-description', '--yes'], {...process.env, REDMINE_CONFIG:file});
+    const text = await readFile(file,'utf8'); assert.match(text,/^\s*# keep this note$/m); assert.doesNotMatch(text,/description/);
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
 
@@ -252,8 +250,8 @@ test('removing a site retains its standalone and inline comments', async () => {
   const {readFile} = await import('node:fs/promises'); const dir = await mkdtemp(join(tmpdir(), 'redmine-cli-'));
   try {
     const file = join(dir,'config.toml'); await writeFile(file,'[sites.main] # site note\n# internal note\nurl = "https://example.test" # url note\napi_key = "fixture-key"\n[sites.other]\nurl = "https://other.test"\napi_key = "other-key"\n');
-    const result = spawnSync(process.execPath,['dist/cli.js','config','remove-site','main','--yes'],{env:{...process.env,REDMINE_CONFIG:file},encoding:'utf8'});
-    assert.equal(result.status,0,result.stderr); const text = await readFile(file,'utf8');
+    await editConfig(['remove-site', 'main', '--yes'], {...process.env, REDMINE_CONFIG:file});
+    const text = await readFile(file,'utf8');
     assert.match(text,/# site note/); assert.match(text,/# internal note/); assert.match(text,/# url note/); assert.doesNotMatch(text,/\[sites.main\]/);
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
@@ -279,8 +277,8 @@ test('removing a site retains comments after multiline values', async () => {
   const {readFile} = await import('node:fs/promises'); const dir = await mkdtemp(join(tmpdir(), 'redmine-cli-'));
   try {
     const file=join(dir,'config.toml'); await writeFile(file,'[sites.main]\nurl = "https://example.test"\napi_key = "fixture-key"\ndescription = """first\n# inside value\nlast""" # keep multiline note\n[sites.other]\nurl = "https://other.test"\napi_key = "other-key"\n');
-    const result=spawnSync(process.execPath,['dist/cli.js','config','remove-site','main','--yes'],{env:{...process.env,REDMINE_CONFIG:file},encoding:'utf8'});
-    assert.equal(result.status,0,result.stderr); const text=await readFile(file,'utf8'); assert.match(text,/# keep multiline note/); assert.doesNotMatch(text,/# inside value/);
+    await editConfig(['remove-site', 'main', '--yes'], {...process.env, REDMINE_CONFIG:file});
+    const text=await readFile(file,'utf8'); assert.match(text,/# keep multiline note/); assert.doesNotMatch(text,/# inside value/);
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
 
@@ -300,8 +298,8 @@ test('site removal keeps array comments without turning string hashes into comme
   const {readFile} = await import('node:fs/promises'); const dir=await mkdtemp(join(tmpdir(),'redmine-cli-'));
   try {
     const file=join(dir,'config.toml'); await writeFile(file,'[sites.main]\nurl = "https://example.test"\napi_key = "fixture-key"\nunknown = [\n  "# not a comment", # first array note\n  "literal \\\" # still string",\n  "ok", # second array note\n]\n[sites.other]\nurl = "https://other.test"\napi_key = "other-key"\n');
-    const result=spawnSync(process.execPath,['dist/cli.js','config','remove-site','main','--yes'],{env:{...process.env,REDMINE_CONFIG:file},encoding:'utf8'});
-    assert.equal(result.status,0,result.stderr); const text=await readFile(file,'utf8'); assert.match(text,/# first array note/); assert.match(text,/# second array note/); assert.doesNotMatch(text,/# not a comment|# still string/);
+    await editConfig(['remove-site', 'main', '--yes'], {...process.env, REDMINE_CONFIG:file});
+    const text=await readFile(file,'utf8'); assert.match(text,/# first array note/); assert.match(text,/# second array note/); assert.doesNotMatch(text,/# not a comment|# still string/);
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
 
@@ -311,8 +309,8 @@ test('site removal recognizes comments after all TOML string forms', async () =>
     const file=join(dir,'config.toml');
     const source = `[sites.main]\nurl = "https://example.test"\napi_key = "fixture-key"\nunknown = [\n  """x # string\nend"""", # after basic\n  '''x # string\nend'''', # after literal\n  '# literal hash', # after single\n]\n[sites.other]\nurl = "https://other.test"\napi_key = "other-key"\n`;
     await writeFile(file,source);
-    const result=spawnSync(process.execPath,['dist/cli.js','config','remove-site','main','--yes'],{env:{...process.env,REDMINE_CONFIG:file},encoding:'utf8'});
-    assert.equal(result.status,0,result.stderr); const text=await readFile(file,'utf8');
+    await editConfig(['remove-site', 'main', '--yes'], {...process.env, REDMINE_CONFIG:file});
+    const text=await readFile(file,'utf8');
     assert.match(text,/# after basic/); assert.match(text,/# after literal/); assert.match(text,/# after single/); assert.doesNotMatch(text,/# string|# literal hash/);
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
