@@ -102,7 +102,7 @@ function bounded(fd: number, max: number): Buffer {
   const data = Buffer.allocUnsafe(size);
   let offset = 0;
   while (offset < size) {
-    const n = readSync(fd, data, offset, Math.min(size - offset, 65536), offset);
+    const n = readSync(fd, data, offset, Math.min(size - offset, 1024 * 1024), offset);
     if (!n) throw new Error('Attachment changed during read');
     offset += n;
   }
@@ -126,8 +126,8 @@ function writeRecord(parent: number, record: ItemRecord, prior?: { fd: number; r
     const fd = file(h, parent, tmp, F.O_RDWR | F.O_CREAT | F.O_EXCL);
     try {
       writeAll(fd, Buffer.from(JSON.stringify(record)));
-      fsyncSync(fd);
       if (prior) {
+        fsyncSync(fd);
         assertRecord(parent, prior.fd, prior.record);
         assertNamed(parent, tmp, fd);
         renameAt(parent, tmp, parent, name);
@@ -196,8 +196,7 @@ async function sweepItem(site: number, records: number, locks: number, key: stri
         assertNamed(archives, zipName, zip);
         if (signature(zip) !== zipStamp) throw new Error('Archive changed');
         removeOwned(item, record.filename, source);
-      }
-      fsyncSync(item);
+      } else fsyncSync(item); // Recovery can start after unlink but before its directory flush.
       const archived: ItemRecord = { ...record, state: 'archived' };
       writeRecord(records, archived, { fd: metadata, record });
       if (!isSweepDue(archived, currentTime)) return;
@@ -210,8 +209,7 @@ async function sweepItem(site: number, records: number, locks: number, key: stri
       assertRecord(records, metadata, record);
       if (signature(zip) !== stamp) throw new Error('Archive changed');
       removeOwned(archives, zipName, zip);
-    }
-    fsyncSync(archives);
+    } else fsyncSync(archives); // Persist an earlier interrupted unlink before removing its record.
     assertRecord(records, metadata, record);
     removeOwned(records, name, metadata);
   });

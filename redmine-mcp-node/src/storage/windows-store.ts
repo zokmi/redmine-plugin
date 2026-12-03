@@ -194,7 +194,10 @@ async function verifyZip(h: H, r: ItemRecord): Promise<void> {
   const { openArchive } = await import('./archive-reader.js');
   const checksum = crc32 ??= selectArchiveCrc32();
   const size = fileSize(h);
-  const zip = await openArchive(size, (start, end) => streamRange(h, start, end));
+  const zip = await openArchive(size, (start, end) => streamRange(h, start, end), (buffer, offset, length, position) => {
+    seekHandle(h, position);
+    return readHandle(h, buffer.subarray(offset, offset + length)).length;
+  });
   try {
     if (zip.entryCount !== 1) throw new Error('Archive entry count mismatch');
     let count = 0;

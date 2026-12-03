@@ -68,7 +68,8 @@ export async function verifyArchive(fd: number, record: ItemRecord): Promise<str
   const { openArchive } = await import('./archive-reader.js');
   const checksum = crc32 ??= selectArchiveCrc32();
   const { signature: stamp, size } = fileSnapshot(fd);
-  const zip = await openArchive(size, (start, end) => range(fd, start, end));
+  const zip = await openArchive(size, (start, end) => range(fd, start, end), async (buffer, offset, length, position) =>
+    (await readAt(fd, buffer, offset, length, position)).bytesRead);
   try {
     if (zip.entryCount !== 1) throw new Error('Unexpected ZIP entry count');
     let entries = 0;
