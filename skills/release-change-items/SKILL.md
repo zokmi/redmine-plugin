@@ -18,10 +18,10 @@ description: 當使用者要整理某次 release／過版的 Redmine 單號、gi
 ```bash
 changes=$(mktemp /tmp/release-changes.XXXXXXXX) &&
   node "$skill/scripts/collect_changes.mjs" --repo "$repo" --range main..release --issues '4590,4432' > "$changes" &&
-  printf '%s\n' "$changes" && cat "$changes" || { unset changes; false; }
+  printf '%s\n' "$changes" && node "$skill/scripts/read_changes.mjs" "$changes" --summary --limit 20 || { unset changes; false; }
 ```
 
-保存成功輸出的暫存路徑，後續映射沿用同一份 JSON 與 repo。只需核對特定證據時，可用 `--fields commits,sql` 等欄位組合，亦可搭配 `--summary`。完整交付須逐類確認。各單的 `sql`、`config`、`code`、`doc`、`build` 都要判讀。`未標號`（含 `#0000`）也會進正式環境，合併填為「無單號」，備註列出相關 commits。
+後續映射與續讀都使用原始暫存檔。概覽有 `next_offset` 時以 `--offset` 續讀。逐單用 `read_changes.mjs "$changes" --issues 4590 --fields commits,sql` 取所需原文。其 `selected_issues` 是篩選條件，`issue_count` 是符合筆數，`source_issue_count` 是原檔總單數。完整交付逐類查核。各單的 `sql`、`config`、`code`、`doc`、`build` 都要判讀。`未標號`（含 `#0000`）也會進正式環境，合併填為「無單號」，備註列出相關 commits。
 
 ## 3. 讀 Redmine 意圖
 

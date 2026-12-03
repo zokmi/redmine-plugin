@@ -32,7 +32,7 @@ for (const file of [
   'skills/issue-code-consistency-check/scripts/consistency_gate.mjs',
   'skills/issue-code-consistency-check/references/bdd-write-gate.md',
   'skills/release-change-items/scripts/collect_changes.mjs',
-  'skills/release-change-items/scripts/map_features.mjs',
+  'skills/release-change-items/scripts/map_features.mjs', 'skills/release-change-items/scripts/read_changes.mjs',
 ]) {
   await readFile(new URL(file, root));
 }

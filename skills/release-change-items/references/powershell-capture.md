@@ -12,7 +12,7 @@ try {
     [IO.File]::WriteAllText($changes, ($json -join "`n") + "`n")
 } finally { [Console]::OutputEncoding = $previousEncoding }
 $changes
-[IO.File]::ReadAllText($changes)
+node "$skill/scripts/read_changes.mjs" "$changes" --summary --limit 20
 ```
 
 步驟 4 可在另一個 PowerShell 呼叫中將 `$changes` 設為這次顯示的路徑。若步驟 2 用 Git Bash，先在其中執行 `cygpath -am "$changes"` 取得 Windows 路徑。
