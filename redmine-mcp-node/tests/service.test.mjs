@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer, connect as connectSocket } from 'node:net';
-import { createServer as createHttpServer } from 'node:http';
+import { createServer as createHttpServer, request } from 'node:http';
 import { createHash } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { mkdir, mkdtemp, readFile, readdir, realpath, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -248,13 +248,67 @@ test('private worker rejects other tokens, limits body and exits on parent pipe 
   const exited = once(proc, 'exit'); proc.stdin.end(); await exited;
 });
 
-test('unexpected worker exit returns 503 then reconnects', {skip: process.platform !== 'win32', timeout: 30000}, async t => {
-  const { execFileSync } = await import('node:child_process');
+test('worker rejects a declared oversize body before upload and accepts fragmented UTF-8 JSON', async t => {
+  const { createWorkerHttp } = await import('../dist/worker-http.js');
+  const service = createWorkerHttp({sites: new Map()}, token);
+  t.after(() => service.close());
+  const port = await service.listen();
+  const headers = {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream'};
+  const options = {host:'127.0.0.1', port, method:'POST', path:'/mcp', agent:false};
+  const oversized = request({...options, headers:{...headers, 'Content-Length':4 * 1024 * 1024 + 1}, signal:AbortSignal.timeout(6000)});
+  t.after(() => oversized.destroy());
+  const rejection = once(oversized, 'response');
+  oversized.flushHeaders();
+  const [rejected] = await rejection;
+  assert.equal(rejected.statusCode, 413);
+  rejected.resume();
+  oversized.destroy();
+
+  const body = Buffer.from(JSON.stringify({jsonrpc:'2.0', id:1, method:'initialize',
+    params:{protocolVersion:'2025-03-26', capabilities:{}, clientInfo:{name:'交界',version:'1'}}}));
+  const cut = body.indexOf(Buffer.from('交')) + 1;
+  const upload = request({...options, headers});
+  const response = once(upload, 'response');
+  await new Promise(resolve => upload.write(body.subarray(0, cut), resolve));
+  upload.end(body.subarray(cut));
+  const [accepted] = await response;
+  assert.equal(accepted.statusCode, 200);
+  assert.ok(accepted.headers['mcp-session-id']);
+  accepted.resume();
+});
+
+test('forwarding preserves end-to-end headers and removes single or multiple connection tokens', async () => {
+  const {forwardedHeaders, hasBearer} = await import('../dist/proxy-headers.js');
+  const fixed = {authorization:'Bearer fixture', 'set-cookie':['one=1','two=2'], 'keep-alive':'timeout=5'};
+  for (const [connection, extra] of [[' close ', {close:'unused'}], ['X-Trace, X-Other', {'x-trace':'one','x-other':'two'}]]) {
+    assert.deepEqual({...forwardedHeaders({...fixed, connection, ...extra})}, {authorization:fixed.authorization, 'set-cookie':fixed['set-cookie']});
+  }
+  const expected = Buffer.from('Bearer fixture');
+  assert.equal(hasBearer(['Bearer fixture'], expected), true);
+  assert.equal(hasBearer(['Bearer café'], Buffer.from('Bearer café')), true);
+  for (const values of [undefined, [], ['Bearer fixture','Bearer fixture'], ['short'], ['Bearer fixturé']]) {
+    assert.equal(hasBearer(values, expected), false);
+  }
+});
+
+test('unexpected worker exit returns 503 then reconnects', {timeout: 30000}, async t => {
+  const recorder = join(sandbox, 'record-worker.mjs');
+  const identity = join(sandbox, 'worker-pid.json');
+  // Record this fixture's own worker before it announces readiness.
+  await writeFile(recorder, `import {writeFileSync} from 'node:fs';
+import {basename} from 'node:path';
+if (basename(process.argv[1]) === 'worker.js') {
+  writeFileSync(${JSON.stringify(identity)}, JSON.stringify({pid:process.pid, parent:process.ppid}));
+}`);
   const port = await freePort();
-  const proc = spawn(process.execPath, [cli, 'serve', '--port', String(port)], {env:{...env, REDMINE_MCP_LOCAL_TOKEN:token}, stdio:['pipe','pipe','pipe']});
+  const proc = spawn(process.execPath, [cli, 'serve', '--port', String(port)], {
+    env:{...env, NODE_OPTIONS:'--import=' + pathToFileURL(recorder).href, REDMINE_MCP_LOCAL_TOKEN:token}, stdio:['pipe','pipe','pipe'],
+  });
   t.after(() => proc.kill()); await ready(proc);
-  const childPid = Number(execFileSync('powershell.exe', ['-NoProfile','-Command', `(Get-CimInstance Win32_Process -Filter "ParentProcessId = ${proc.pid}").ProcessId`], {encoding:'utf8'}).trim());
-  assert.ok(childPid > 0); process.kill(childPid);
+  const child = JSON.parse(await readFile(identity, 'utf8'));
+  assert.equal(child.parent, proc.pid);
+  assert.ok(Number.isInteger(child.pid) && child.pid > 0);
+  process.kill(child.pid);
   const url = new URL(`http://127.0.0.1:${port}/mcp`);
   let status;
   for (let i = 0; i < 30; i++) { status = (await fetch(url, {headers:{Authorization:`Bearer ${token}`}})).status; if (status === 503) break; await new Promise(r => setTimeout(r, 50)); }

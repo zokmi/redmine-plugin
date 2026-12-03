@@ -1,6 +1,7 @@
 // @ts-nocheck
 import { spawn } from 'node:child_process';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
+import { forwardedHeaders, hasBearer } from './proxy-headers.js';
 import { createServer, request } from 'node:http';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +21,7 @@ const expected = Buffer.from(`Bearer ${localToken}`);
 const allowedHosts = new Set([`${host}:${port}`, `localhost:${port}`]);
 const allowedOrigins = new Set([...allowedHosts].map(value => `http://${value}`));
 const workerToken = randomBytes(32).toString('hex');
+const workerAuthorization = `Bearer ${workerToken}`;
 let worker;
 let workerPort;
 let startupTimeout;
@@ -29,18 +31,6 @@ let stopping = false;
 function end(response, status, headers) {
   response.writeHead(status, headers);
   response.end();
-}
-
-function forwardedHeaders(headers) {
-  const copy = { ...headers };
-  const connectionHeaders = (copy.connection ?? '').toLowerCase().split(',');
-  for (const name of [
-    'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
-    'te', 'trailer', 'transfer-encoding', 'upgrade', ...connectionHeaders,
-  ]) {
-    delete copy[name.trim()];
-  }
-  return copy;
 }
 
 const server = createServer((incoming, outgoing) => {
@@ -53,10 +43,7 @@ const server = createServer((incoming, outgoing) => {
   incoming.on('error', abort);
   incoming.on('close', () => { if (!incoming.complete) abort(); });
   if (incoming.url !== '/mcp') return end(outgoing, 404);
-  const auth = incoming.headersDistinct.authorization ?? [];
-  const supplied = Buffer.from(auth[0] ?? '');
-  if (auth.length !== 1 || supplied.length !== expected.length ||
-      !timingSafeEqual(supplied, expected)) {
+  if (!hasBearer(incoming.headersDistinct.authorization, expected)) {
     if (!workerPort) return end(outgoing, 503);
     return end(outgoing, 401, { 'www-authenticate': 'Bearer' });
   }
@@ -71,7 +58,7 @@ const server = createServer((incoming, outgoing) => {
   const headers = forwardedHeaders(incoming.headers);
   delete headers.host;
   delete headers.origin;
-  headers.authorization = `Bearer ${workerToken}`;
+  headers.authorization = workerAuthorization;
   upstream = request({
     host, port: workerPort, path: '/mcp', method: incoming.method, headers,
   }, response => {

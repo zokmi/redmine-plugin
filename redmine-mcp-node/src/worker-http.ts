@@ -1,5 +1,6 @@
 import { createServer as httpServer } from 'node:http';
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
+import { hasBearer } from './proxy-headers.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import type { Settings } from './config.js';
@@ -39,8 +40,7 @@ export function createWorkerHttp(settings: Settings, token: string, options: {at
     let created: Session | undefined;
     try {
       if (req.url !== '/mcp') { res.writeHead(404).end(); return; }
-      const auth = req.headersDistinct.authorization ?? [], supplied = Buffer.from(auth[0] ?? '');
-      if (auth.length !== 1 || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) { res.writeHead(401, {'www-authenticate':'Bearer'}).end(); return; }
+      if (!hasBearer(req.headersDistinct.authorization, expected)) { res.writeHead(401, {'www-authenticate':'Bearer'}).end(); return; }
       const id = req.headers['mcp-session-id'];
       let entry = typeof id === 'string' ? sessions.get(id) : undefined;
       if (id && !entry) { res.writeHead(404).end(); return; }
@@ -54,9 +54,18 @@ export function createWorkerHttp(settings: Settings, token: string, options: {at
       if (entry) track(entry, false);
       let body: unknown;
       if (req.method === 'POST') {
-        const chunks: Buffer[] = []; let size = 0;
-        for await (const chunk of req) { const b = Buffer.from(chunk); size += b.length; if (size > limit) { res.writeHead(413).end(); req.resume(); return; } chunks.push(b); }
-        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { res.writeHead(400).end(); return; }
+        if (Number(req.headers['content-length']) > limit) { res.writeHead(413).end(); req.resume(); return; }
+        let first: Buffer | undefined, chunks: Buffer[] | undefined;
+        let size = 0;
+        for await (const chunk of req) {
+          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          size += bytes.length;
+          if (size > limit) { res.writeHead(413).end(); req.resume(); return; }
+          if (!first) first = bytes;
+          else (chunks ??= [first]).push(bytes);
+        }
+        const bytes = chunks ? Buffer.concat(chunks, size) : first;
+        try { body = JSON.parse(bytes?.toString('utf8') ?? ''); } catch { res.writeHead(400).end(); return; }
       }
       if (shuttingDown) { if (!res.destroyed) res.writeHead(503).end(); return; }
       if (!entry && !id && req.method === 'POST' && isInitializeRequest(body)) {
