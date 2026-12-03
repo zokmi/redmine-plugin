@@ -199,7 +199,7 @@ test('oversized commits split into bounded batches and stop reading at the globa
     assert.deepEqual(all.files[i].diff, { patch: lines.slice(0, 3).join('\n'), truncated: true, total_lines: lines.length });
   }
   const first = collect('first', 'HEAD~1', '--max-total-diff-chars', '180');
-  assert.equal(first.shows, 2, 'only the first half is needed after the initial overflow');
+  assert.equal(first.shows, 1, 'a tiny character budget reads the first file directly');
   assert.equal(first.files[0].diff.patch.length, 180);
   assert.ok(first.files.slice(1).every(file => file.diff.omitted === 'total_budget'));
 
@@ -248,4 +248,27 @@ test('the audit guide distinguishes missing code from an unavailable repo and de
     assert.ok(rules.includes(term), term);
     assert.ok(!verdict.includes(term), term);
   }
+});
+
+test('selected diff paths reserve the global budget for matching evidence', t => {
+  const repo = mkdtempSync(join(tmpdir(), 'redmine-selected-patches-'));
+  t.after(() => rmSync(repo, {recursive:true, force:true}));
+  importFixtureHistory(repo, [{message:'#1234 #2345 selected paths', files:{
+    'a.txt':'oversized '.repeat(500), 'b.txt':'target with space', 'dir/c.txt':'last',
+  }}]);
+  const trace = join(repo, '.git', 'selected.jsonl');
+  const run = (...flags) => JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, '--commits', 'HEAD',
+    '--with-diff', ...flags], {encoding:'utf8', env:{...process.env, GIT_TRACE2_EVENT:trace}}));
+  const selected = run('--diff-path', 'b.txt', '--diff-path', 'dir/c.txt', '--max-total-diff-chars','200');
+  assert.deepEqual(selected.diff_paths, ['b.txt','dir/c.txt']);
+  const first = selected.issues['1234'].commits[0].files;
+  assert.ok(!Object.hasOwn(first[0], 'diff'));
+  assert.match(first[1].diff.patch, /target with space/);
+  assert.equal(selected.issues['2345'].commits[0].files[1].diff.omitted, 'duplicate');
+  const miss = run('--diff-path', '*.txt');
+  assert.equal(miss.diff_budget.emitted_chars, 0);
+  assert.ok(miss.issues['1234'].commits[0].files.every(f => !Object.hasOwn(f,'diff')));
+  const shows = readFileSync(trace,'utf8').trim().split('\n').map(JSON.parse)
+    .filter(e => e.event === 'start' && e.argv?.includes('show'));
+  assert.ok(shows.length && shows.every(e => !e.argv.includes('a.txt')));
 });

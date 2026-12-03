@@ -30,7 +30,7 @@ node <skill>/scripts/collect_issue_changes.mjs --repo <repo路徑> --commits d19
 
 - `unlabeled` 是主旨與內文無單號或只有 `#0000` 的提交，列為發現。`out_of_scope_issues` 是範圍中非指定單號，查明是否漏列或混入。
 - `merge_commits` 非零時，`--no-merges` 的檔案清單可能不完整，與使用者確認範圍。
-- 讀實際 diff 才判定。小範圍可用 `--with-diff`，預設整批最多 1,200 行／48,000 字元，先達者為準。範圍大、有截斷或省略時，另用 `git diff <range> -- <path>` 取得相關完整差異。
+- 讀實際 diff 才判定。小範圍可用 `--with-diff`，預設整批最多 1,200 行／48,000 字元，先達者為準。已知要查的檔案可重複給 `--diff-path <path>`，按清單中的完整路徑精確選取。只為這些檔案讀取 patch，其餘保留統計。範圍大、有截斷或省略時，另用 `git diff <range> -- <path>` 取得相關完整差異。
 
 ## 步驟 3：讀 Redmine 單
 

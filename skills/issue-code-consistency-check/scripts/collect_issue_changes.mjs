@@ -8,6 +8,7 @@ const options = Object.fromEntries(
     .map((name) => [name, { type: 'string' }]),
 );
 options['with-diff'] = { type: 'boolean' };
+options['diff-path'] = { type: 'string', multiple: true };
 options['scoped-file-stats'] = { type: 'boolean' };
 options.overview = { type: 'boolean' };
 options.pretty = { type: 'boolean' };
@@ -446,11 +447,13 @@ const BATCH_BYTES = 1024 * 1024;
 const PATCH_HEADER = Buffer.from('\ndiff --git ');
 const LARGE_FIRST_PATCH = Symbol('large first patch');
 
-function* batchDiffs(repo, commit, remainingLines, remainingChars, canBatch) {
+function* batchDiffs(repo, commit, remainingLines, remainingChars, canBatch, selected) {
   // A budget smaller than one typical patch rarely repays a speculative read.
-  if (remainingLines < 8 || remainingChars < 128 || commit.files.length < 2 ||
+  if (remainingLines < 8 || remainingChars < 256 || commit.files.length < 2 || selected?.size === 1 ||
       process.env.GIT_ICASE_PATHSPECS || process.env.GIT_EXTERNAL_DIFF) return;
-  const remaining = Math.min(remainingLines, remainingChars);
+  // Use a typical short patch to size the initial probe. More batches remain
+  // available when binary or empty patches use less of the actual budget.
+  const remaining = Math.min(remainingLines, Math.max(2, Math.ceil(remainingChars / 128)));
   const directories = new Set();
   for (const { path } of commit.files) {
     for (let end = path.lastIndexOf('/'); end >= 0;) {
@@ -463,6 +466,7 @@ function* batchDiffs(repo, commit, remainingLines, remainingChars, canBatch) {
   let paths = [];
   let argChars = 0;
   for (const [index, { path }] of commit.files.entries()) {
+    if (selected && !selected.has(path)) continue;
     // Git may spell renames as "old => new" in numstat. Quoted paths and
     // wildcard pathspecs can select zero or multiple patches when requested.
     if (directories.has(path) || /[\x00-\x1f\x7f*?\[\\":]/.test(path) || path.includes(' => ')) continue;
@@ -515,14 +519,20 @@ function readPatches(repo, hash, paths) {
   // If Git's configured patch format cannot be matched, use the original
   // single-path commands. Never use partial or ambiguous output as evidence.
   if (result.error || result.status !== 0 || !result.stdout.length) return new Map();
-  const headers = new Map();
-  for (const { path } of paths) headers.set(header(path), path);
+  // Git normally emits numstat paths in patch order. Build a lookup only
+  // when the configured order or patch format actually differs.
+  let headers;
   const patches = new Map();
   const bytes = result.stdout;
   for (let start = 0; start < bytes.length;) {
     const lineEnd = bytes.indexOf(10, start);
     if (lineEnd === -1) return new Map();
-    const path = headers.get(bytes.toString('utf8', start, lineEnd));
+    const actual = bytes.toString('utf8', start, lineEnd);
+    let path = paths[patches.size]?.path;
+    if (path === undefined || actual !== header(path)) {
+      headers ??= new Map(paths.map(item => [header(item.path), item.path]));
+      path = headers.get(actual);
+    }
     if (!path || patches.has(path)) return new Map();
     const marker = bytes.indexOf(PATCH_HEADER, lineEnd);
     const end = marker < 0 ? bytes.length : marker + 1;
@@ -531,7 +541,7 @@ function readPatches(repo, hash, paths) {
   }
   // diff.submodule=log, for example, can append a headerless submodule
   // summary to the preceding file. Accept only a complete one-to-one match.
-  return patches.size === headers.size ? patches : new Map();
+  return patches.size === (headers?.size ?? paths.length) ? patches : new Map();
 }
 
 function boundedDiff(bytes, lineLimit, charLimit) {
@@ -590,7 +600,7 @@ function boundedDiff(bytes, lineLimit, charLimit) {
     chars, lines };
 }
 
-function addDiffs(repo, groups, limits) {
+function addDiffs(repo, groups, limits, selected) {
   const pathsByCommit = new Map();
   let drivers;
   function canBatch(paths) {
@@ -627,10 +637,11 @@ function addDiffs(repo, groups, limits) {
       let batches;
       let batch;
       for (const [index, file] of commit.files.entries()) {
+        if (selected && !selected.has(file.path)) continue;
         if (seen.has(file.path)) file.diff = { omitted: 'duplicate', source_commit: commit.hash };
         else if (lines >= limits.totalLines || chars >= limits.totalChars) file.diff = { omitted: 'total_budget', truncated: true };
         else {
-          batches ??= batchDiffs(repo, commit, limits.totalLines - lines, limits.totalChars - chars, canBatch);
+          batches ??= batchDiffs(repo, commit, limits.totalLines - lines, limits.totalChars - chars, canBatch, selected);
           batch ??= batches.next();
           while (!batch.done && index > batch.value.lastIndex) batch = batches.next();
           const bytes = batch.value?.patches.get(file.path) ??
@@ -695,11 +706,12 @@ function collect(repo, args, wanted, range, limits) {
   const scope = new Set(wanted);
   const outOfScope = new Map();
   const unlabeled = [];
+  const selected = args['diff-path'] ? new Set(args['diff-path']) : null;
   const usedForDiff = args['with-diff'] ? new Set() : null;
   function forOutput(commit) {
     if (!usedForDiff) return commit;
     // addDiffs mutates only file rows, after every output group has been assembled.
-    if (usedForDiff.has(commit)) return { ...commit, files: commit.files.map(file => ({ ...file })) };
+    if (usedForDiff.has(commit)) return { ...commit, files: commit.files.map(file => !selected || selected.has(file.path) ? { ...file } : file) };
     usedForDiff.add(commit);
     return commit;
   }
@@ -738,7 +750,8 @@ function collect(repo, args, wanted, range, limits) {
   const output = { repo, mode: range.mode, spec: range.spec, merge_commits: range.merges, ...(args.overview && { overview: true }), issues,
     unlabeled, out_of_scope_issues: Object.fromEntries(outOfScope),
     summary: { issue_count: groups.size, commit_count: range.commits.length, unlabeled_count: unlabeled.length } };
-  if (args['with-diff']) output.diff_budget = addDiffs(repo, [...groups.values(), unlabeled], limits);
+  if (selected) output.diff_paths = [...selected];
+  if (args['with-diff']) output.diff_budget = addDiffs(repo, [...groups.values(), unlabeled], limits, selected);
   return output;
 }
 
@@ -751,9 +764,10 @@ function integer(raw, name, fallback) {
 try {
   const { values: args } = parseArgs({ options });
   if (args.help) {
-    console.log('node collect_issue_changes.mjs [--repo DIR] --range REV|--issues IDS|--commits REFS [--scoped-file-stats] [--max-commits N] [--overview | --with-diff] [--max-diff-lines N] [--max-total-diff-lines N] [--max-total-diff-chars N] [--pretty]');
+    console.log('node collect_issue_changes.mjs [--repo DIR] --range REV|--issues IDS|--commits REFS [--scoped-file-stats] [--max-commits N] [--overview | --with-diff [--diff-path PATH]...] [--max-diff-lines N] [--max-total-diff-lines N] [--max-total-diff-chars N] [--pretty]');
   } else {
     if (args.overview && args['with-diff']) throw new Error('--overview 與 --with-diff 請擇一使用');
+    if (args['diff-path'] && !args['with-diff']) throw new Error('--diff-path 需要 --with-diff');
     const repo = args.repo ?? '.';
     const wanted = csv(args.issues).map((id) => id.replace(/^#+/, ''));
     if (args['scoped-file-stats'] && (!args.range || !wanted.length || args.commits)) {
