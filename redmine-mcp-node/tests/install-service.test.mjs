@@ -22,7 +22,7 @@ describe('installer environment and recovery probes', {concurrency: 2}, () => {
       const {stdout} = await promisify(execFile)(shell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
         environmentFixture, sourceScript], {env, encoding:'utf8', windowsHide:true});
       const result = JSON.parse(stdout);
-      for (const scenario of ['absent', 'empty', 'nonempty', 'launch-restore-failure', 'encrypted-recovery']) {
+      for (const scenario of ['absent', 'empty', 'nonempty', 'launch-restore-failure', 'encrypted-recovery', 'startup-retries']) {
         await t.test(scenario, () => assert.equal(result[scenario], 'pass', result[scenario]));
       }
     });

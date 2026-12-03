@@ -67,6 +67,18 @@ function Get-ProcessEnvironmentEntry([string]$name) {
     }
     Get-Item -LiteralPath "Env:$name" -ErrorAction Ignore
 }
+function Get-LaunchOverrides([string]$tokenKey) {
+    $rootKey = 'REDMINE_MCP_STORAGE_ROOT'
+    $result = [pscustomobject]@{Root=$null; Token=$null}
+    $entries = if ([Environment]::GetEnvironmentVariables('Process').psbase.Keys -match '[^\x20-\x7e]') {
+        Get-ChildItem Env:
+    } else { Get-Item -LiteralPath "Env:$rootKey","Env:$tokenKey" -ErrorAction Ignore }
+    foreach ($entry in $entries) {
+        if ($entry.Name -eq $rootKey -and $null -eq $result.Root) { $result.Root = $entry }
+        if ($entry.Name -eq $tokenKey -and $null -eq $result.Token) { $result.Token = $entry }
+    }
+    return $result
+}
 function Restore-ProcessEnvironmentVariable([string]$name, $previous) {
     if ($null -eq $previous) {
         # Passing null to the .NET setter from PowerShell 7.6 can leave an empty entry.
@@ -86,9 +98,10 @@ public static extern bool SetEnvironmentVariableW(string name, string value);
         Set-Item -LiteralPath "Env:$name" -Value $previous.Value
     }
 }
-function Get-ServicePaths {
+function Get-ServicePaths($snapshot) {
     $paths = @{}
-    $entries = if ([Environment]::GetEnvironmentVariables('Process').psbase.Keys -match '[^\x20-\x7e]') {
+    $useProvider = if ($null -eq $snapshot) { [Environment]::GetEnvironmentVariables('Process').psbase.Keys -match '[^\x20-\x7e]' } else { $null -ne $snapshot.Provider }
+    $entries = if ($useProvider) {
         Get-ChildItem Env: | Where-Object { $_.Name -in @('REDMINE_CONFIG','REDMINE_MCP_STORAGE_ROOT') }
     } else { Get-Item -LiteralPath 'Env:REDMINE_CONFIG','Env:REDMINE_MCP_STORAGE_ROOT' -ErrorAction Ignore }
     foreach ($entry in $entries) {
@@ -147,11 +160,21 @@ function Get-ServiceEnvironment([bool]$legacyCombined = $false, [bool]$forceProv
             $entry.Name
         }
     }
-    $names = @(foreach ($name in $keys) {
-        if (($name -like 'REDMINE_*' -and $name -ne $tokenName) -or
-            $name -in @('APPDATA','LOCALAPPDATA','USERPROFILE','HOME','HOMEDRIVE','HOMEPATH','XDG_CONFIG_HOME') -or
-            (-not $legacyCombined -and $name -in @('PYTHONPATH','PYTHONHOME','NODE_OPTIONS','NODE_PATH','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','SSL_CERT_DIR','REQUESTS_CA_BUNDLE','CURL_CA_BUNDLE','HTTPS_PROXY','HTTP_PROXY','ALL_PROXY','NO_PROXY'))) { $name }
-    }) | Sort-Object -Unique
+    $included = @('APPDATA','LOCALAPPDATA','USERPROFILE','HOME','HOMEDRIVE','HOMEPATH','XDG_CONFIG_HOME')
+    if (-not $legacyCombined) { $included += @('PYTHONPATH','PYTHONHOME','NODE_OPTIONS','NODE_PATH','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','SSL_CERT_DIR','REQUESTS_CA_BUNDLE','CURL_CA_BUNDLE','HTTPS_PROXY','HTTP_PROXY','ALL_PROXY','NO_PROXY') }
+    $names = if ($null -eq $provider) {
+        # PowerShell wildcards follow the current culture. Preserve that behavior
+        # for REDMINE_* and invariant equality for the fixed printable ASCII names.
+        @($keys -like 'REDMINE_*') -ne $tokenName
+        $pattern = '^(?:' + ($included -join '|') + ')$'
+        $regex = [regex]::new($pattern, [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
+        $keys -match $regex
+    } else {
+        foreach ($name in $keys) {
+            if (($name -like 'REDMINE_*' -and $name -ne $tokenName) -or $name -in $included) { $name }
+        }
+    }
+    $names = @($names | Sort-Object -Unique)
     $selected = [ordered]@{}
     foreach ($name in $names) {
         $selected[$name] = if ($null -ne $provider) { [string]$provider[$name].Value }
@@ -208,9 +231,11 @@ function Context-Fingerprint([string]$salt, $item, [bool]$identityOnly = $false,
 }
 function New-LaunchContext($item, [string]$salt) {
     # Share inputs only while assembling a single manifest. Validation and rollback take fresh readings.
-    $environment = (Get-ServiceEnvironment).Selected
+    $snapshot = Get-ServiceEnvironment
+    $environment = $snapshot.Selected
     $config = Resolve-ServiceConfig $item
     return @{
+        servicePaths = (Get-ServicePaths $snapshot)
         contextHash = (Context-Fingerprint $salt $item $false $false $environment $config)
         envHash = (Context-Fingerprint $salt $item $true $false $environment $config)
         environmentSnapshot = (Protect-ServiceEnvironment $environment)
@@ -369,8 +394,9 @@ function Start-ServiceDeployment($item, [ref]$processRef) {
     $dir = Join-Path $serviceRoot $item.deployment
     $out = Join-Path $dir 'service.log'; $err = Join-Path $dir 'service.err.log'
     $args = if ($item.engine -eq 'node') { '"{0}" serve --port {1}' -f (Join-Path $dir 'dist/cli.js'), $Port } else { '"{0}" "{1}" {2}' -f (Join-Path $dir 'local-service.mjs'), (Join-Path $dir '.venv/Scripts/python.exe'), $Port }
-    $previousRoot = Get-ProcessEnvironmentEntry 'REDMINE_MCP_STORAGE_ROOT'
-    $previousToken = Get-ProcessEnvironmentEntry $tokenName
+    $overrides = Get-LaunchOverrides $tokenName
+    $previousRoot = $overrides.Root
+    $previousToken = $overrides.Token
     $useDefaultStorage = $item.engine -eq 'node' -and ($null -eq $previousRoot -or -not $previousRoot.Value)
     $p = $null
     try {
@@ -385,16 +411,20 @@ function Start-ServiceDeployment($item, [ref]$processRef) {
             finally { if ($useDefaultStorage) { Restore-ProcessEnvironmentVariable 'REDMINE_MCP_STORAGE_ROOT' $previousRoot } }
         }
         $deadline = [datetime]::UtcNow.AddSeconds(100)
+        $listening = $false
         while ([datetime]::UtcNow -lt $deadline) {
             $p.Refresh(); if ($p.HasExited) { throw "Service exited; see $err" }
-            if (Select-String -LiteralPath $out -SimpleMatch "Redmine MCP Node.js listening at http://127.0.0.1:$Port/mcp" -Quiet -ErrorAction SilentlyContinue) {
+            if (-not $listening) {
+                $listening = Select-String -LiteralPath $out -SimpleMatch "Redmine MCP Node.js listening at http://127.0.0.1:$Port/mcp" -Quiet -ErrorAction SilentlyContinue
+            }
+            if ($listening) {
                 $startupPending = $false
                 if (Test-Authorized $Port $p.Id ([ref]$startupPending) $null $deadline) {
                     if ([datetime]::UtcNow -ge $deadline) { break }
                     $salt = [Guid]::NewGuid().ToString('N')
                     if ($processRef) { $processRef.Value = $p }
                     $context = New-LaunchContext $item $salt
-                    return @{ deployment=$item.deployment; engine=$item.engine; pid=$p.Id; startedAt=[string]$p.StartTime.ToUniversalTime().Ticks; image=$node; port=$Port; contextSalt=$salt; contextHash=$context.contextHash; envHash=$context.envHash; servicePaths=(Get-ServicePaths); contextVersion=$item.contextVersion; environmentSnapshot=$context.environmentSnapshot }
+                    return @{ deployment=$item.deployment; engine=$item.engine; pid=$p.Id; startedAt=[string]$p.StartTime.ToUniversalTime().Ticks; image=$node; port=$Port; contextSalt=$salt; contextHash=$context.contextHash; envHash=$context.envHash; servicePaths=$context.servicePaths; contextVersion=$item.contextVersion; environmentSnapshot=$context.environmentSnapshot }
                 }
                 if (-not $startupPending) { throw 'Service authenticated startup could not be verified.' }
             }
@@ -415,9 +445,12 @@ function Save-State($item) {
     try { $item | ConvertTo-Json | Set-Content -LiteralPath $temp -Encoding UTF8; if (Test-Path -LiteralPath $statePath) { [IO.File]::Replace($temp, $statePath, $backup) } else { [IO.File]::Move($temp, $statePath) } } finally { Remove-Item -LiteralPath $temp, $backup -Force -ErrorAction SilentlyContinue }
 }
 function Assert-DoctorContext($item) {
-    try { $identity = Context-Fingerprint $item.contextSalt $item $true } catch { throw 'ENVIRONMENT_CHANGED' }
+    try {
+        $environment = (Get-ServiceEnvironment).Selected
+        $identity = Context-Fingerprint $item.contextSalt $item $true $false $environment
+    } catch { throw 'ENVIRONMENT_CHANGED' }
     if ($identity -cne $item.envHash -or [string](Get-UserToken) -cne [string]$token) { throw 'ENVIRONMENT_CHANGED' }
-    try { $context = Context-Fingerprint $item.contextSalt $item } catch { throw 'CONFIGURATION_CHANGED' }
+    try { $context = Context-Fingerprint $item.contextSalt $item $false $false $environment } catch { throw 'CONFIGURATION_CHANGED' }
     if ($context -cne $item.contextHash) { throw 'CONFIGURATION_CHANGED' }
 }
 function Get-DoctorListeners {

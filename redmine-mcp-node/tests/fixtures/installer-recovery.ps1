@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 . (& (Join-Path $PSScriptRoot 'installer-functions.ps1') $Installer @(
     'Get-ProcessEnvironmentEntry','Restore-ProcessEnvironmentVariable','Get-ServiceEnvironment',
     'Protect-ServiceEnvironment','Enter-ServiceEnvironment','Exit-ServiceEnvironment',
-    'Context-Fingerprint','New-LaunchContext','Listener-Owned','Assert-DoctorContext','Invoke-ServiceDoctor'
+    'Get-ServicePaths','Get-LaunchOverrides','Context-Fingerprint','New-LaunchContext','Listener-Owned','Assert-DoctorContext','Invoke-ServiceDoctor'
 ))
 $env:REDMINE_TEST_SECRET = 'private-test-value'
 Restore-ProcessEnvironmentVariable 'REDMINE_TEST_EMPTY' ([pscustomobject]@{Value=''})
@@ -91,11 +91,38 @@ if ($script:singleReads -ne 0) { throw "Bulk environment checks repeated $script
     if ($counts.reads -ne 1 -or $counts.paths -ne 1) { throw 'Launch manifest re-read its inputs.' }
     if ($context.envHash -cne (Context-Fingerprint $item.contextSalt $item $true) -or
         $context.contextHash -cne (Context-Fingerprint $item.contextSalt $item)) { throw 'Launch manifest hashes changed.' }
+    $originalPaths = Get-ServicePaths
+    if ($null -eq $context.servicePaths -or $context.servicePaths.Count -ne $originalPaths.Count) { throw 'Incomplete launch paths.' }
+    foreach ($key in $originalPaths.Keys) {
+        if ($context.servicePaths[$key] -cne $originalPaths[$key]) { throw 'Launch path value changed.' }
+    }
+    $probe = [pscustomobject]@{contextVersion=2; contextSalt=$item.contextSalt; envHash=$context.envHash; contextHash=$context.contextHash}
+    $counts.reads = 0
+    function Get-UserToken { $token }
+    Assert-DoctorContext $probe
+    if ($counts.reads -ne 1) { throw 'Repeated environment enumeration inside a doctor guard.' }
     $savedValue = $env:REDMINE_TEST_SECRET
     $env:REDMINE_TEST_SECRET = 'after capture'
     $prior = Enter-ServiceEnvironment $context.environmentSnapshot
     try { if ($env:REDMINE_TEST_SECRET -cne $savedValue) { throw 'Snapshot did not capture launch values.' } }
     finally { Exit-ServiceEnvironment $prior; $env:REDMINE_TEST_SECRET = $savedValue }
+}
+
+# Preserving empty and absent launch overrides matters on Windows PowerShell.
+& {
+    $priorRoot = Get-ProcessEnvironmentEntry 'REDMINE_MCP_STORAGE_ROOT'
+    $priorToken = Get-ProcessEnvironmentEntry $tokenName
+    try {
+        Restore-ProcessEnvironmentVariable 'REDMINE_MCP_STORAGE_ROOT' ([pscustomobject]@{Value=''})
+        Restore-ProcessEnvironmentVariable $tokenName $null
+        $pair = Get-LaunchOverrides $tokenName
+        if ($null -eq $pair.Root -or $pair.Root.Value -cne '' -or $null -ne $pair.Token) { throw 'Launch override presence changed.' }
+        $env:REDMINE_MCP_LOCAL_TOKEN = 'fixture'
+        if ((Get-LaunchOverrides $tokenName).Token.Value -cne 'fixture') { throw 'Launch token value changed.' }
+    } finally {
+        Restore-ProcessEnvironmentVariable $tokenName $priorToken
+        Restore-ProcessEnvironmentVariable 'REDMINE_MCP_STORAGE_ROOT' $priorRoot
+    }
 }
 
 # An unrelated environment variable named Keys must not hide the dictionary's key collection.
@@ -129,6 +156,24 @@ function Get-ProviderReferenceFingerprint([int]$version, [bool]$identityOnly, [b
 $aliases = @('REDMINE_TEST_' + [char]0xe9; 'REDMINE_TEST_e' + [char]0x301; 'REDMINE_TEST_ASCII'; 'REDMINE_TEST_AS' + [char]0xad + 'CII')
 try {
     Set-Content -LiteralPath $script:configPath -Value 'fixture bytes'
+    $originalCulture = [Threading.Thread]::CurrentThread.CurrentCulture
+    $caseProbe = 'redmine_test_lowercase_culture'
+    $previousProbe = Get-ProcessEnvironmentEntry $caseProbe
+    try {
+        [Environment]::SetEnvironmentVariable($caseProbe, 'fixture', 'Process')
+        foreach ($culture in 'en-US','tr-TR','az-Latn-AZ') {
+            [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($culture)
+            foreach ($legacy in $true,$false) {
+                $expected = Get-ProviderReferenceFingerprint 2 $true $legacy
+                if ((Context-Fingerprint $item.contextSalt $item $true $legacy) -cne $expected) {
+                    throw "ASCII environment changed the saved fingerprint: culture=$culture legacy=$legacy"
+                }
+            }
+        }
+    } finally {
+        [Threading.Thread]::CurrentThread.CurrentCulture = $originalCulture
+        Restore-ProcessEnvironmentVariable $caseProbe $previousProbe
+    }
     foreach ($reverse in $false,$true) {
         if ($reverse) { [Array]::Reverse($aliases) }
         for ($n=0; $n -lt $aliases.Length; $n++) { [Environment]::SetEnvironmentVariable($aliases[$n], "fixture-$n", 'Process') }

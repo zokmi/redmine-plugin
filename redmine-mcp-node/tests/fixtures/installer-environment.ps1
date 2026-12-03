@@ -1,7 +1,7 @@
 param([string]$Installer)
 $ErrorActionPreference = 'Stop'
 . (& (Join-Path $PSScriptRoot 'installer-functions.ps1') $Installer @(
-    'Get-ProcessEnvironmentEntry','Restore-ProcessEnvironmentVariable','Resolve-ServiceConfig',
+    'Get-ProcessEnvironmentEntry','Get-LaunchOverrides','Restore-ProcessEnvironmentVariable','Resolve-ServiceConfig',
     'Validate-Configuration','Validate-Runtime','Start-ServiceDeployment'
 ))
 
@@ -89,6 +89,29 @@ function Invoke-InstallerProbe([string]$Scenario) {
     Assert-EnvironmentState 'after failed validation'
 }
 
+function Test-StartupRetries {
+    $tokenName = 'REDMINE_MCP_LOCAL_TOKEN'; $token = 'fixture-token'; $Port = 18765
+    $observed = @{ reads = 0; probes = 0 }
+    function Validate-Runtime {}
+    function Start-Process {
+        $process = [pscustomobject]@{ Id=1234; HasExited=$false; StartTime=[datetime]::UtcNow }
+        $process | Add-Member -MemberType ScriptMethod -Name Refresh -Value {}
+        return $process
+    }
+    function Select-String { $observed.reads++; return $observed.reads -ge 2 }
+    function Test-Authorized($listenerPort, $listenerPid, [ref]$pending) {
+        $observed.probes++
+        $pending.Value = $observed.probes -lt 4
+        return (-not $pending.Value)
+    }
+    function Start-Sleep {}
+    function New-LaunchContext { return @{} }
+    $started = Start-ServiceDeployment @{ engine='node'; deployment='fixture'; contextVersion=2 }
+    if ($started.pid -ne 1234 -or $observed.reads -ne 2 -or $observed.probes -ne 4) {
+        throw 'The listening marker and authenticated readiness probes have different lifetimes.'
+    }
+}
+
 $serviceRoot = Join-Path ([IO.Path]::GetTempPath()) ('redmine-installer-env-' + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $serviceRoot
 try {
@@ -105,6 +128,7 @@ try {
         $null = & (Join-Path $PSScriptRoot 'installer-recovery.ps1') $Installer
         $results['encrypted-recovery'] = 'pass'
     } catch { $results['encrypted-recovery'] = $_.Exception.Message }
+    try { Test-StartupRetries; $results['startup-retries'] = 'pass' } catch { $results['startup-retries'] = $_.Exception.Message }
     $results | ConvertTo-Json -Compress
 } finally {
     Remove-Item -LiteralPath $serviceRoot -Recurse -Force
