@@ -91,3 +91,28 @@ test('overview and patch output are mutually exclusive before Git is invoked', (
   assert.equal(result.stdout, '');
   assert.equal(existsSync(trace), false);
 });
+
+
+test('co-labeled histories share totals only when every ordered commit matches', (t) => {
+  const repo = mkdtempSync(join(tmpdir(), 'redmine-overview-shared-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  execFileSync('git', ['init', '-qb', 'main', repo]);
+  const stream = [];
+  const both = '#101 #102 #103';
+  for (const [i, subject] of [both, '#101 #102', '#103', both].entries()) {
+    stream.push('commit refs/heads/main', 'committer Test <fixture@example.invalid> ' + (1600000000 + i) + ' +0000',
+      'data ' + subject.length, subject, 'M 100644 inline nested/area/file-' + i, 'data 1', 'x', '');
+  }
+  execFileSync('git', ['-C', repo, 'fast-import', '--quiet'], { input: [...stream, 'done', ''].join('\n') });
+  const report = (...args) => JSON.parse(execFileSync(process.execPath, [tool, '--repo', repo, '--range', 'HEAD', ...args],
+    { encoding: 'utf8' })).issues;
+  const detail = report();
+  assert.deepEqual(detail['101'], detail['102']);
+  assert.deepEqual(detail['101'].files.map(file => file.path), [0, 1, 3].map(i => 'nested/area/file-' + i));
+  assert.deepEqual(detail['103'].files.map(file => file.path), [0, 2, 3].map(i => 'nested/area/file-' + i));
+  const overview = report('--overview');
+  assert.deepEqual(overview['101'], overview['102']);
+  const diffs = report('--with-diff');
+  assert.ok(diffs['101'].commits.every(commit => typeof commit.files[0].diff.patch === 'string'));
+  assert.ok(diffs['102'].commits.every(commit => commit.files[0].diff.omitted === 'duplicate'));
+});

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process';
+import { isAscii } from 'node:buffer';
 import { parseArgs } from 'node:util';
 
 const options = Object.fromEntries(
@@ -452,8 +453,11 @@ function* batchDiffs(repo, commit, remainingLines, remainingChars, canBatch) {
   const remaining = Math.min(remainingLines, remainingChars);
   const directories = new Set();
   for (const { path } of commit.files) {
-    for (let end = path.indexOf('/'); end !== -1; end = path.indexOf('/', end + 1)) {
-      directories.add(path.slice(0, end));
+    for (let end = path.lastIndexOf('/'); end >= 0;) {
+      const parent = path.slice(0, end);
+      if (directories.has(parent)) break;
+      directories.add(parent);
+      end = end ? path.lastIndexOf('/', end - 1) : -1;
     }
   }
   let paths = [];
@@ -498,19 +502,21 @@ function* readPatchBatches(repo, hash, paths, batchable) {
 }
 
 function readPatches(repo, hash, paths) {
-  const headers = new Map(paths.map(({ path }) => ['diff --git a/' + path + ' b/' + path, path]));
+  const header = path => 'diff --git a/' + path + ' b/' + path;
   const result = spawnSync('git', ['-C', repo, 'show', '--format=', '--no-renames',
-    hash, '--', ...headers.values()], { maxBuffer: BATCH_BYTES, windowsHide: true });
+    hash, '--', ...paths.map(item => item.path)], { maxBuffer: BATCH_BYTES, windowsHide: true });
   if (result.error?.code === 'ENOBUFS') {
     const bytes = result.stdout;
     const lineEnd = bytes?.indexOf(10) ?? -1;
     if (lineEnd >= 0 && bytes.length >= BATCH_BYTES && bytes.indexOf(PATCH_HEADER, lineEnd) < 0 &&
-        headers.get(bytes.toString('utf8', 0, lineEnd)) === paths[0].path) return LARGE_FIRST_PATCH;
+        bytes.toString('utf8', 0, lineEnd) === header(paths[0].path)) return LARGE_FIRST_PATCH;
     return null;
   }
   // If Git's configured patch format cannot be matched, use the original
   // single-path commands. Never use partial or ambiguous output as evidence.
-  if (result.error || result.status !== 0) return new Map();
+  if (result.error || result.status !== 0 || !result.stdout.length) return new Map();
+  const headers = new Map();
+  for (const { path } of paths) headers.set(header(path), path);
   const patches = new Map();
   const bytes = result.stdout;
   for (let start = 0; start < bytes.length;) {
@@ -529,6 +535,25 @@ function readPatches(repo, hash, paths) {
 }
 
 function boundedDiff(bytes, lineLimit, charLimit) {
+  // Generated ASCII assets can be much larger than the remaining patch budget.
+  // For LF-only data, byte offsets are character offsets and the tail need not be decoded.
+  if (bytes.length > 65536 && charLimit < bytes.length / 4 && isAscii(bytes) &&
+      ![11, 12, 13, 28, 29, 30].some(byte => bytes.includes(byte))) {
+    let totalLines = 0, lineEnd = bytes.length, emittedBreaks = 0, lastBreak = -1;
+    for (let at = bytes.indexOf(10); at >= 0; at = bytes.indexOf(10, at + 1)) {
+      if (++totalLines > 128) break; // Dense text uses the regular decoded-string matcher below.
+      lastBreak = at;
+      if (totalLines === lineLimit || (totalLines < lineLimit && at + 1 === bytes.length)) lineEnd = at;
+      if (at < lineEnd && at < charLimit) emittedBreaks++;
+    }
+    if (totalLines <= 128) {
+      if (lastBreak + 1 < bytes.length) totalLines++;
+      const chars = Math.min(lineEnd, charLimit);
+      const lines = emittedBreaks + Number(chars > 0 && bytes[chars - 1] !== 10);
+      return { diff: { patch: bytes.toString('ascii', 0, chars),
+        truncated: totalLines > lineLimit || chars < lineEnd, total_lines: totalLines }, chars, lines };
+    }
+  }
   const source = decode(bytes);
   const breaks = new RegExp(lineBreak);
   let totalLines = 0, lastBreak = 0, lineEnd = source.length;
@@ -566,7 +591,7 @@ function boundedDiff(bytes, lineLimit, charLimit) {
 }
 
 function addDiffs(repo, groups, limits) {
-  const seen = new Set();
+  const pathsByCommit = new Map();
   let drivers;
   function canBatch(paths) {
     if (drivers === undefined) {
@@ -596,11 +621,13 @@ function addDiffs(repo, groups, limits) {
   let chars = 0;
   for (const commits of groups) {
     for (const commit of commits) {
+      if (!commit.files.length) continue;
+      let seen = pathsByCommit.get(commit.full_hash);
+      if (!seen) pathsByCommit.set(commit.full_hash, seen = new Set());
       let batches;
       let batch;
       for (const [index, file] of commit.files.entries()) {
-        const key = commit.full_hash + '\0' + file.path;
-        if (seen.has(key)) file.diff = { omitted: 'duplicate', source_commit: commit.hash };
+        if (seen.has(file.path)) file.diff = { omitted: 'duplicate', source_commit: commit.hash };
         else if (lines >= limits.totalLines || chars >= limits.totalChars) file.diff = { omitted: 'total_budget', truncated: true };
         else {
           batches ??= batchDiffs(repo, commit, limits.totalLines - lines, limits.totalChars - chars, canBatch);
@@ -613,7 +640,7 @@ function addDiffs(repo, groups, limits) {
           chars += part.chars;
           lines += part.lines;
         }
-        seen.add(key);
+        seen.add(file.path);
       }
     }
   }
@@ -695,7 +722,19 @@ function collect(repo, args, wanted, range, limits) {
   }
   for (const issue of wanted) group(issue);
   const formatGroup = args.overview ? issueOverview : issueDetail;
-  const issues = Object.fromEntries(Array.from(groups, ([key, commits]) => [key, formatGroup(commits)]));
+  const issues = Object.create(null);
+  let previous;
+  let report;
+  for (const [key, commits] of groups) {
+    // Co-labeled issues often have exactly the same ordered history.
+    // With patches, per-group file rows can carry distinct duplicate/budget markers.
+    const same = !usedForDiff && previous && commits.length === previous.length &&
+      commits[0] === previous[0] && commits.at(-1) === previous.at(-1) &&
+      commits.every((commit, i) => commit === previous[i]);
+    if (!same) report = formatGroup(commits);
+    issues[key] = report;
+    previous = commits;
+  }
   const output = { repo, mode: range.mode, spec: range.spec, merge_commits: range.merges, ...(args.overview && { overview: true }), issues,
     unlabeled, out_of_scope_issues: Object.fromEntries(outOfScope),
     summary: { issue_count: groups.size, commit_count: range.commits.length, unlabeled_count: unlabeled.length } };
