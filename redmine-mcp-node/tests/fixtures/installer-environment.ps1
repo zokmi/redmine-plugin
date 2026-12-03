@@ -2,7 +2,7 @@ param([string]$Installer)
 $ErrorActionPreference = 'Stop'
 . (& (Join-Path $PSScriptRoot 'installer-functions.ps1') $Installer @(
     'Get-ProcessEnvironmentEntry','Get-LaunchOverrides','Restore-ProcessEnvironmentVariable','Resolve-ServiceConfig',
-    'Validate-Configuration','Validate-Runtime','Start-ServiceDeployment'
+    'Invoke-ConfigProbe','Validate-Configuration','Validate-Runtime','Start-ServiceDeployment'
 ))
 
 function Assert-EnvironmentState([string]$phase) {
@@ -20,10 +20,47 @@ function Start-Process {
         $script:fixtureLaunched = $true
         return $script:fixtureProcess
     }
-    $script:childPythonUtf8 = $env:PYTHONUTF8
-    Set-Content -LiteralPath $RedirectStandardOutput -Value $config -Encoding UTF8
-    $null = New-Item -ItemType File -Path $RedirectStandardError
-    return @{ ExitCode = $script:probeExitCode }
+    throw 'Unexpected background launch'
+}
+
+# Exercise the actual process boundary with the current Node executable in both PowerShell engines.
+$actualConfigProbe = (Get-Command Invoke-ConfigProbe).ScriptBlock
+function Invoke-ConfigProbe($program, $arguments, $directory, [bool]$python, [bool]$readPath) {
+    if (-not $python) { throw 'Legacy validator must request Python UTF-8' }
+    $script:childPythonUtf8 = '1'
+    Assert-EnvironmentState 'while dispatching validator'
+    if ($script:probeExitCode) { throw 'Fixture child failed' }
+    if ($readPath) { return $config }
+}
+
+function Test-ProcessProbe {
+    $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+    $file = Join-Path $serviceRoot 'child probe.cjs'
+    $scriptBody = @"
+const fs = require('node:fs');
+const path = require('node:path');
+fs.writeSync(2, Buffer.alloc(256 * 1024, 120));
+if (process.argv[2] === 'many') { console.log(process.cwd()); console.log(process.cwd()); }
+else if (process.argv[2] === 'relative') { console.log('relative.toml'); }
+else if (process.argv[2] === 'fail') { process.exitCode = 7; }
+else if (process.argv[2] === 'quiet') { process.stdout.write(Buffer.alloc(256 * 1024, 120)); }
+else {
+  if (process.env.PYTHONUTF8 !== '1') process.exitCode = 9;
+  console.log(path.join(process.cwd(), String.fromCharCode(0x53F0) + '.toml'));
+}
+"@
+    [IO.File]::WriteAllText($file, $scriptBody)
+    $entry = Get-ProcessEnvironmentEntry 'PYTHONUTF8'
+    $found = & $actualConfigProbe $node ('"{0}"' -f $file) $serviceRoot $true $true
+    if ($found -cne (Join-Path $serviceRoot (([char]0x53F0).ToString()+'.toml'))) { throw 'Invalid UTF-8 path or working directory' }
+    $after = Get-ProcessEnvironmentEntry 'PYTHONUTF8'
+    if (($null -eq $entry) -ne ($null -eq $after) -or $entry.Value -cne $after.Value) { throw 'Child changed parent environment' }
+    if ($null -ne (& $actualConfigProbe $node ('"{0}" quiet' -f $file) $serviceRoot $false $false)) { throw 'Validator leaked its output' }
+    foreach ($mode in 'fail','many','relative') {
+        $failed = $false
+        try { $null = & $actualConfigProbe $node ('"{0}" {1}' -f $file,$mode) $serviceRoot $true $true } catch { $failed = $true }
+        if (-not $failed) { throw "Unexpected success for $mode" }
+    }
 }
 
 function Stop-Process {
@@ -128,6 +165,7 @@ try {
         $null = & (Join-Path $PSScriptRoot 'installer-recovery.ps1') $Installer
         $results['encrypted-recovery'] = 'pass'
     } catch { $results['encrypted-recovery'] = $_.Exception.Message }
+    try { Test-ProcessProbe; $results['validator-pipes'] = 'pass' } catch { $results['validator-pipes'] = $_.Exception.Message }
     try { Test-StartupRetries; $results['startup-retries'] = 'pass' } catch { $results['startup-retries'] = $_.Exception.Message }
     $results | ConvertTo-Json -Compress
 } finally {

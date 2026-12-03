@@ -109,6 +109,34 @@ function Get-ServicePaths($snapshot) {
     }
     return $paths
 }
+# Run the bundled validator without publishing its output or mutating the installer's environment.
+function Invoke-ConfigProbe([string]$program, [string]$arguments, [string]$directory, [bool]$python, [bool]$readPath) {
+    $info = [Diagnostics.ProcessStartInfo]::new($program, $arguments)
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.WorkingDirectory = $directory
+    $info.RedirectStandardError = $true
+    $info.RedirectStandardOutput = $true
+    if ($readPath) { $info.StandardOutputEncoding = [Text.Encoding]::UTF8 }
+    if ($python) { $info.EnvironmentVariables['PYTHONUTF8'] = '1' }
+    $child = [Diagnostics.Process]::Start($info)
+    try {
+        $errors = $child.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        if ($readPath) {
+            $path = $child.StandardOutput.ReadLine()
+            $extra = $child.StandardOutput.ReadLine()
+        }
+        # Drain both pipes even on malformed or noisy validator output.
+        $child.StandardOutput.BaseStream.CopyTo([IO.Stream]::Null)
+        $errors.GetAwaiter().GetResult() | Out-Null
+        $child.WaitForExit()
+        if ($child.ExitCode -ne 0) { throw 'Configuration probe failed.' }
+        if ($readPath) {
+            if (-not $path -or $null -ne $extra -or -not [IO.Path]::IsPathRooted($path)) { throw 'Invalid configuration path.' }
+            return $path
+        }
+    } finally { $child.Dispose() }
+}
 function Resolve-ServiceConfig($item, [bool]$legacyCombined = $false) {
     if ($env:REDMINE_CONFIG) {
         $config = $env:REDMINE_CONFIG.Trim()
@@ -123,23 +151,9 @@ function Resolve-ServiceConfig($item, [bool]$legacyCombined = $false) {
         } else {
             $dir = Join-Path $serviceRoot $item.deployment
             $python = Join-Path $dir '.venv/Scripts/python.exe'
-            $suffix = [Guid]::NewGuid().ToString('N')
-            $probeOut = Join-Path $serviceRoot ('.config-path-' + $suffix + '.out')
-            $probeErr = Join-Path $serviceRoot ('.config-path-' + $suffix + '.err')
-            $previousPythonUtf8 = Get-ProcessEnvironmentEntry 'PYTHONUTF8'
-            try {
-                [Environment]::SetEnvironmentVariable('PYTHONUTF8', '1', 'Process')
-                $arguments = '"{0}" --print-path' -f (Join-Path $PSScriptRoot 'validate-service-config.py')
-                $probe = Start-Process -FilePath $python -ArgumentList $arguments -WorkingDirectory $dir -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput $probeOut -RedirectStandardError $probeErr
-                $paths = @(Get-Content -LiteralPath $probeOut -Encoding UTF8)
-                if ($probe.ExitCode -ne 0 -or $paths.Count -ne 1 -or -not [IO.Path]::IsPathRooted($paths[0])) { throw 'Invalid configuration path.' }
-            }
+            $arguments = '"{0}" --print-path' -f (Join-Path $PSScriptRoot 'validate-service-config.py')
+            try { $config = Invoke-ConfigProbe $python $arguments $dir $true $true }
             catch { throw 'Cannot determine the Python deployment configuration path.' }
-            finally {
-                Restore-ProcessEnvironmentVariable 'PYTHONUTF8' $previousPythonUtf8
-                Remove-Item -LiteralPath $probeOut, $probeErr -Force -ErrorAction SilentlyContinue
-            }
-            $config = $paths[0]
         }
     }
     return [IO.Path]::GetFullPath($config)
@@ -317,9 +331,12 @@ if (-not $Doctor -and $old -and -not $old.contextSalt -and -not $Restart) { thro
 $oldConfigChanged = [bool]$old
 if (-not $Doctor -and -not $AdoptEnvironment -and $old -and $old.contextSalt) {
     if ($old.contextSalt -cnotmatch '\A[a-f0-9]{32}\z' -or $old.contextHash -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Invalid service context fingerprint.' }
-    $oldConfigChanged = (Context-Fingerprint $old.contextSalt $old $false (-not [bool]$old.envHash)) -cne $old.contextHash
+    $legacyFingerprint = -not [bool]$old.envHash
+    $priorEnvironment = (Get-ServiceEnvironment $legacyFingerprint).Selected
+    $priorConfig = Resolve-ServiceConfig $old $legacyFingerprint
+    $oldConfigChanged = (Context-Fingerprint $old.contextSalt $old $false $legacyFingerprint $priorEnvironment $priorConfig) -cne $old.contextHash
     if ($old.envHash) {
-        if ($old.envHash -cnotmatch '\A[a-f0-9]{64}\z' -or (Context-Fingerprint $old.contextSalt $old $true) -cne $old.envHash) { throw 'Service environment, configuration source or effective token changed; refusing to stop the existing deployment.' }
+        if ($old.envHash -cnotmatch '\A[a-f0-9]{64}\z' -or (Context-Fingerprint $old.contextSalt $old $true $false $priorEnvironment $priorConfig) -cne $old.envHash) { throw 'Service environment, configuration source or effective token changed; refusing to stop the existing deployment.' }
         if ($oldConfigChanged -and -not $Restart) { throw 'Configuration changed since the service started; restart the existing deployment before upgrading.' }
     } elseif ($oldConfigChanged) { throw 'Previous combined context fingerprint cannot be verified. Restore the running configuration and restart once to adopt the new format.' }
     if (-not $old.envHash -and (Resolve-ServiceConfig $old $true) -ine (Resolve-ServiceConfig $old)) { throw 'Previous combined fingerprint used a different configuration source; verify the running configuration before migrating.' }
@@ -347,26 +364,15 @@ function Validate-Storage($item) {
 function Validate-Configuration($item) {
     $dir = Join-Path $serviceRoot $item.deployment
     $isPython = $item.engine -ne 'node'
-    $previousPythonUtf8 = if ($isPython) { Get-ProcessEnvironmentEntry 'PYTHONUTF8' }
-    $suffix = [Guid]::NewGuid().ToString('N')
-    $stdout = Join-Path $serviceRoot ('.validate-' + $suffix + '.out')
-    $stderr = Join-Path $serviceRoot ('.validate-' + $suffix + '.err')
-    try {
-        if ($isPython) {
-            [Environment]::SetEnvironmentVariable('PYTHONUTF8', '1', 'Process')
-            $program = Join-Path $dir '.venv/Scripts/python.exe'
-            $arguments = '"{0}"' -f (Join-Path $PSScriptRoot 'validate-service-config.py')
-        } else {
-            $program = $node
-            $arguments = '"{0}" "{1}"' -f (Join-Path $PSScriptRoot 'validate-service-config.mjs'), (Join-Path $dir 'dist/config.js')
-        }
-        $validator = Start-Process -FilePath $program -ArgumentList $arguments -WorkingDirectory $dir -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-        if ($validator.ExitCode -ne 0) { throw 'Configuration validation failed.' }
-    } catch { throw 'Configuration validation failed; existing service was not stopped.' }
-    finally {
-        if ($isPython) { Restore-ProcessEnvironmentVariable 'PYTHONUTF8' $previousPythonUtf8 }
-        Remove-Item -LiteralPath $stdout, $stderr -Force -ErrorAction SilentlyContinue
+    if ($isPython) {
+        $program = Join-Path $dir '.venv/Scripts/python.exe'
+        $arguments = '"{0}"' -f (Join-Path $PSScriptRoot 'validate-service-config.py')
+    } else {
+        $program = $node
+        $arguments = '"{0}" "{1}"' -f (Join-Path $PSScriptRoot 'validate-service-config.mjs'), (Join-Path $dir 'dist/config.js')
     }
+    try { Invoke-ConfigProbe $program $arguments $dir $isPython $false }
+    catch { throw 'Configuration validation failed; existing service was not stopped.' }
 }
 function Find-OwnedProcess($item) {
     $p = Get-Process -Id ([int]$item.pid) -ErrorAction SilentlyContinue
@@ -558,7 +564,10 @@ if (-not $Restart) {
 $item = @{ deployment=$id; engine=$engine; contextVersion=2 }
 Validate-Runtime $item
 Validate-Storage $item
-if ($old) { if (-not $old.engine) { $old | Add-Member -NotePropertyName engine -NotePropertyValue 'python' }; Validate-Runtime $old }
+if ($old) {
+    if (-not $old.engine) { $old | Add-Member -NotePropertyName engine -NotePropertyValue 'python' }
+    if (-not $Restart) { Validate-Runtime $old }
+}
 $stopped = $false; $started = $null; $persisted = $false
 try {
     $currentUserToken = Get-UserToken
