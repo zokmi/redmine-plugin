@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { parse } from '@ltd/j-toml';
-import { configPath, ConfigError } from './config.js';
+import { configPath, ConfigError, withoutTrailingSlashes } from './config.js';
 
 export async function showConfig(env: NodeJS.ProcessEnv): Promise<void> {
   const path = await configPath(env);
@@ -44,97 +44,88 @@ function parsed(text: string): Record<string, any> {
   try { return parse(text, {joiner:'\n', bigint:true}) as Record<string, any>; }
   catch { throw new ConfigError('參數檔格式錯誤，未修改'); }
 }
-// The source has already passed TOML parsing. Walk string delimiters only when
-// a hash is present, so hashes inside quoted values never become comments.
-function* statementComments(text: string): Generator<string> {
-  if (!text.includes('#')) return;
-  let quote: '' | 'basic' | 'literal' | 'multi-basic' | 'multi-literal' = '';
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    if (!quote) {
-      if (char === '#') {
-        let end = text.indexOf('\n', i);
-        if (end < 0) end = text.length;
-        yield text.slice(i, end);
-        i = end; continue;
-      }
-      if (char === '"' || char === "'") {
-        const triple = text.slice(i, i + 3) === char.repeat(3);
-        quote = char === '"' ? (triple ? 'multi-basic' : 'basic') : (triple ? 'multi-literal' : 'literal');
-        if (triple) i += 2;
-      }
-    } else if (quote === 'basic' || quote === 'multi-basic') {
-      if (char === '\\') { i++; continue; }
-      if (quote === 'basic' && char === '"') quote = '';
-      else if (quote === 'multi-basic' && text.slice(i, i + 3) === '"""') {
-        while (text[i + 1] === '"') i++;
+// The complete document has already passed TOML validation. Track only the
+// delimiters needed to find statement boundaries and retain real comments.
+function statementEnd(lines: string[], start: number, onComment?: (comment: string) => void): number {
+  let quote = '', multiline = false, depth = 0;
+  for (let line = start; line < lines.length; line++) {
+    const text = lines[line];
+    for (let i = 0; i < text.length; i++) {
+      const char = text[i];
+      if (quote) {
+        if (quote === '"' && char === '\\') { i++; continue; }
+        if (char !== quote) continue;
+        if (multiline) {
+          if (text[i + 1] !== quote || text[i + 2] !== quote) continue;
+          while (text[i + 1] === quote) i++;
+        }
         quote = '';
-      }
-    } else if (quote === 'literal' && char === "'") quote = '';
-    else if (quote === 'multi-literal' && text.slice(i, i + 3) === "'''") {
-      while (text[i + 1] === "'") i++;
-      quote = '';
+      } else if (char === '#') {
+        if (onComment) onComment(text.slice(i).replace(/\r?\n$/, ''));
+        break;
+      } else if (char === '"' || char === "'") {
+        quote = char;
+        multiline = text[i + 1] === char && text[i + 2] === char;
+        if (multiline) i += 2;
+      } else if (char === '[' || char === '{') depth++;
+      else if (char === ']' || char === '}') depth--;
     }
+    if (!quote && depth === 0) return line + 1;
   }
+  throw new ConfigError('無法安全辨識 TOML 敘述');
 }
 function inlineComment(line: string): string | undefined {
-  const body = line.replace(/\r?\n$/, '');
-  return statementComments(body).next().value;
+  if (!line.includes('#')) return undefined;
+  let comment: string | undefined;
+  statementEnd([line], 0, value => { comment = value; });
+  return comment;
 }
 
 function editLines(text: string, section: string | null, changes: Record<string, string | number | null>, remove = false): string {
   const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
   // Ordinary scalars in a valid document end on their own line. Leave
-  // multiline arrays, escaped strings, dotted keys, etc. to the TOML parser.
+  // more complex assignments to the delimiter scan.
   const scalar = /^[ \t]*[\w-]+[ \t]*=[ \t]*(?:"[^"\\\r\n]*"|'[^'\r\n]*'|[+-]?\d+|true|false)[ \t]*(?:#[^\r\n]*)?\r?\n?$/;
-  const spans: {start: number; end: number; header: boolean}[] = [];
+  const positions = new Map<string, number>();
+  const keptComments: string[] = [];
+  let lastStatementEnd = 0, commentCount = 0;
+  const keepComment = (comment: string) => keptComments.push(comment + '\n');
   let found = section === null, start = -1, end = lines.length;
   for (let i = 0; i < lines.length;) {
     const begin = i;
     const line = lines[i++];
     const trimmed = line.trimStart();
-    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (!trimmed || trimmed.startsWith('#')) {
+      if (remove && found && trimmed.startsWith('#')) keptComments.push(line);
+      continue;
+    }
     const header = trimmed.startsWith('[');
     if (header && found) { end = begin; break; }
     if (header && /^\[sites\.([A-Za-z0-9_-]+)\]\s*(?:#.*)?$/.exec(line.trim())?.[1] === section) {
       found = true;
       start = begin;
     }
-    if (!scalar.test(line)) {
-      let body = line;
-      for (;;) {
-        try { parsed(body); break; } catch {
-          if (i === lines.length) throw new ConfigError('無法安全辨識 TOML 敘述，請手動修改');
-          body += lines[i++];
-        }
+    const collectComments = found && remove;
+    if ((!header && !scalar.test(line)) || (collectComments && line.includes('#'))) {
+      i = statementEnd(lines, begin, collectComments ? keepComment : undefined);
+    }
+    if (!found) continue;
+    if (remove) {
+      // Trailing standalone comments belong to the next section and keep their original bytes.
+      lastStatementEnd = i;
+      commentCount = keptComments.length;
+    } else if (!header) {
+      const key = /^\s*([A-Za-z0-9_-]+)\s*=/.exec(line)?.[1];
+      if (key !== undefined && Object.hasOwn(changes, key)) {
+        if (positions.has(key) || i !== begin + 1) throw new ConfigError('設定鍵不明確');
+        positions.set(key, begin);
       }
     }
-    if (found) spans.push({start:begin, end:i, header});
   }
   if (!found) throw new ConfigError('找不到可安全編輯的站台區塊');
   if (remove) {
-    while (end > start + 1 && (!lines[end - 1].trim() || lines[end - 1].trimStart().startsWith('#'))) end--;
-    const comments: string[] = [];
-    let line = start;
-    for (const span of spans) {
-      if (span.start < start) continue;
-      if (span.start >= end) break;
-      while (line < span.start) {
-        if (lines[line].trimStart().startsWith('#')) comments.push(lines[line]);
-        line++;
-      }
-      for (const comment of statementComments(lines.slice(span.start, span.end).join(''))) comments.push(comment.replace(/\r$/, '') + '\n');
-      line = span.end;
-    }
-    return lines.slice(0, start).join('') + comments.join('') + lines.slice(end).join('');
-  }
-  const positions = new Map<string, number>();
-  for (const item of spans) {
-    if (item.header || item.start <= start || item.start >= end) continue;
-    const match = /^\s*([A-Za-z0-9_-]+)\s*=/.exec(lines[item.start]);
-    if (!match || !Object.hasOwn(changes, match[1])) continue;
-    if (positions.has(match[1]) || item.end !== item.start + 1) throw new ConfigError('設定鍵不明確');
-    positions.set(match[1], item.start);
+    keptComments.length = commentCount;
+    return lines.slice(0, start).join('') + keptComments.join('') + lines.slice(lastStatementEnd).join('');
   }
   const additions: string[] = [];
   for (const [key, value] of Object.entries(changes)) {
@@ -220,7 +211,7 @@ export async function editConfig(args: string[], env: NodeJS.ProcessEnv): Promis
       else throw new ConfigError('無效的站台選項');
     }
     if (!Object.keys(changes).length) throw new ConfigError('請指定要修改的欄位');
-    if (changes.url && changes.url.replace(/\/+$/, '') !== String(expected.sites[name].url).replace(/\/+$/, '') && expected.sites[name].allow_insecure_http === true) throw new ConfigError('變更網址時不可沿用 HTTP 例外');
+    if (changes.url && expected.sites[name].allow_insecure_http === true && withoutTrailingSlashes(changes.url) !== withoutTrailingSlashes(String(expected.sites[name].url))) throw new ConfigError('變更網址時不可沿用 HTTP 例外');
     result = editLines(source, name, changes);
     for (const [key, value] of Object.entries(changes)) {
       if (value === null) delete expected.sites[name][key]; else expected.sites[name][key] = value;
@@ -295,13 +286,14 @@ function convertLegacyDocument(text: string, raw: Record<string, any>) {
       keep.push(lines.slice(i).join(''));
       break;
     }
-    let body = '', statement: Record<string, unknown> | undefined;
-    while (i < lines.length) { body += lines[i++]; try { statement = parsed(body); break; } catch { /* wait for complete statement */ } }
-    if (!statement) throw new ConfigError('無法安全辨識 TOML 敘述');
-    if (Object.keys(statement).some(key => keys.has(key))) {
-      if (Object.keys(statement).length !== 1) throw new ConfigError('舊設定欄位不明確');
-      moved.push(body.endsWith('\n') ? body : body + '\n');
-    } else keep.push(body);
+    const begin = i;
+    i = statementEnd(lines, begin);
+    const body = i === begin + 1 ? lines[begin] : lines.slice(begin, i).join('');
+    // Quoted and dotted assignments need the parser to identify their top-level key.
+    const bare = /^[ \t]*([\w-]+)[ \t]*=/.exec(lines[begin]);
+    const key = bare ? bare[1] : Object.keys(parsed(body))[0];
+    if (keys.has(key)) moved.push(body.endsWith('\n') ? body : body + '\n');
+    else keep.push(body);
   }
   const prefix = keep.join('');
   const result = `${prefix}${prefix && !prefix.endsWith('\n') ? '\n' : ''}${prefix ? '\n' : ''}[sites.default]\n${moved.join('')}`;
@@ -339,7 +331,7 @@ export async function setupConfig(env: NodeJS.ProcessEnv): Promise<void> {
   let key: string;
   if (old?.api_key && /^y(?:es)?$/i.test(await ask('沿用現有金鑰？ [y/N] '))) key = old.api_key;
   else key = await readSecret(process.stdin, process.stdout);
-  if (old?.allow_insecure_http === true && url.replace(/\/+$/, '') !== String(old.url).replace(/\/+$/, '')) throw new ConfigError('變更網址時不可沿用 HTTP 例外');
+  if (old?.allow_insecure_http === true && withoutTrailingSlashes(url) !== withoutTrailingSlashes(String(old.url))) throw new ConfigError('變更網址時不可沿用 HTTP 例外');
   const expected = raw;
   if (!expected.sites) expected.sites = {};
   if (old) {

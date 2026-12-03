@@ -316,3 +316,16 @@ test('site removal recognizes comments after all TOML string forms', async () =>
     assert.match(text,/# after basic/); assert.match(text,/# after literal/); assert.match(text,/# after single/); assert.doesNotMatch(text,/# string|# literal hash/);
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
+
+test('legacy conversion preserves the boundaries of nested and quoted TOML statements', async () => {
+  const { convertLegacy } = await import('../dist/config-cli.js');
+  const unusual = [
+    'unknown = [', '  [1,2], # ] is in a comment', '  [3,4],', ']',
+    'literal = ' + "'''", '[sites.fake] # in the value', "five quotes ''''' # ends here",
+    'basic = """first', 'a closing bracket ] and a hash #', 'last""" # retained',
+    'nested."key.with.dots" = { v = 1 }',
+    'date = 2025-05-05',
+  ].join('\r\n') + '\r\n';
+  const old = '"url" = "https://one.test"\r\napi_key = "test-value"\r\n';
+  assert.equal(convertLegacy(unusual + old), unusual + '\n[sites.default]\n' + old);
+});

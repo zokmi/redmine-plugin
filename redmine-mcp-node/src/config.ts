@@ -156,7 +156,7 @@ function maxBytes(text: string, where: string): number {
   return value * MB;
 }
 
-function withoutTrailingSlashes(value: string): string {
+export function withoutTrailingSlashes(value: string): string {
   let end = value.length;
   while (end && value.charCodeAt(end - 1) === 47) end--;
   return end === value.length ? value : value.slice(0, end);
