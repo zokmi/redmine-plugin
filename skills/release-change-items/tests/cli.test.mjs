@@ -442,3 +442,20 @@ test('small route queries format their selected directories and preserve the ful
   assert.deepEqual(all.index['app/unused'],['/unused-a','/unused-z']);
   assert.equal(all.route_count,4);
 });
+
+test('release summary counts the complete grouped evidence with repeated labels, ranks and file statuses', t => {
+  const repo=workspace(t);
+  importFixtureHistory(repo, [
+    {message:'#456 first\n\n#123456', files:{'part.sql':'1','readme.md':'doc'}},
+    {message:'#456 next', files:{'part.sql':'2','api.cs':'x'}},
+    {message:'#123456 #456 #456 shared', files:{'part.sql':'3'}},
+    {message:'#0000 none', files:{'extra.ts':'extra'}},
+  ]);
+  for(const flags of [['--range','main'],['--issues','123456,456'],['--range','main','--issues','456'],['--issues','0000,999']]){
+    const args=['--repo',repo,...flags], full=run('collect_changes',args), compact=run('collect_changes',[...args,'--summary']);
+    assert.equal(compact.summary,true);
+    assert.deepEqual(compact.issues,full.issues.map(g=>({issue:g.issue,commit_count:g.commits.length,
+      file_counts:Object.fromEntries(['sql','config','code','doc','build'].map(k=>[k,g[k].length]))})));
+    assert.deepEqual([compact.repo,compact.range,compact.issue_count],[full.repo,full.range,full.issue_count]);
+  }
+});

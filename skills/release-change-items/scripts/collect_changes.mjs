@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 
-const help = '用法：node collect_changes.mjs [--repo .] (--range main..HEAD | --issues 4590,4432) [--pretty]\n可同時指定 --range 與 --issues。省略範圍時從目前 HEAD 的歷史搜尋單號。';
+const help = '用法：node collect_changes.mjs [--repo .] (--range main..HEAD | --issues 4590,4432) [--pretty] [--summary]\n--summary 只回傳各單的提交數與各類異動檔案筆數。可同時指定 --range 與 --issues。省略範圍時從目前 HEAD 的歷史搜尋單號。';
 const rules = [
   ['sql', /\.sql$/i],
   ['config', /appsettings[^/\\]*\.json$|web\.config$|environments[/\\][^/\\]+\.ts$|(^|[/\\])\.env|nginx[^/\\]*\.conf$|[/\\]Dockerfile$|docker-compose[^/\\]*\.ya?ml$/i],
@@ -12,13 +12,16 @@ const rules = [
 ];
 // The same path often appears across a release's commits. Keep reuse bounded.
 const categories = new Map();
-function classify(path) {
-  let bucket = categories.get(path);
-  if (bucket !== undefined) return bucket;
-  bucket = rules.find(([, rule]) => rule.test(path))?.[0] ?? 'code';
-  if (categories.size >= 4096) categories.clear();
-  if (path.length <= 2048) categories.set(path, bucket);
-  return bucket;
+function fileEntry(path, status) {
+  let item = categories.get(path);
+  if (item?.status === status) return item;
+  const bucket = item?.bucket ?? rules.find(([, rule]) => rule.test(path))?.[0] ?? 'code';
+  item = { bucket, status, text: status + ' ' + path };
+  if (path.length <= 2048 && status.length <= 32) {
+    if (categories.size >= 4096 && !categories.has(path)) categories.clear();
+    categories.set(path, item);
+  }
+  return item;
 }
 
 const numericOrder = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
@@ -26,6 +29,7 @@ const numericOrder = new Intl.Collator('en', { numeric: true, sensitivity: 'base
 // Read one commit at a time, so a large diff cannot hit a child-process output buffer limit.
 async function readLog(repo, range, ids, selectIssues, consume, { ranks, tentative = false } = {}) {
   const format = '--pretty=format:\x02%H\x01%s\x01%an\x01%ad' + (ranks ? '%x00%B%x00' : '');
+  const lengths = ranks && [...new Set(Array.from(ranks.keys(), id => id.length))].sort();
   const args = ['log', '--no-merges', '--name-status', '--date=short', format];
   for (const id of ids) if (id) args.push('--grep', '#' + id);
   if (range) args.push('--end-of-options', range);
@@ -50,8 +54,9 @@ async function readLog(repo, range, ids, selectIssues, consume, { ranks, tentati
     if (commit.rank !== 0) {
       for (const match of body.matchAll(/#([0-9]{3,6})/g)) {
         // Git grep also finds #123 in #12345.
-        for (let length = 3; length <= match[1].length; length++) {
-          const rank = ranks.get(match[1].slice(0, length));
+        for (const length of lengths) {
+          if (length > match[1].length) break;
+          const rank = ranks.get(length === match[1].length ? match[1] : match[1].slice(0, length));
           if (rank !== undefined && rank < commit.rank) commit.rank = rank;
         }
         if (commit.rank === 0) break;
@@ -81,9 +86,8 @@ async function readLog(repo, range, ids, selectIssues, consume, { ranks, tentati
       const tab = row.indexOf('\t');
       if (tab < 0) return;
       const path = row.slice(row.lastIndexOf('\t') + 1);
-      const bucket = classify(path);
-      const entry = row.slice(0, tab) + ' ' + path;
-      for (const group of targets) group[bucket].add(entry);
+      const entry = fileEntry(path, row.slice(0, tab));
+      for (const group of targets) group[entry.bucket].add(entry.text);
     }
   }
   child.stdout.setEncoding('utf8');
@@ -114,24 +118,26 @@ async function readRankedHistory(repo, ids, groups, selectIssues, add) {
   // Git returns matching commits in history order. The original queries visit
   // each ID in lexical order, including hits in the body or a longer number.
   const ranks = new Map(ids.map((id, index) => [id, index]));
-  const buckets = ids.map(() => new Map());
+  const buckets = [];
   const seen = new Set();
   let collision = false;
   const ok = await readLog(repo, null, ids, selectIssues, commit => {
     if (seen.has(commit.sha)) collision = true;
     seen.add(commit.sha);
-    return add(commit, buckets[commit.rank]);
+    return add(commit, buckets[commit.rank] ??= new Map());
   }, { ranks, tentative: true });
   // The original deduplicates on eight hex digits after ordering by query.
   if (!ok || collision) return false;
   for (const bucket of buckets) {
+    if (!bucket) continue;
     for (const [id, part] of bucket) {
       const group = groups.get(id);
       if (!group) {
         groups.set(id, part);
         continue;
       }
-      for (const commit of part.commits) group.commits.push(commit);
+      if (group.commits) for (const commit of part.commits) group.commits.push(commit);
+      else group.commit_count += part.commit_count;
       for (const field of ['sql', 'config', 'code', 'doc', 'build']) {
         for (const file of part[field]) group[field].add(file);
       }
@@ -143,7 +149,7 @@ async function readRankedHistory(repo, ids, groups, selectIssues, add) {
 async function main() {
   const { values: opts } = parseArgs({ options: {
     repo: { type: 'string', default: '.' }, range: { type: 'string' }, issues: { type: 'string' },
-    pretty: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    summary: { type: 'boolean' }, pretty: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   } });
   if (opts.help) { console.log(help); return; }
   const wanted = new Set((opts.issues ?? '').split(',').map(s => s.trim()).filter(Boolean).map(s => s.replace(/^#+/, '')));
@@ -165,13 +171,23 @@ async function main() {
   }
   function add(commit, target = groups) {
     const recipients = [];
+    const seen = commit.issues.length > 1 ? new Set() : null;
+    const label = !opts.summary && commit.issues.length ? commit.sha + ' ' + commit.date + ' ' + commit.subject : '';
     for (const issue of commit.issues) {
-      if (!target.has(issue)) target.set(issue, { issue, commits: [], sql: new Set(), config: new Set(), code: new Set(), doc: new Set(), build: new Set() });
-      recipients.push(target.get(issue));
-    }
-    if (recipients.length) {
-      const label = commit.sha + ' ' + commit.date + ' ' + commit.subject;
-      for (const group of recipients) group.commits.push(label);
+      let group = target.get(issue);
+      if (!group) {
+        group = { issue, ...(opts.summary ? {commit_count: 0} : {commits: []}),
+          sql: new Set(), config: new Set(), code: new Set(), doc: new Set(), build: new Set() };
+        target.set(issue, group);
+      }
+      // Repeated labels count as repeated commits in the original report.
+      // Their file sets need just one insertion per group.
+      if (opts.summary) group.commit_count++;
+      else group.commits.push(label);
+      if (!seen?.has(issue)) {
+        seen?.add(issue);
+        recipients.push(group);
+      }
     }
     return recipients;
   }
@@ -197,8 +213,13 @@ async function main() {
   const issues = [...groups.values()].sort((a, b) =>
     Number(a.issue === '未標號') - Number(b.issue === '未標號') || numericOrder.compare(a.issue, b.issue));
   const output = { repo: opts.repo, range: opts.range ?? null, issue_count: issues.length, issues };
-  for (const group of issues) {
-    for (const field of ['sql', 'config', 'code', 'doc', 'build']) group[field] = [...group[field]];
+  const fields = ['sql', 'config', 'code', 'doc', 'build'];
+  if (opts.summary) {
+    output.summary = true;
+    output.issues = issues.map(group => ({ issue: group.issue, commit_count: group.commit_count,
+      file_counts: Object.fromEntries(fields.map(field => [field, group[field].size])) }));
+  } else {
+    for (const group of issues) for (const field of fields) group[field] = [...group[field]];
   }
   console.log(JSON.stringify(output, null, opts.pretty ? 1 : undefined));
 }
