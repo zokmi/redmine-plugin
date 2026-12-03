@@ -504,3 +504,43 @@ test('a saved route index reproduces live mapping and bounds the unmapped eviden
   writeFileSync(index,JSON.stringify({index:{'app/page':[42]}}));
   assert.notEqual(invoke('map_features',[...args,'--index-from',index]).status,0);
 });
+
+test('release samples retain first evidence and complete counts across ranked buckets', t => {
+  const repo = workspace(t);
+  importFixtureHistory(repo, [
+    { message: '#456 oldest\n\n#12345', files: {'one.sql':'1', 'two.sql':'2'} },
+    { message: '#456 #456 next', files: {'three.sql':'3', 'one.sql':'changed'} },
+    { message: '#123 #456 newest', files: {'both.ts':'4'} },
+  ]);
+  for (const scope of [['--issues','456,123'], ['--range','main']]) {
+    const args = ['--repo',repo,...scope,'--fields','commits,sql,code'];
+    const full = run('collect_changes', args);
+    for (const limit of [0, 1, 20]) {
+      const sample = run('collect_changes',[...args,'--limit-per-field',String(limit)]);
+      assert.equal(sample.limit_per_field, limit);
+      assert.deepEqual(sample.issues, full.issues.map(({issue,commits,sql,code}) => ({
+        issue, commits:commits.slice(0,limit), sql:sql.slice(0,limit), code:code.slice(0,limit),
+        item_counts:{commits:commits.length,sql:sql.length,code:code.length},
+      })));
+    }
+  }
+  for (const extra of [['--limit-per-field','-1'],['--summary','--limit-per-field','1']]) {
+    assert.notEqual(invoke('collect_changes',['--repo',repo,'--range','main',...extra]).status,0);
+  }
+});
+
+test('long numeric history searches share Git walks across argument batches', t => {
+  const repo = workspace(t);
+  importFixtureHistory(repo, [
+    { message:'#100001 older\n\n#101099', files:{'old.sql':'1'} },
+    { message:'#101099 #100001 shared', files:{'both.sql':'2'} },
+    { message:'#101099 latest', files:{'latest.sql':'3'} },
+  ]);
+  const ids = Array.from({length:1100},(_,i)=>String(100000+i));
+  const args = ['--repo',repo,'--issues'];
+  const trace = join(repo,'.git','batched.jsonl');
+  const result = run('collect_changes',[...args,ids.join(',')],undefined,{...process.env,GIT_TRACE2_EVENT:trace});
+  assert.deepEqual(result,run('collect_changes',[...args,'100001,101099']));
+  const logs = readFileSync(trace,'utf8').trim().split('\n').map(JSON.parse).filter(e=>e.event==='start'&&e.argv.includes('log'));
+  assert.equal(logs.length,2);
+});

@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 
-const help = '用法：node collect_changes.mjs [--repo .] (--range main..HEAD | --issues 4590,4432) [--pretty] [--summary] [--fields commits,sql,config,code,doc,build]\n--summary 只回傳各單的提交數與各類異動檔案筆數。可同時指定 --range 與 --issues。省略範圍時從目前 HEAD 的歷史搜尋單號。';
+const help = '用法：node collect_changes.mjs [--repo .] (--range main..HEAD | --issues 4590,4432) [--pretty] [--summary | --limit-per-field N] [--fields commits,sql,config,code,doc,build]\n--limit-per-field 限制每單各欄位的範例筆數，item_counts 保留完整筆數。--summary 只回傳各單的提交數與各類異動檔案筆數。可同時指定 --range 與 --issues。省略範圍時從目前 HEAD 的歷史搜尋單號。';
 const rules = [
   ['sql', /\.sql$/i],
   ['config', /appsettings[^/\\]*\.json$|web\.config$|environments[/\\][^/\\]+\.ts$|(^|[/\\])\.env|nginx[^/\\]*\.conf$|[/\\]Dockerfile$|docker-compose[^/\\]*\.ya?ml$/i],
@@ -76,7 +76,7 @@ async function readLog(repo, range, ids, selectIssues, consume, { ranks, tentati
       recipients = undefined;
       const start = ranks ? line.indexOf('\0') : line.length;
       const [sha, subject, , date] = line.slice(1, start).split('\x01');
-      commit = date === undefined ? undefined : { sha: sha.slice(0, 8), subject, date, issues: selectIssues(subject) };
+      commit = date === undefined ? undefined : { sha: sha.slice(0, 8), fullHash: sha, subject, date, issues: selectIssues(subject) };
       if (ranks) {
         if (start < 0 || !commit) { retry = true; return; }
         commit.rank = Infinity;
@@ -91,7 +91,7 @@ async function readLog(repo, range, ids, selectIssues, consume, { ranks, tentati
       const path = row.slice(row.lastIndexOf('\t') + 1);
       const entry = fileEntry(path, row.slice(0, tab), fields);
       if (!entry) return;
-      for (const group of targets) group[entry.bucket].add(entry.text);
+      for (const group of targets) (group[entry.bucket] ??= new Set()).add(entry.text);
     }
   }
   child.stdout.setEncoding('utf8');
@@ -118,19 +118,23 @@ async function readLog(repo, range, ids, selectIssues, consume, { ranks, tentati
   return true;
 }
 
-async function readRankedHistory(repo, ids, groups, selectIssues, add, fields, countsOnly) {
+async function readRankedHistory(repo, ids, groups, selectIssues, add, fields, countsOnly, limit, priorHashes) {
   const seen = new Set();
   let collision = false;
-  function track(sha) {
+  function fresh({ sha, fullHash }) {
     if (seen.has(sha)) collision = true;
     seen.add(sha);
+    if (!priorHashes) return true;
+    const prior = priorHashes.get(sha);
+    if (prior === undefined) { priorHashes.set(sha, fullHash); return true; }
+    if (prior !== fullHash) collision = true;
+    return false;
   }
   // Counts are commutative. When numeric issue ordering has no ties, neither
   // message ranks nor intermediate buckets can affect the serialized result.
-  if (countsOnly && new Set(ids.map(Number)).size === ids.length) {
+  if (countsOnly) {
     const ok = await readLog(repo, null, ids, selectIssues, commit => {
-      track(commit.sha);
-      return add(commit);
+      return fresh(commit) ? add(commit) : [];
     }, { tentative: true, fields });
     if (ok && !collision) return true;
     groups.clear();
@@ -141,8 +145,7 @@ async function readRankedHistory(repo, ids, groups, selectIssues, add, fields, c
   const ranks = new Map(ids.map((id, index) => [id, index]));
   const buckets = [];
   const ok = await readLog(repo, null, ids, selectIssues, commit => {
-    track(commit.sha);
-    return add(commit, buckets[commit.rank] ??= new Map());
+    return fresh(commit) ? add(commit, buckets[commit.rank] ??= new Map()) : [];
   }, { ranks, tentative: true, fields });
   // The original deduplicates on eight hex digits after ordering by query.
   if (!ok || collision) return false;
@@ -154,10 +157,14 @@ async function readRankedHistory(repo, ids, groups, selectIssues, add, fields, c
         groups.set(id, part);
         continue;
       }
-      if (group.commits) for (const commit of part.commits) group.commits.push(commit);
-      else if ('commit_count' in group) group.commit_count += part.commit_count;
+      if (group.commits) for (const commit of part.commits) {
+        if (group.commits.length === limit) break;
+        group.commits.push(commit);
+      }
+      if ('commit_count' in group) group.commit_count += part.commit_count;
       for (const field of fields ?? fileFields) {
-        for (const file of part[field]) group[field].add(file);
+        if (!group[field]) group[field] = part[field];
+        else if (part[field]) for (const file of part[field]) group[field].add(file);
       }
     }
   }
@@ -167,11 +174,16 @@ async function readRankedHistory(repo, ids, groups, selectIssues, add, fields, c
 async function main() {
   const { values: opts } = parseArgs({ options: {
     repo: { type: 'string', default: '.' }, range: { type: 'string' }, issues: { type: 'string' },
-    fields: { type: 'string' }, summary: { type: 'boolean' }, pretty: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    fields: { type: 'string' }, 'limit-per-field': { type: 'string' }, summary: { type: 'boolean' }, pretty: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   } });
   if (opts.help) { console.log(help); return; }
   const wanted = new Set((opts.issues ?? '').split(',').map(s => s.trim()).filter(Boolean).map(s => s.replace(/^#+/, '')));
   if (!opts.range && !wanted.size) throw new Error('請至少提供 --range 或 --issues 其中之一。');
+  const rawLimit = opts['limit-per-field'];
+  const limit = rawLimit === undefined ? Infinity : Number(rawLimit);
+  if (rawLimit !== undefined && (!/^\d+$/.test(rawLimit) || !Number.isSafeInteger(limit) || opts.summary)) {
+    throw new Error('--limit-per-field 需要非負整數，且不能與 --summary 併用');
+  }
 
   const selected = opts.fields === undefined ? null : new Set(opts.fields.split(',').map(field => field.trim()));
   if (selected && [...selected].some(field => field !== 'commits' && !fileFields.includes(field))) {
@@ -196,23 +208,23 @@ async function main() {
   function add(commit, target = groups) {
     const recipients = [];
     const seen = commit.issues.length > 1 ? new Set() : null;
-    const label = includeCommits && !opts.summary && commit.issues.length ? commit.sha + ' ' + commit.date + ' ' + commit.subject : '';
+    let label;
     for (const issue of commit.issues) {
       let group = target.get(issue);
       if (!group) {
         group = { issue };
         if (includeCommits) {
-          if (opts.summary) group.commit_count = 0;
-          else group.commits = [];
+          if (opts.summary || rawLimit !== undefined) group.commit_count = 0;
+          if (!opts.summary) group.commits = [];
         }
-        for (const field of fields ?? fileFields) group[field] = new Set();
+        for (const field of fields ?? fileFields) group[field] = null;
         target.set(issue, group);
       }
       // Repeated labels count as repeated commits in the original report.
       // Their file sets need just one insertion per group.
       if (includeCommits) {
-        if (opts.summary) group.commit_count++;
-        else group.commits.push(label);
+        if (opts.summary || rawLimit !== undefined) group.commit_count++;
+        if (group.commits && group.commits.length < limit) group.commits.push(label ??= commit.sha + ' ' + commit.date + ' ' + commit.subject);
       }
       if (!seen?.has(issue)) {
         seen?.add(issue);
@@ -223,14 +235,29 @@ async function main() {
   }
   const ids = [...wanted].sort();
   // Leave ample room for Git's fixed arguments and Windows argument quoting.
-  const literal = ids.length > 0 && ids.every(id => /^[0-9]{3,6}$/.test(id)) &&
-    ids.reduce((size, id) => size + 10 + id.length, opts.repo.length + (opts.range?.length ?? 0)) < 16000;
+  const numeric = ids.length > 0 && ids.every(id => /^[0-9]{3,6}$/.test(id));
+  const room = 16000 - opts.repo.length - (opts.range?.length ?? 0);
+  const literal = numeric && ids.reduce((size, id) => size + 10 + id.length, 0) < room;
+  async function readNumericHistory() {
+    if (!numeric || ids.length < 2 || room < 20) return false;
+    const countsOnly = opts.summary && new Set(ids.map(Number)).size === ids.length;
+    const prior = literal ? null : new Map();
+    for (let start = 0; start < ids.length;) {
+      let end = start, size = 0;
+      while (end < ids.length && size + ids[end].length + 10 < room) size += ids[end++].length + 10;
+      const batch = literal ? ids : ids.slice(start, end);
+      if (!await readRankedHistory(opts.repo, batch, groups, selectIssues, add, fields, countsOnly, limit, prior)) return false;
+      start = end;
+    }
+    return true;
+  }
   if (opts.range) {
     if (!literal || !await readLog(opts.repo, opts.range, ids, selectIssues, add, { tentative: true, fields })) {
       groups.clear();
       await readLog(opts.repo, opts.range, [], selectIssues, add, { fields });
     }
-  } else if (!literal || ids.length === 1 || !await readRankedHistory(opts.repo, ids, groups, selectIssues, add, fields, opts.summary)) {
+  } else if (!await readNumericHistory()) {
+    groups.clear();
     const seen = new Set();
     for (const issue of ids) {
       await readLog(opts.repo, null, [issue], selectIssues, commit => {
@@ -247,9 +274,28 @@ async function main() {
   if (opts.summary) {
     output.summary = true;
     output.issues = issues.map(group => ({ issue: group.issue, ...(includeCommits && {commit_count: group.commit_count}),
-      ...((!fields || fields.size) && {file_counts: Object.fromEntries(Array.from(fields ?? fileFields, field => [field, group[field].size]))}) }));
+      ...((!fields || fields.size) && {file_counts: Object.fromEntries(Array.from(fields ?? fileFields, field => [field, group[field]?.size ?? 0]))}) }));
   } else {
-    for (const group of issues) for (const field of fields ?? fileFields) group[field] = [...group[field]];
+    if (rawLimit !== undefined) output.limit_per_field = limit;
+    for (const group of issues) {
+      if (rawLimit !== undefined) {
+        group.item_counts = includeCommits ? { commits: group.commit_count } : {};
+        delete group.commit_count;
+      }
+      for (const field of fields ?? fileFields) {
+        const values = group[field];
+        if (rawLimit !== undefined) group.item_counts[field] = values?.size ?? 0;
+        if (!values) group[field] = [];
+        else if (values.size <= limit) group[field] = [...values];
+        else {
+          group[field] = [];
+          for (const value of values) {
+            if (group[field].length === limit) break;
+            group[field].push(value);
+          }
+        }
+      }
+    }
   }
   console.log(JSON.stringify(output, null, opts.pretty ? 1 : undefined));
 }
