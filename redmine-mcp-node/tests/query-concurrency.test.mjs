@@ -110,3 +110,33 @@ test('cancelling a batch stops active requests and never starts queued sites', a
   assert.equal(started.length, 8);
   assert.ok(started.every((signal) => signal.aborted));
 });
+
+test('an empty batch observes cancellation before it settles', async () => {
+  const controller = new AbortController();
+  const result = fanOut(new Map(), async () => assert.fail('empty batch started a request'), { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(result, { name: 'AbortError' });
+});
+
+test('empty and already-cancelled site queries start no timers; batch-dominated deadlines share the timer', async t => {
+  const delays=[], timeout=globalThis.setTimeout;
+  t.mock.method(globalThis,'setTimeout',function(cb,ms,...args){delays.push(ms);return timeout(cb,ms,...args);});
+  const stop=new AbortController(),run=(entries,ms,fn)=>fanOut(new Map(entries),fn,{signal:stop.signal,timeoutMs:ms});
+  assert.deepEqual(await run([],20_000,async()=>assert.fail('empty')), {payload:{},foundIn:[]});
+  assert.deepEqual(delays,[]);
+  const names=['__proto__','constructor','toString'];const sites=names.map((s,i)=>[s,{i}]);
+  const result=await run(sites,30_000,async({i})=>i===2?null:i);
+  assert.deepEqual(result.foundIn,names.slice(0,2));assert.deepEqual(Object.keys(result.payload),names);
+  assert.equal(Object.getPrototypeOf(result.payload),Object.prototype); assert.equal(result.payload.__proto__,0);
+  assert.deepEqual(delays,[25_000]);stop.abort();
+  await assert.rejects(run(sites,30_000,async()=>assert.fail('cancelled')), {name:'AbortError'});
+  assert.deepEqual(delays,[25_000]);
+});
+
+test('site error redaction keeps the two-pass results for markers and text crossing a replacement', async () => {
+  const {redactSiteSecret}=await import('../dist/sites.js');
+  for (const apiKey of ['D','xx[','<>','[REDACTED]','abc']) for (const text of ['nothing','xD','x<>&lt;&gt;','xx[xx[','abc[REDACTED]']) {
+    const old=text.replaceAll(apiKey,'[REDACTED]').replaceAll(apiKey.replaceAll('<','&lt;').replaceAll('>','&gt;'),'[REDACTED]');
+    assert.equal(redactSiteSecret(text,{apiKey}),old);
+  }
+});

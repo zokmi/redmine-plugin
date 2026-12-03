@@ -101,8 +101,9 @@ export async function requestJson(site: Site, method: string, path: string, opti
 
 export function redactSiteSecret(text: string, site: SiteSettings): string {
   if (!site.apiKey) return text;
-  return text.replaceAll(site.apiKey, '[REDACTED]')
-    .replaceAll(neutralizeUntrustedMarkers(site.apiKey), '[REDACTED]');
+  const redacted = text.replaceAll(site.apiKey, '[REDACTED]');
+  if (redacted === text && !/[<>]/.test(site.apiKey)) return text;
+  return redacted.replaceAll(neutralizeUntrustedMarkers(site.apiKey), '[REDACTED]');
 }
 
 type SiteResult<T> = { value: T | null } | { error: string };
@@ -112,8 +113,18 @@ export async function fanOut<T>(
   operation: (site: Site, signal: AbortSignal) => Promise<T>,
   options: { signal: AbortSignal; timeoutMs?: number; noneOnNotFound?: boolean },
 ): Promise<{ payload: Record<string, T | { error: string } | null>; foundIn: string[] }> {
+  options.signal.throwIfAborted();
+  if (!sites.size) {
+    // Match the cancellation window of an empty Promise.all batch.
+    await Promise.resolve();
+    options.signal.throwIfAborted();
+    return { payload: {}, foundIn: [] };
+  }
   const entries = [...sites];
   const timeoutMs = options.timeoutMs ?? PER_SITE_TIMEOUT_MS;
+  // The batch timer wins any equal or longer valid per-site deadline. Preserve Node's
+  // existing handling for out-of-range delays, which it clamps to a short timeout.
+  const useSiteTimer = !(timeoutMs >= BATCH_TIMEOUT_MS && timeoutMs <= 2_147_483_647);
   const batch = new AbortController();
   const deadlineAt = performance.now() + BATCH_TIMEOUT_MS;
   const batchTimer = setTimeout(() => batch.abort(), BATCH_TIMEOUT_MS);
@@ -127,9 +138,9 @@ export async function fanOut<T>(
       }
       const index = next++;
       const [, site] = entries[index];
-      const controller = new AbortController();
-      const signal = AbortSignal.any([options.signal, batch.signal, controller.signal]);
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const controller = useSiteTimer ? new AbortController() : undefined;
+      const signal = AbortSignal.any(controller ? [options.signal, batch.signal, controller.signal] : [options.signal, batch.signal]);
+      const timer = controller && setTimeout(() => controller.abort(), timeoutMs);
       let abort: () => void;
       try {
         const deadline = new Promise<never>((_, reject) => {
@@ -144,7 +155,7 @@ export async function fanOut<T>(
       } catch (error) {
         if (batch.signal.aborted) {
           results[index] = { error: '整批查詢逾時（25 秒），此站已開始，尚未完成' };
-        } else if (controller.signal.aborted) {
+        } else if (controller?.signal.aborted) {
           results[index] = { error: `此站台於 ${(timeoutMs / 1000).toFixed(0)} 秒內未回應（查詢逾時）` };
         } else if (error instanceof TransportError) {
           results[index] = options.noneOnNotFound && error.code === 'not_found'
@@ -160,18 +171,22 @@ export async function fanOut<T>(
     }
   }
   try {
-    await Promise.all(Array.from({ length: Math.min(entries.length, MAX_CONCURRENT_SITES) }, worker));
+    if (entries.length === 1) await worker();
+    else await Promise.all(Array.from({ length: Math.min(entries.length, MAX_CONCURRENT_SITES) }, worker));
   } finally {
     clearTimeout(batchTimer);
   }
   options.signal.throwIfAborted();
   const foundIn: string[] = [];
-  const payload = Object.fromEntries(entries.map(([name], index) => {
-    const result = results[index] ?? { error: '整批查詢逾時（25 秒），此站仍在排隊，尚未開始' };
-    if ('error' in result) return [name, result];
-    if (result.value !== null) foundIn.push(name);
-    return [name, result.value];
-  }));
+  const payload: Record<string, T | { error: string } | null> = {};
+  for (let i = 0; i < entries.length; i++) {
+    const name = entries[i][0];
+    const result = results[i] ?? { error: '整批查詢逾時（25 秒），此站仍在排隊，尚未開始' };
+    const value = 'error' in result ? result : result.value;
+    if ('value' in result && result.value !== null) foundIn.push(name);
+    if (name === '__proto__') Object.defineProperty(payload, name, { value, writable: true, enumerable: true, configurable: true });
+    else payload[name] = value;
+  }
   return { payload, foundIn };
 }
 
