@@ -8,6 +8,8 @@ export const defaultJournalLimit = 20;
 // The tools/list contract test covers both the captured legacy schema and its intentional revisions.
 const exactName = nullable(string('精確比對原名，保留所有同名結果。'), { parseJsonStrings: false });
 
+const selectedCustomIds = list(integer('', { minimum: 1 }), '只回所選自訂欄位的 id、名稱、值清單及工單識別，不可併用其他模式。');
+
 export const contracts = {
   list_projects: {
     name: 'list_projects',
@@ -87,6 +89,7 @@ export const contracts = {
       offset: defaulted(integer('起始位置。'), 0),
       limit: defaulted(integer('每頁筆數，自動夾在 1–100。'), 25),
       fields: selectFields(listColumns, '只列指定欄及 id，保留分頁。與 ids_only、subjects_only 擇一。'),
+      count_only: defaulted(boolean('只回每站符合條件的 total_count，忽略分頁；無總數回 null。不可併用列投影。'), false),
       ids_only: defaulted(boolean('每站 issues 只回傳含 id 的列，保留排序與分頁。'), false),
       subjects_only: defaulted(boolean('供使用者挑選工單，每列只回傳 id 與主旨，與 ids_only 擇一使用。'), false),
       site: readSite,
@@ -103,6 +106,7 @@ export const contracts = {
       journals_limit: defaulted(integer('最多帶出幾筆註解／異動紀錄（取最近的），預設 20。僅在 include 包含 journals 時使用，並限制工具輸出筆數。' +
         '回應出現 journals_truncated 時代表還有更早的紀錄，確有需要再調高，數值過大會佔用大量對話空間。', { maximum: 200, minimum: 1 }), defaultJournalLimit),
       summary: defaulted(boolean('摘要模式：省略次要欄位，內文與留言各最多 600 字；編輯或判定前用 false 讀全文。'), false),
+      custom_field_ids: nullable({ ...selectedCustomIds, schema: { ...selectedCustomIds.schema, minItems: 1 } }),
       description_section: nullable(string('唯讀單一概述章節，填 Markdown ATX 或 Textile 的完整標題文字。重名、未找到或混用格式時改讀全文；不可併用摘要、關聯或歷程分頁。'), { parseJsonStrings: false }),
       fields: selectFields(detailColumns, '只讀指定基本欄及 id、updated_on。不可併用摘要、概述模式、關聯或歷程分頁。'),
       description_only: defaulted(boolean('只讀完整概述、單號與更新時間。不可併用摘要、指定章節、關聯或歷程分頁。'), false),

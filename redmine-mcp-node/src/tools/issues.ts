@@ -1,5 +1,5 @@
 import { flattenRef, isObject, mapRecords, neutralizeUntrustedMarkers, object, paginated, wrapUntrusted, type JsonObject } from '../formatting.js';
-import { formatIssueDetail, formatIssueRow, formatIssueSubjectRow } from '../issue-formatting.js';
+import { formatIssueDetail, formatIssueRow, formatIssueSubjectRow, selectedCustomFields } from '../issue-formatting.js';
 import { formatIssueSection } from '../issue-section.js';
 import { attachUploads, issuePayload, uncheckedFields, verifyPayload, warningFor } from '../issue-writes.js';
 import { journalSnapshots } from '../journal-snapshots.js';
@@ -24,6 +24,7 @@ const referenceColumns = new Set(['status', 'tracker', 'assigned_to', 'project',
 function selectIssueColumns(raw: JsonObject, fields: string[]): JsonObject {
   const result: JsonObject = { id: raw.id ?? null };
   for (const name of fields) {
+    if (name === 'id') continue;
     if (referenceColumns.has(name)) result[name] = flattenRef(raw[name]);
     else if (name === 'subject') result.subject = wrapUntrusted(raw.subject);
     else if (name === 'parent_id') result.parent_id = object(raw.parent).id ?? null;
@@ -35,28 +36,30 @@ function selectIssueColumns(raw: JsonObject, fields: string[]): JsonObject {
 export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeoutMs?: number): void {
   const snapshots = journalSnapshots(sites);
   tools.register(contracts.list_issues, async ({
-    site, limit, ids_only, subjects_only, fields, subject_keyword: subject, custom_field_filters: filters, ...queryFields
+    site, limit, count_only, ids_only, subjects_only, fields, subject_keyword: subject, custom_field_filters: filters, ...queryFields
   }, signal) => {
+    if (count_only && (ids_only || subjects_only || fields)) throw new ToolError('count_only 不可併用 ids_only、subjects_only 或 fields');
     if (ids_only && subjects_only) throw new ToolError('ids_only 與 subjects_only 請擇一使用');
     if (fields && (ids_only || subjects_only)) throw new ToolError('fields、ids_only 與 subjects_only 請擇一使用');
     let formatRow = subjects_only ? formatIssueSubjectRow : formatIssueRow;
     if (fields) formatRow = issue => selectIssueColumns(issue, fields);
     const targets = sites.resolve(site);
-    const requested = clampLimit(limit);
+    const requested = count_only ? 1 : clampLimit(limit);
     const effective = targets.size <= 1 ? requested : Math.min(requested, Math.ceil(MAX_TOTAL_ROWS / targets.size));
-    const query = {
-      ...Object.fromEntries(Object.entries(queryFields).filter(([, value]) => value !== null)),
-      limit: effective,
-      ...(subject && { subject: '~' + subject }),
-      ...Object.fromEntries(Object.entries(filters ?? {}).map(([key, value]) => ['cf_' + key, value])),
-    };
+    const query = Object.fromEntries(Object.entries(queryFields).filter(([, value]) => value !== null));
+    query.limit = effective;
+    if (count_only) query.offset = 0;
+    if (subject) query.subject = '~' + subject;
+    if (filters) for (const [key, value] of Object.entries(filters)) query['cf_' + key] = value;
     const result = await fanOut(targets, async (target, signal) => {
       const raw = await requestObject(target, 'GET', '/issues.json', { signal, query });
+      if (count_only) return { total_count: raw.total_count ?? null };
       const rows = mapRecords(raw.issues, ids_only ? ({ id }) => ({ id: id ?? null }) : formatRow);
       return paginated(raw, 'issues', rows);
     }, { signal, timeoutMs });
     return {
       sites: result.payload,
+      ...(count_only && { count_only: true }),
       ...(ids_only && { ids_only: true }),
       ...(subjects_only && { subjects_only: true }),
       ...(effective < requested && {
@@ -67,7 +70,7 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     };
   });
 
-  tools.register(contracts.get_issue, async ({ issue_id, site, include, description_section, description_only, fields, journals_snapshot: token, ...options }, signal) => {
+  tools.register(contracts.get_issue, async ({ issue_id, site, include, description_section, description_only, fields, custom_field_ids, journals_snapshot: token, ...options }, signal) => {
     const section = description_section?.trim();
     if (description_section != null) {
       if (description_only) throw new ToolError('description_only 與 description_section 請擇一使用');
@@ -75,6 +78,10 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     }
     const hasDetailOptions = include?.length || options.summary || options.journals_only || options.journal_fields || options.compact_journal_values ||
       token !== null || options.journals_offset !== 0 || options.journals_limit !== defaultJournalLimit;
+    if (custom_field_ids != null && (!custom_field_ids.length || hasDetailOptions || fields || description_only || description_section != null)) {
+      throw new ToolError('custom_field_ids 至少選一個 id，不可併用其他欄位、摘要、概述或歷程模式');
+    }
+    const fieldIds = custom_field_ids == null ? null : new Set(custom_field_ids.map(String));
     if (fields && (hasDetailOptions || description_only || description_section != null)) {
       throw new ToolError('fields 不可併用摘要、概述模式、關聯或歷程分頁');
     }
@@ -85,35 +92,40 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     if (invalid.length) {
       throw new ToolError(`不支援的 include 值：${invalid.join(', ')}；可用值為 ${ALLOWED_INCLUDES.join(', ')}`);
     }
-    if (options.journals_only && !include?.includes('journals')) {
+    const hasJournals = include?.includes('journals') ?? false;
+    if (options.journals_only && !hasJournals) {
       throw new ToolError('journals_only 需要 include 包含 journals');
     }
-    if (options.journal_fields && !include?.includes('journals')) {
+    if (options.journal_fields && !hasJournals) {
       throw new ToolError('journal_fields 需要 include 包含 journals');
     }
-    if (options.compact_journal_values && !include?.includes('journals')) {
+    if (options.compact_journal_values && !hasJournals) {
       throw new ToolError('compact_journal_values 需要 include 包含 journals');
     }
     const query = include?.length ? { include: include.join(',') } : {};
     const targets = sites.resolve(site);
     if (token !== null && targets.size !== 1) throw new ToolError('跨站結果各有自己的歷程快照，續讀時請指定該快照的 site');
-    const includes = [...new Set(include)].sort().join(',');
+    const includes = (token !== null || hasJournals) && include && include.length > 1
+      ? [...new Set(include)].sort().join(',') : include?.[0] ?? '';
     const result = await fanOut(targets, async (target, signal) => {
       const load = async () => {
         const raw = await requestObject(target, 'GET', `/issues/${issue_id}.json`, { signal, query });
         if (!isObject(raw.issue)) throw new Error('Invalid issue response');
         return raw.issue;
       };
+      if (fieldIds) return selectedCustomFields(await load(), fieldIds);
       if (fields) {
         const issue = await load();
-        return { ...selectIssueColumns(issue, fields), updated_on: issue.updated_on ?? null };
+        const selected = selectIssueColumns(issue, fields);
+        if (!Object.hasOwn(selected, 'updated_on')) selected.updated_on = issue.updated_on ?? null;
+        return selected;
       }
       if (section) return formatIssueSection(await load(), section);
       if (description_only) {
         const issue = await load();
         return { id: issue.id ?? null, updated_on: issue.updated_on ?? null, description_only: true, description: wrapUntrusted(issue.description) };
       }
-      if (token === null && !include?.includes('journals')) return formatIssueDetail(await load(), options);
+      if (token === null && !hasJournals) return formatIssueDetail(await load(), options);
       return snapshots.page({ site: target, issueId: issue_id, includes }, token, signal, load,
         (issue, journals) => formatIssueDetail(issue, options, journals));
     }, { signal, timeoutMs, noneOnNotFound: true });

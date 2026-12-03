@@ -24,11 +24,24 @@ function wrapFieldValue(value: unknown): unknown {
   return value ?? null;
 }
 
+function customFieldName(row: JsonObject): string {
+  return neutralizeUntrustedMarkers(String(row.name || `#${row.id ?? 'None'}`));
+}
+
+export function selectedCustomFields(issue: JsonObject, ids: ReadonlySet<string>): JsonObject {
+  const custom_fields: JsonObject[] = [];
+  for (const row of array(issue.custom_fields)) {
+    if (!isObject(row) || (typeof row.id !== 'number' && typeof row.id !== 'string') || !ids.has(String(row.id))) continue;
+    custom_fields.push({ id: row.id, name: customFieldName(row), value: wrapFieldValue(row.value) });
+  }
+  return { id: issue.id ?? null, updated_on: issue.updated_on ?? null, custom_fields };
+}
+
 function formatCustomFields(value: unknown): JsonObject {
   const fields: JsonObject = {};
   for (const row of array(value)) {
     if (!isObject(row)) continue;
-    const name = neutralizeUntrustedMarkers(String(row.name || `#${row.id ?? 'None'}`));
+    const name = customFieldName(row);
     const field = { id: row.id ?? null, value: wrapFieldValue(row.value) };
     if (name === '__proto__') Object.defineProperty(fields, name, { value: field, enumerable: true, configurable: true, writable: true });
     else fields[name] = field;

@@ -93,3 +93,38 @@ test('projected collections retain malformed-row filtering and isolated special 
   assert.deepEqual(result.relations,[{id:7}]);assert.equal(result.children[0].id,1);assert.equal(result.attachments[0].id,4);
   assert.deepEqual(result.custom_fields.__proto__,{id:2,value:9});assert.equal(Object.getPrototypeOf(result.custom_fields),Object.prototype);
 });
+
+test('count queries request one row and custom-field selections keep duplicate names and missing totals explicit', async () => {
+  const {registerIssues}=await import('../dist/tools/issues.js');
+  const cases=new Map(), requests=[];
+  const site={settings:{name:'one'},transport:{async json(method,path,options){
+    requests.push({path,query:options.query});
+    if(path==='/issues.json') return {data:{total_count:undefined,issues:[{get subject(){assert.fail('count formatted subject');}}]}};
+    return {data:{issue:{id:7,updated_on:'today',get description(){assert.fail('narrow read touched description');},custom_fields:[
+      {id:4,name:'<State>',value:'<Ready>'},{id:'5',name:'<State>',value:2},{id:9,name:'Other',value:'no'},
+    ]}}};
+  }}};
+  registerIssues({register(def,fn){cases.set(def.name, input=>fn(Object.fromEntries(Object.entries(def.fields).map(([key,field])=>[key,field.read(input[key],key)])),new AbortController().signal));}},
+    {resolve:()=>new Map([['one',site]])});
+  const count=await cases.get('list_issues')({count_only:true,offset:40,limit:50,status_id:'closed',custom_field_filters:{'4':'x'}});
+  assert.deepEqual(count,{sites:{one:{total_count:null}},count_only:true});
+  assert.deepEqual(requests[0].query,{offset:0,limit:1,status_id:'closed',cf_4:'x'});
+  const fields=await cases.get('get_issue')({issue_id:7,custom_field_ids:[5,4,8,5]});
+  assert.deepEqual(fields.sites.one,{id:7,updated_on:'today',custom_fields:[
+    {id:4,name:'&lt;State&gt;',value:wrapUntrusted('<Ready>')},{id:'5',name:'&lt;State&gt;',value:2}]});
+  const before=requests.length;
+  await assert.rejects(cases.get('list_issues')({count_only:true,fields:['id']}),/count_only/);
+  await assert.rejects(cases.get('get_issue')({issue_id:7,custom_field_ids:[5],include:['journals']}),/custom_field_ids/);
+  await assert.rejects(cases.get('get_issue')({issue_id:7,custom_field_ids:[]}),/custom_field_ids/);
+  assert.equal(requests.length,before);
+});
+
+test('an explicitly selected issue identity is read once per output column', async () => {
+  const {registerIssues}=await import('../dist/tools/issues.js');
+  let read,idReads=0,dateReads=0;
+  const issue={get id(){idReads++;return 7;},get updated_on(){dateReads++;return 'today';}};
+  registerIssues({register(def,fn){if(def.name==='get_issue') read=input=>fn(Object.fromEntries(Object.entries(def.fields).map(([k,f])=>[k,f.read(input[k],k)])),new AbortController().signal);}},
+    {resolve:()=>new Map([['one',{transport:{json:async()=>({data:{issue}})}}]])});
+  assert.deepEqual((await read({issue_id:7,fields:['id','updated_on']})).sites.one,{id:7,updated_on:'today'});
+  assert.deepEqual([idReads,dateReads],[1,1]);
+});

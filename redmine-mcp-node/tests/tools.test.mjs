@@ -95,6 +95,9 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.equal(attachmentFields.offset.default, 0);
   for (const name of ['fields', 'limit', 'offset']) delete attachmentFields[name];
   const listFields = current.find(({ name }) => name === 'list_issues').inputSchema.properties;
+  assert.equal(listFields.count_only.type,'boolean');
+  assert.equal(listFields.count_only.default,false);
+  delete listFields.count_only;
   selectedSchema(listFields, listSelectable);
   assert.equal(listFields.ids_only.type, 'boolean');
   assert.equal(listFields.ids_only.default, false);
@@ -110,6 +113,9 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.equal(custom.field_id.default, null);
   delete custom.field_id;
   const schema = current.find(({ name }) => name === 'get_issue').inputSchema;
+  assert.deepEqual(schema.properties.custom_field_ids.anyOf,[{items:{type:'integer',minimum:1},type:'array',minItems:1},{type:'null'}]);
+  assert.equal(schema.properties.custom_field_ids.default,null);
+  delete schema.properties.custom_field_ids;
   selectedSchema(schema.properties, detailSelectable);
   assert.equal(schema.properties.description_only?.type, 'boolean');
   assert.equal(schema.properties.description_only.default, false);
@@ -1289,4 +1295,19 @@ test('an SDK client can request just journal note text with the advertised proje
   const client=await connect(t,['one'],()=>ok({issue:{id:7,journals:[{id:3,notes:'<hello>',details:[{name:'wide'}]}]}}));
   const page=await call(client,'get_issue',{issue_id:7,include:['journals'],journals_only:true,journal_fields:'["notes"]'});
   assert.deepEqual(page.sites.one.journals,[{id:3,notes:wrapped('&lt;hello&gt;')}]);
+});
+
+test('narrow issue queries retain per-site counts, access failures and missing issues over MCP', async t => {
+  const client=await connect(t,['ok','denied','missing'],(site,method,path)=>{
+    if(site==='denied') throw new TransportError('auth','denied',403);
+    if(path==='/issues.json') return ok({total_count:site==='ok'?123:0,issues:[]});
+    if(site==='missing') throw new TransportError('not_found','absent',404);
+    return ok({issue:{id:7,updated_on:'D',custom_fields:[{id:2,name:'<tag>',value:'<value>'}]}});
+  });
+  const totals=await call(client,'list_issues',{count_only:true});
+  assert.deepEqual(totals.sites.ok,{total_count:123});assert.deepEqual(totals.sites.missing,{total_count:0});
+  assert.match(totals.sites.denied.error,/403/);
+  const row=await call(client,'get_issue',{issue_id:7,custom_field_ids:'[2]'});
+  assert.deepEqual(row.found_in,['ok']);assert.equal(row.sites.missing,null);assert.match(row.sites.denied.error,/403/);
+  assert.deepEqual(row.sites.ok.custom_fields,[{id:2,name:'&lt;tag&gt;',value:wrapped('&lt;value&gt;')}]);
 });
