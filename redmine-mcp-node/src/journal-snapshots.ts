@@ -21,7 +21,6 @@ interface Entry extends Read {
   issue: JsonObject & { journals: JsonObject[] };
   size: number;
   expires: number;
-  timer: NodeJS.Timeout;
 }
 
 type Cursor = { value: unknown[]; index: number } | { value: JsonObject; keys: string[]; index: number };
@@ -29,8 +28,11 @@ type Cursor = { value: unknown[]; index: number } | { value: JsonObject; keys: s
 // Charge each container, child, own key and UTF-16 character once. Hold a cursor
 // per level so a wide array never needs a second stack containing all its values.
 async function retainedSize(issue: JsonObject, signal: AbortSignal, stillNeeded: () => boolean): Promise<number | undefined> {
-  const stack: Cursor[] = [{ value: issue, keys: Object.keys(issue), index: 0 }];
-  let size = 32, steps = 0;
+  const keys = Object.keys(issue);
+  // Each array slot costs 32 bytes; an object adds another 32 bytes per own key.
+  // Reserve these fixed costs before inspecting children, including malformed rows.
+  const stack: Cursor[] = [{ value: issue, keys, index: 0 }];
+  let size = 32 + keys.length * 64, steps = 0;
   while (stack.length && size <= MAX_BYTES) {
     if (++steps % 2048 === 0) {
       await setImmediate();
@@ -42,31 +44,54 @@ async function retainedSize(issue: JsonObject, signal: AbortSignal, stillNeeded:
     if ('keys' in cursor) {
       if (cursor.index === cursor.keys.length) { stack.pop(); continue; }
       const key = cursor.keys[cursor.index++];
-      size += 32 + key.length * 2;
+      size += key.length * 2;
       if (size > MAX_BYTES) break;
       value = cursor.value[key];
     } else {
       if (cursor.index === cursor.value.length) { stack.pop(); continue; }
       value = cursor.value[cursor.index++];
     }
-    size += 32;
-    if (size > MAX_BYTES) break;
     if (typeof value === 'string') size += value.length * 2;
-    else if (Array.isArray(value)) stack.push({ value, index: 0 });
-    else if (isObject(value)) stack.push({ value, keys: Object.keys(value), index: 0 });
+    else if (Array.isArray(value)) {
+      size += value.length * 32;
+      if (value.length && size <= MAX_BYTES) stack.push({ value, index: 0 });
+    } else if (isObject(value)) {
+      const keys = Object.keys(value);
+      size += keys.length * 64;
+      if (keys.length && size <= MAX_BYTES) stack.push({ value, keys, index: 0 });
+    }
   }
   return size;
 }
 
 class JournalSnapshots {
   private readonly entries = new Map<string, Entry>();
-  private readonly pending = new Set<Read>();
+  private readonly pending = new WeakMap<Site, Set<Read>>();
+  private timer?: NodeJS.Timeout;
   private bytes = 0;
 
   private remove(token: string, entry: Entry): void {
-    clearTimeout(entry.timer);
     this.entries.delete(token);
     this.bytes -= entry.size;
+    if (!this.entries.size && this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+  }
+
+  private scheduleExpiry(): void {
+    if (this.timer || !this.entries.size) return;
+    // All entries have the same TTL, so insertion order is also expiry order.
+    const first = this.entries.values().next().value!;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      const now = performance.now();
+      for (const [token, entry] of this.entries) {
+        if (entry.expires > now) break;
+        this.remove(token, entry);
+      }
+      this.scheduleExpiry();
+    }, Math.max(1, Math.ceil(first.expires - performance.now()))).unref();
   }
 
   invalidate(site: Site, issueId?: number, subjectChanged = false): void {
@@ -79,7 +104,11 @@ class JournalSnapshots {
         child => isObject(child) && child.id === issueId,
       ));
     };
-    for (const read of this.pending) if (affected(read)) this.pending.delete(read);
+    const pending = this.pending.get(site);
+    if (pending) {
+      if (issueId === undefined) pending.clear();
+      else for (const read of pending) if (affected(read)) pending.delete(read);
+    }
     for (const [token, entry] of this.entries) if (affected(entry)) this.remove(token, entry);
   }
 
@@ -98,27 +127,29 @@ class JournalSnapshots {
       return detail;
     }
     const read: Read = { query };
-    this.pending.add(read);
-    const release = () => { this.pending.delete(read); };
+    let pending = this.pending.get(query.site);
+    if (!pending) { pending = new Set(); this.pending.set(query.site, pending); }
+    pending.add(read);
+    const release = () => { pending.delete(read); };
     signal.addEventListener('abort', release, { once: true });
     try {
       const raw = await load();
       read.issue = raw;
       const journals = records(raw.journals);
       const detail = format(raw, journals);
-      if (!('journals_next_offset' in detail) || !this.pending.has(read)) return detail;
+      if (!('journals_next_offset' in detail) || !pending.has(read)) return detail;
       // Keep the original byte budget even when malformed entries are dropped from the cached list.
-      const size = await retainedSize(raw, signal, () => this.pending.has(read));
-      if (size === undefined || size > MAX_BYTES || !this.pending.has(read)) return detail;
+      const size = await retainedSize(raw, signal, () => pending.has(read));
+      if (size === undefined || size > MAX_BYTES || !pending.has(read)) return detail;
       while (this.entries.size >= MAX_ENTRIES || this.bytes + size > MAX_BYTES) {
         const [oldToken, oldest] = this.entries.entries().next().value!;
         this.remove(oldToken, oldest);
       }
       const nextToken = randomBytes(18).toString('base64url');
-      const timer = setTimeout(() => this.remove(nextToken, entry), TTL_MS).unref();
-      const entry: Entry = { query, issue: { ...raw, journals }, size, timer, expires: performance.now() + TTL_MS };
+      const entry: Entry = { query, issue: { ...raw, journals }, size, expires: performance.now() + TTL_MS };
       this.entries.set(nextToken, entry);
       this.bytes += size;
+      this.scheduleExpiry();
       detail.journals_snapshot = nextToken;
       return detail;
     } finally {
