@@ -4,7 +4,7 @@ import { formatIssueSection } from '../issue-section.js';
 import { attachUploads, issuePayload, uncheckedFields, verifyPayload, warningFor } from '../issue-writes.js';
 import { journalSnapshots } from '../journal-snapshots.js';
 import { clampLimit, fanOut, redactSiteSecret, requestJson, requestObject, type SiteRegistry } from '../sites.js';
-import { contracts, defaultJournalLimit, featureDataLocation } from '../tool-contracts.js';
+import { contracts, defaultJournalLimit, featureDataLocation, listColumns } from '../tool-contracts.js';
 import { ToolError, type ToolRegistry } from '../tool-registry.js';
 import { TransportError } from '../transport.js';
 
@@ -21,26 +21,30 @@ const referenceColumns = new Set(['status', 'tracker', 'assigned_to', 'project',
 
 // Project only requested scalar columns. Keep the same escaping and reference labels
 // as the full issue formatters without reading an unrelated description or collection.
+function issueColumn(raw: JsonObject, name: string): unknown {
+  if (referenceColumns.has(name)) return flattenRef(raw[name]);
+  if (name === 'subject') return wrapUntrusted(raw.subject);
+  if (name === 'parent_id') return object(raw.parent).id ?? null;
+  return raw[name] ?? null;
+}
+
 function selectIssueColumns(raw: JsonObject, fields: string[]): JsonObject {
   const result: JsonObject = { id: raw.id ?? null };
-  for (const name of fields) {
-    if (name === 'id') continue;
-    if (referenceColumns.has(name)) result[name] = flattenRef(raw[name]);
-    else if (name === 'subject') result.subject = wrapUntrusted(raw.subject);
-    else if (name === 'parent_id') result.parent_id = object(raw.parent).id ?? null;
-    else result[name] = raw[name] ?? null;
-  }
+  for (const name of fields) if (name !== 'id') result[name] = issueColumn(raw, name);
   return result;
 }
 
 export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeoutMs?: number): void {
   const snapshots = journalSnapshots(sites);
   tools.register(contracts.list_issues, async ({
-    site, limit, count_only, ids_only, subjects_only, fields, subject_keyword: subject, custom_field_filters: filters, ...queryFields
+    site, limit, output, count_only, ids_only, subjects_only, fields, subject_keyword: subject, custom_field_filters: filters, ...queryFields
   }, signal) => {
+    if (count_only && output === 'table') throw new ToolError('count_only 不可併用 table');
     if (count_only && (ids_only || subjects_only || fields)) throw new ToolError('count_only 不可併用 ids_only、subjects_only 或 fields');
     if (ids_only && subjects_only) throw new ToolError('ids_only 與 subjects_only 請擇一使用');
     if (fields && (ids_only || subjects_only)) throw new ToolError('fields、ids_only 與 subjects_only 請擇一使用');
+    const columns = output !== 'table' ? undefined : fields ? ['id', ...fields.filter(key => key !== 'id')] :
+      ids_only ? ['id'] : subjects_only ? ['id', 'subject'] : listColumns;
     let formatRow = subjects_only ? formatIssueSubjectRow : formatIssueRow;
     if (fields) formatRow = issue => selectIssueColumns(issue, fields);
     const targets = sites.resolve(site);
@@ -54,11 +58,13 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     const result = await fanOut(targets, async (target, signal) => {
       const raw = await requestObject(target, 'GET', '/issues.json', { signal, query });
       if (count_only) return { total_count: raw.total_count ?? null };
-      const rows = mapRecords(raw.issues, ids_only ? ({ id }) => ({ id: id ?? null }) : formatRow);
+      const rows = columns ? mapRecords(raw.issues, row => columns.map(key => issueColumn(row, key))) :
+        mapRecords(raw.issues, ids_only ? ({ id }) => ({ id: id ?? null }) : formatRow);
       return paginated(raw, 'issues', rows);
     }, { signal, timeoutMs });
     return {
       sites: result.payload,
+      ...(columns && { columns: [...columns] }),
       ...(count_only && { count_only: true }),
       ...(ids_only && { ids_only: true }),
       ...(subjects_only && { subjects_only: true }),

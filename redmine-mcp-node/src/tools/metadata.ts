@@ -183,22 +183,24 @@ export function registerMetadata(tools: ToolRegistry, sites: SiteRegistry, timeo
   }
   async function across(
     name: string | null, signal: AbortSignal, fetch: (site: Site, signal: AbortSignal) => Promise<JsonObject>,
+    columns?: string[],
   ): Promise<JsonObject> {
     const { payload } = await fanOut(sites.resolve(name), fetch, { signal, timeoutMs });
-    return { sites: payload };
+    return { sites: payload, ...(columns && { columns }) };
   }
 
-  tools.register(contracts.list_projects, ({ site, offset, limit, name }, signal) =>
+  tools.register(contracts.list_projects, ({ site, offset, limit, name, output }, signal) =>
     across(site, signal, async (target, signal) => {
       const raw = await requestObject(target, 'GET', '/projects.json', { signal, query: { offset, limit: clampLimit(limit) } });
-      const rows: JsonObject[] = [];
+      const rows: (JsonObject | unknown[])[] = [];
       for (const project of array(raw.projects)) {
         if (isObject(project) && (name == null || project.name === name)) {
-          rows.push({ id: project.id ?? null, name: nameText(project.name), identifier: project.identifier ?? null });
+          const id = project.id ?? null, label = nameText(project.name), identifier = project.identifier ?? null;
+          rows.push(output === 'table' ? [id, label, identifier] : { id, name: label, identifier });
         }
       }
       return paginated(raw, 'projects', rows);
-    }),
+    }, output === 'table' ? ['id', 'name', 'identifier'] : undefined),
   );
 
   const named = [
@@ -207,12 +209,14 @@ export function registerMetadata(tools: ToolRegistry, sites: SiteRegistry, timeo
     { contract: contracts.list_priorities, path: '/enumerations/issue_priorities.json', key: 'issue_priorities', outputKey: 'priorities' },
   ];
   for (const { contract, path, key, outputKey } of named) {
-    tools.register(contract, ({ site, name }, signal) =>
+    tools.register(contract, ({ site, name, output }, signal) =>
       across(site, signal, async (target, signal) => {
         const data = await cached(target, path, signal, raw => catalog(raw[key],
           item => ({ definition: { id: item.id ?? null, name: nameText(item.name) } })));
-        return { [outputKey]: matchingNames(data, name).map(catalogIdentity) };
-      }),
+        const matches = matchingNames(data, name);
+        return { [outputKey]: output === 'table'
+          ? matches.map(({ definition }) => [copyId(definition.id), definition.name]) : matches.map(catalogIdentity) };
+      }, output === 'table' ? ['id', 'name'] : undefined),
     );
   }
   tools.register(contracts.list_custom_fields, ({ site, name, field_id, include_values, fields, limit, offset = 0 }, signal) => {

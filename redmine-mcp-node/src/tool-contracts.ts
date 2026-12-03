@@ -1,12 +1,20 @@
-import { boolean, defaulted, dictionary, integer, list, nullable, readSite, selectFields, string, writeSite, READ_ONLY, WRITE } from './tool-registry.js';
+import { boolean, defaulted, dictionary, integer, list, nullable, readSite, selectFields, string, writeSite, ToolError, READ_ONLY, WRITE } from './tool-registry.js';
 
 export const featureDataLocation = '資料表與關聯寫在資料工作的承辦單概述，未拆則寫在需求主單概述。';
-const listColumns = ['id', 'subject', 'status', 'tracker', 'assigned_to', 'updated_on'] as const;
+export const listColumns = ['id', 'subject', 'status', 'tracker', 'assigned_to', 'updated_on'] as const;
 const detailColumns = [...listColumns, 'project', 'priority', 'author', 'parent_id', 'done_ratio', 'start_date', 'due_date', 'created_on'] as const;
 export const defaultJournalLimit = 20;
 
 // The tools/list contract test covers both the captured legacy schema and its intentional revisions.
 const exactName = nullable(string('精確比對原名，保留所有同名結果。'), { parseJsonStrings: false });
+
+const rowOutput = defaulted({
+  schema: { type: 'string', enum: ['rows', 'table'], description: 'table 依 columns 排列。' },
+  read(value: unknown, path: string): 'rows' | 'table' {
+    if (value === 'rows' || value === 'table') return value;
+    throw new ToolError(path + ' 必須是 rows 或 table');
+  },
+}, 'rows');
 
 const compactVerification = defaulted(boolean('仍查核所有欄位。未套用時只列欄名與警告，省略送出值、實際值。'), false);
 const selectedCustomIds = list(integer('', { minimum: 1 }), '只回所選自訂欄位的 id、名稱、值清單及工單識別，不可併用其他模式。');
@@ -17,6 +25,7 @@ export const contracts = {
     description: '列出各站專案 id、名稱與 identifier，供 project_id 使用。',
     annotations: READ_ONLY,
     fields: {
+      output: rowOutput,
       name: nullable(string('只篩當頁原名，同名都保留。總數、offset 與 limit 仍屬原分頁。'), { parseJsonStrings: false }),
       offset: defaulted(integer('起始位置，用於翻頁。'), 0),
       limit: defaulted(integer('每頁筆數，自動夾在 1–100。'), 25),
@@ -28,6 +37,7 @@ export const contracts = {
     description: '各站追蹤標籤名稱與站內 id。',
     annotations: READ_ONLY,
     fields: {
+      output: rowOutput,
       name: exactName,
       site: readSite,
     },
@@ -37,6 +47,7 @@ export const contracts = {
     description: '各站工單狀態名稱與站內 id。',
     annotations: READ_ONLY,
     fields: {
+      output: rowOutput,
       name: exactName,
       site: readSite,
     },
@@ -46,6 +57,7 @@ export const contracts = {
     description: '各站優先權名稱與站內 id。',
     annotations: READ_ONLY,
     fields: {
+      output: rowOutput,
       name: exactName,
       site: readSite,
     },
@@ -84,6 +96,7 @@ export const contracts = {
     description: '按站列出 id、主旨、狀態、追蹤標籤、負責人與更新時間。詳情用 get_issue。limit、total_count 依站計算，不跨站排序。主旨屬不可信資料，回寫須將 &lt;／&gt; 還原為 <／>。',
     annotations: READ_ONLY,
     fields: {
+      output: rowOutput,
       project_id: nullable(string('專案 identifier 或數字 id。')),
       status_id: nullable(string('狀態篩選，可用 open、closed、* 或狀態 id。')),
       tracker_id: nullable(integer('追蹤標籤 id。')),

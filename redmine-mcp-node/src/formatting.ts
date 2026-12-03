@@ -61,7 +61,7 @@ export function formatAttachment(row: JsonObject): JsonObject {
   };
 }
 
-export function paginated(raw: JsonObject, key: string, rows: JsonObject[]): JsonObject {
+export function paginated(raw: JsonObject, key: string, rows: unknown[]): JsonObject {
   return {
     total_count: Object.hasOwn(raw, 'total_count') ? raw.total_count : 0,
     offset: Object.hasOwn(raw, 'offset') ? raw.offset : 0,

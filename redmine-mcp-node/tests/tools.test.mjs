@@ -78,6 +78,13 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.deepEqual(tools.map((tool) => tool.name), expected.map((tool) => tool.name));
   // Check the additional optional inputs separately from the captured fixture.
   const current = withoutSchemaTitles(tools);
+  for (const name of ['list_issues','list_projects','list_trackers','list_issue_statuses','list_priorities']) {
+    const props = current.find(tool => tool.name === name).inputSchema.properties;
+    assert.deepEqual(props.output.enum, ['rows','table']);
+    assert.equal(props.output.type, 'string');
+    assert.equal(props.output.default, 'rows');
+    delete props.output;
+  }
   for (const key of ['list_projects','list_trackers','list_issue_statuses','list_priorities','list_custom_fields']) {
     const props = current.find(tool => tool.name === key).inputSchema.properties;
     assert.deepEqual(props.name?.anyOf,[{type:'string'},{type:'null'}]); assert.equal(props.name.default,null);
@@ -1366,4 +1373,30 @@ test('custom field discovery exposes per-site projected pages, independent permi
   for (const [args,expected] of [[{fields:[]},/fields/],[{fields:['unknown']},/fields/],[{offset:-1},/offset/],[{limit:0},/limit/],
     [{include_values:false,fields:['possible_values']},/include_values/]]) await error(client,'list_custom_fields',args,expected);
   assert.equal(gets,1);
+});
+
+test('five table reads reconstruct the default rows and preserve pagination, redaction and site errors', async t => {
+  const records = [{ id: 2, name: '<dup>', subject: '<外部>', tracker: {name:'T'} }, null, { name: '<dup>' }];
+  const client = await connect(t, ['one','denied'], (site, method, path, {query}) => {
+    if (site === 'denied') throw new TransportError('auth', 'denied', 403);
+    assert.equal(method, 'GET'); assert.ok(!Object.hasOwn(query ?? {}, 'output'));
+    return ok({issues: records, projects: records, trackers: records, issue_statuses: records,
+      issue_priorities: records, limit: 20, offset: 3, total_count: 9});
+  });
+  for (const [name, key, args] of [
+    ['list_issues','issues',{}], ['list_issues','issues',{fields:['subject','id','status']}],
+    ['list_issues','issues',{ids_only:true}], ['list_issues','issues',{subjects_only:true}],
+    ['list_projects','projects',{name:'<dup>'}], ['list_trackers','trackers',{name:'<dup>'}],
+    ['list_issue_statuses','issue_statuses',{}], ['list_priorities','priorities',{}],
+  ]) {
+    const full = await call(client, name, args);
+    const table = await call(client, name, {...args, output:'table'});
+    const {columns, sites, ...extra} = table;
+    assert.deepEqual(columns, Object.keys(full.sites.one[key][0]));
+    assert.deepEqual({...extra, sites:{...sites, one:{...sites.one,
+      [key]:sites.one[key].map(row => Object.fromEntries(columns.map((col,i) => [col,row[i]])))}}}, full);
+    assert.equal(sites.one[key].length, 2);
+  }
+  await error(client, 'list_issues', {output:'table',count_only:true}, /count_only/);
+  await error(client, 'list_priorities', {output:'invalid'}, /rows.*table/);
 });
