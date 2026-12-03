@@ -416,3 +416,29 @@ test('sibling paths resolve their shared route ancestor once', t => {
   const result=runWithHook('map_features',hook,['--repo',repo,'--files',...files]);
   assert.deepEqual(result.routes[0].files,files);
 });
+
+test('small route queries format their selected directories and preserve the full index on demand', t => {
+  const repo = workspace(t);
+  const rows = [];
+  for (const dir of ['wanted', 'unused']) {
+    rows.push("import { " + dir + "Component } from './" + dir + "/page';");
+    for (const name of ['z', 'a']) rows.push("const r={path:'" + dir + "-" + name + "',component:" + dir + "Component};");
+  }
+  write(repo, 'app/routes.ts', rows.join('\n'));
+  write(repo, 'app/lazy/routes.ts', "/* lazy-only fixture */ const r={path:'parent',loadChildren:()=>import('../wanted/lazy')};");
+  const hook = `
+    const sort=Array.prototype.sort, match=String.prototype.matchAll;
+    Array.prototype.sort=function(...args){
+      if(this[0]==='/unused-z') throw Error('sorted routes for an unrequested group');
+      return sort.apply(this,args);
+    };
+    String.prototype.matchAll=function(regex){
+      if(this.includes('lazy-only fixture') && regex.source.startsWith('import')) throw Error('scanned named imports in a lazy-only file');
+      return match.call(this,regex);
+    };`;
+  const result=runWithHook('map_features',hook,['--repo',repo,'--files','app/wanted/page.ts','--summary']);
+  assert.deepEqual(result.routes[0].routes,['/parent/wanted-a','/parent/wanted-z']);
+  const all=run('map_features',['--repo',repo,'--list-all']);
+  assert.deepEqual(all.index['app/unused'],['/unused-a','/unused-z']);
+  assert.equal(all.route_count,4);
+});

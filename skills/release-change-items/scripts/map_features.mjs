@@ -43,41 +43,55 @@ function buildIndex(repo) {
       if (!resolved.has(spec)) resolved.set(spec, normalize(relative(repo, join(base, dirname(spec)))));
       return resolved.get(spec);
     }
-    const components = new Map();
-    for (const [, names, spec] of text.matchAll(/import\s*\{([^}]+)\}\s*from\s*['"](\.[^'"]+)['"]/g)) {
-      for (const name of names.split(',').map(s => s.trim())) {
-        if (name.endsWith('Component')) components.set(name, spec);
+    if (text.includes('component')) {
+      const components = new Map();
+      for (const [, names, spec] of text.matchAll(/import\s*\{([^}]+)\}\s*from\s*['"](\.[^'"]+)['"]/g)) {
+        if (!names.includes(',')) {
+          const name = names.trim();
+          if (name.endsWith('Component')) components.set(name, spec);
+        } else {
+          for (const raw of names.split(',')) {
+            const name = raw.trim();
+            if (name.endsWith('Component')) components.set(name, spec);
+          }
+        }
+      }
+      for (const [, route, component] of text.matchAll(/path\s*:\s*['"]([^'"]*)['"]\s*,\s*component\s*:\s*([\p{L}\p{N}_]+)/gu)) {
+        const spec = components.get(component);
+        if (!spec) continue;
+        const dir = directoryOf(spec);
+        if (!dir) continue;
+        if (!byDir.has(dir)) byDir.set(dir, new Set());
+        byDir.get(dir).add(route || '(預設頁)');
       }
     }
-    for (const [, route, component] of text.matchAll(/path\s*:\s*['"]([^'"]*)['"]\s*,\s*component\s*:\s*([\p{L}\p{N}_]+)/gu)) {
-      const spec = components.get(component);
-      if (!spec) continue;
-      const dir = directoryOf(spec);
-      if (!dir) continue;
-      if (!byDir.has(dir)) byDir.set(dir, new Set());
-      byDir.get(dir).add(route || '(預設頁)');
-    }
-    for (const [, prefix, spec] of text.matchAll(/path\s*:\s*['"]([^'"]*)['"][^}]*?import\(\s*['"]([^'"]+)['"]/g)) {
-      prefixes.set(directoryOf(spec), prefix);
+    if (text.includes('import(')) {
+      for (const [, prefix, spec] of text.matchAll(/path\s*:\s*['"]([^'"]*)['"][^}]*?import\(\s*['"]([^'"]+)['"]/g)) {
+        prefixes.set(directoryOf(spec), prefix);
+      }
     }
   }
-  const index = new Map();
-  for (const [dir, routes] of byDir) {
-    // Only the component directory and its ancestors can own its lazy route.
-    let parent = dir;
-    let prefix = prefixes.get(parent);
-    while (prefix === undefined) {
-      const slash = parent.lastIndexOf('/');
-      if (slash < 0) break;
-      parent = parent.slice(0, slash);
-      prefix = prefixes.get(parent);
+  function routesFor(dir) {
+    let prefix = '';
+    if (prefixes.size) {
+      // All declarations have been read. Cache empty and inherited prefixes alike.
+      const visited = [];
+      let parent = dir;
+      while (!prefixes.has(parent)) {
+        visited.push(parent);
+        const slash = parent.lastIndexOf('/');
+        if (slash < 0) break;
+        parent = parent.slice(0, slash);
+      }
+      prefix = prefixes.get(parent) ?? '';
+      for (const path of visited) prefixes.set(path, prefix);
     }
-    index.set(dir, sortPaths([...routes].map(route => prefix ? ('/' + prefix + '/' + route).replaceAll('//', '/') : '/' + route)));
+    return sortPaths(Array.from(byDir.get(dir), route => prefix ? ('/' + prefix + '/' + route).replaceAll('//', '/') : '/' + route));
   }
-  return index;
+  return { byDir, routesFor };
 }
 
-function mapFiles(index, paths, compact, summary) {
+function mapFiles(index, paths, compact, summary, routesFor) {
   // A file directly in a route directory needs no ancestor index. Build it
   // only for indirect queries and stop once another route has visited a parent.
   let containers;
@@ -115,7 +129,7 @@ function mapFiles(index, paths, compact, summary) {
     if (probe === '.') { missing.add(path); continue; }
     let group = groups.get(probe);
     if (!group) {
-      group = { app: path.slice(0, path.indexOf('/')), dir: probe, routes: index.get(probe) };
+      group = { app: path.slice(0, path.indexOf('/')), dir: probe, routes: routesFor(probe) };
       if (summary) group.file_count = 0;
       else group[filesKey] = [];
       groups.set(probe, group);
@@ -161,9 +175,14 @@ function main() {
   const indent = opts.compact ? 0 : 1;
   if (opts['list-all'] && opts.summary) throw new Error('--summary 與 --list-all 請擇一使用。');
   if (opts['list-all']) {
-    const index = buildIndex(opts.repo);
-    const route_count = [...index.values()].reduce((sum, routes) => sum + routes.length, 0);
-    console.log(JSON.stringify({ route_count, index: Object.fromEntries(index) }, null, indent));
+    const { byDir, routesFor } = buildIndex(opts.repo);
+    const index = Object.create(null);
+    let route_count = 0;
+    for (const dir of byDir.keys()) {
+      index[dir] = routesFor(dir);
+      route_count += index[dir].length;
+    }
+    console.log(JSON.stringify({ route_count, index }, null, indent));
     return;
   }
   if (opts['files-from']) {
@@ -181,8 +200,8 @@ function main() {
     files[i] = normalize(files[i]);
     needsRoutes ||= posix.dirname(files[i]) !== '.';
   }
-  const index = needsRoutes ? buildIndex(opts.repo) : new Map();
-  console.log(JSON.stringify({ repo: opts.repo, ...mapFiles(index, files, opts.compact, opts.summary) }, null, indent));
+  const { byDir, routesFor } = needsRoutes ? buildIndex(opts.repo) : { byDir: new Map() };
+  console.log(JSON.stringify({ repo: opts.repo, ...mapFiles(byDir, files, opts.compact, opts.summary, routesFor) }, null, indent));
 }
 
 try { main(); } catch (error) { console.error(error.message); process.exitCode = 1; }
