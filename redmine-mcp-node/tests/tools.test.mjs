@@ -116,6 +116,14 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.match(listFields.subjects_only.description, /id.*主旨.*ids_only/);
   delete listFields.subjects_only;
   const custom = current.find(({ name }) => name === 'list_custom_fields').inputSchema.properties;
+  assert.deepEqual(custom.fields.anyOf, [{type:'array',items:{type:'string',enum:['id','name','customized_type','field_format','possible_values_total','possible_values']},minItems:1},{type:'null'}]);
+  assert.equal(custom.fields.default, null);
+  assert.deepEqual(custom.limit.anyOf, [{type:'integer',minimum:1},{type:'null'}]);
+  assert.equal(custom.limit.default, null);
+  assert.equal(custom.offset.type, 'integer');
+  assert.equal(custom.offset.minimum, 0);
+  assert.equal(custom.offset.default, 0);
+  for (const key of ['fields','limit','offset']) delete custom[key];
   assert.deepEqual(custom.include_values, { type: 'boolean', description: '設為 false 只列欄位定義與 possible_values_total；需要選項時指定 field_id 重查。', default: true });
   delete custom.include_values;
   assert.deepEqual(custom.field_id?.anyOf, [{ type: 'integer', minimum: 1 }, { type: 'null' }]);
@@ -1340,4 +1348,22 @@ test('compact create and update still verify writes without echoing mismatched c
   }
   assert.deepEqual(update.verified.unchecked,['notes']);
   assert.deepEqual(calls,['POST','PUT','GET']);
+});
+
+test('custom field discovery exposes per-site projected pages, independent permission errors and validation', async t => {
+  let gets = 0;
+  const client = await connect(t,['north','denied'],(site,method,path) => {
+    if (site==='denied') throw new TransportError('auth','forbidden',403);
+    gets++;
+    assert.equal(path,'/custom_fields.json');
+    return ok({custom_fields:[{id:2,name:'<A>'},{id:7,name:'B'}]});
+  });
+  const page = await call(client,'list_custom_fields',{fields:['name'],limit:1});
+  assert.deepEqual(page.sites.north,{total_count:2,next_offset:1,custom_fields:[{id:2,name:'&lt;A&gt;'}]});
+  assert.match(page.sites.denied.error,/權限/);
+  assert.deepEqual((await call(client,'list_custom_fields',{site:'north',fields:['id'],offset:page.sites.north.next_offset})).sites.north,
+    {total_count:2,custom_fields:[{id:7}]});
+  for (const [args,expected] of [[{fields:[]},/fields/],[{fields:['unknown']},/fields/],[{offset:-1},/offset/],[{limit:0},/limit/],
+    [{include_values:false,fields:['possible_values']},/include_values/]]) await error(client,'list_custom_fields',args,expected);
+  assert.equal(gets,1);
 });

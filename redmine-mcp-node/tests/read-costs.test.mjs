@@ -128,3 +128,21 @@ test('an explicitly selected issue identity is read once per output column', asy
   assert.deepEqual((await read({issue_id:7,fields:['id','updated_on']})).sites.one,{id:7,updated_on:'today'});
   assert.deepEqual([idReads,dateReads],[1,1]);
 });
+
+test('custom field discovery projects and pages after filtering without expanding options on other rows', async () => {
+  const {registerMetadata} = await import('../dist/tools/metadata.js');
+  const options = Array.from({length:52}, (_,i)=>({value:'<Option '+i+'>'}));
+  const rows = [null,{id:4,name:'<dup>',possible_values:options},{id:8,name:'other'},{id:9,name:'<dup>',possible_values:options}];
+  let calls=0;
+  const site={settings:{name:'one'},transport:{async json(){ calls++; return {status:200,data:{custom_fields:rows}}; }}};
+  const names=new Map([['one',site]]), handlers=new Map();
+  registerMetadata({register(def,handler){handlers.set(def.name,handler)}},{resolve:()=>names});
+  const read=async args=>(await handlers.get('list_custom_fields')(args,new AbortController().signal)).sites.one;
+  assert.deepEqual(await read({fields:['name'],name:'<dup>',limit:1}),{total_count:2,next_offset:1,custom_fields:[{id:4,name:'&lt;dup&gt;'}]});
+  const end=await read({fields:['possible_values_total','possible_values'],offset:1,limit:1,name:'<dup>'});
+  assert.deepEqual(end,{total_count:2,custom_fields:[{id:9,possible_values_total:52,possible_values:options.slice(0,50).map((_,i)=>'&lt;Option '+i+'&gt;'),possible_values_truncated:true}]});
+  end.custom_fields[0].possible_values.pop();
+  assert.equal((await read({field_id:9})).custom_fields[0].possible_values.length,50);
+  assert.deepEqual(await read({name:'missing',fields:['id'],offset:2}),{total_count:0,custom_fields:[]});
+  assert.equal(calls,1);
+});

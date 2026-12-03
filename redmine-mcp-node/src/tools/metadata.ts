@@ -1,7 +1,7 @@
 import { array, isObject, nameText, object, paginated, pythonString, type JsonObject } from '../formatting.js';
 import { clampLimit, fanOut, requestObject, type Site, type SiteRegistry } from '../sites.js';
 import { contracts } from '../tool-contracts.js';
-import type { ToolRegistry } from '../tool-registry.js';
+import { ToolError, type ToolRegistry } from '../tool-registry.js';
 
 type CatalogRow = {
   rawName: string | null;
@@ -9,10 +9,11 @@ type CatalogRow = {
   options?: unknown[];
   withOptions?: JsonObject;
 };
+type CatalogIndex = Map<string, CatalogRow | CatalogRow[]>;
 type Catalog = {
   rows: CatalogRow[];
-  byName?: Map<string, CatalogRow[]>;
-  byId?: Map<string, CatalogRow[]>;
+  byName?: CatalogIndex;
+  byId?: CatalogIndex;
 };
 
 function catalog(raw: unknown, format: (item: JsonObject) => Pick<CatalogRow, 'definition' | 'options'>): Catalog {
@@ -23,29 +24,39 @@ function catalog(raw: unknown, format: (item: JsonObject) => Pick<CatalogRow, 'd
   return { rows };
 }
 
-function indexRows(rows: CatalogRow[], keyOf: (row: CatalogRow) => string | null): Map<string, CatalogRow[]> {
-  const index = new Map<string, CatalogRow[]>();
+function indexRows(rows: CatalogRow[], keyOf: (row: CatalogRow) => string | null): CatalogIndex {
+  const index: CatalogIndex = new Map();
   for (const row of rows) {
     const key = keyOf(row);
     if (key === null) continue;
     const group = index.get(key);
-    if (group) group.push(row);
-    else index.set(key, [row]);
+    if (!group) index.set(key, row);
+    else if (Array.isArray(group)) group.push(row);
+    else index.set(key, [group, row]);
   }
   return index;
+}
+
+function lookup(index: CatalogIndex, key: string): CatalogRow[] {
+  const group = index.get(key);
+  return group === undefined ? [] : Array.isArray(group) ? group : [group];
 }
 
 function matchingNames(data: Catalog, name: string | null): CatalogRow[] {
   if (name == null) return data.rows;
   data.byName ??= indexRows(data.rows, row => row.rawName);
-  return data.byName.get(name) ?? [];
+  return lookup(data.byName, name);
 }
 
 function customFields(raw: JsonObject): Catalog {
   return catalog(raw.custom_fields, item => {
     const all = array(item.possible_values);
     // Keep only the bounded payload, dropping arbitrary extra properties on each Redmine option.
-    const options = all.slice(0, 50).map(value => isObject(value) ? value.value : value);
+    const options = all.slice(0, 50);
+    for (let i = 0; i < options.length; i++) {
+      const value = options[i];
+      if (isObject(value)) options[i] = value.value;
+    }
     return { options, definition: {
       id: item.id ?? null, name: nameText(item.name), customized_type: item.customized_type ?? null,
       field_format: item.field_format ?? null, possible_values_total: all.length,
@@ -71,7 +82,7 @@ function customFieldRows(data: Catalog, id: number | null, name: string | null):
   }
   data.byId ??= indexRows(data.rows, ({ definition: { id } }) =>
     typeof id === 'string' || typeof id === 'number' ? String(id) : null);
-  const matches = data.byId.get(String(id)) ?? [];
+  const matches = lookup(data.byId, String(id));
   return name == null ? matches : matches.filter(row => row.rawName === name);
 }
 
@@ -87,6 +98,34 @@ function copyCatalogRow(row: JsonObject): JsonObject {
     }
   }
   return copy;
+}
+
+function copyId(id: unknown): unknown {
+  return id !== null && typeof id === 'object' ? structuredClone(id) : id;
+}
+
+function catalogIdentity({definition}: CatalogRow): JsonObject {
+  return {id: copyId(definition.id), name: definition.name};
+}
+
+function projectField(row: CatalogRow, fields: readonly string[]): JsonObject {
+  const definition = row.definition;
+  const selected: JsonObject = {id: copyId(definition.id)};
+  for (const key of fields) {
+    if (key === 'id') continue;
+    if (key === 'possible_values') {
+      const full = fullField(row);
+      selected.possible_values = (full.possible_values as string[]).slice();
+      if (full.possible_values_truncated) {
+        selected.possible_values_total = definition.possible_values_total;
+        selected.possible_values_truncated = true;
+      }
+    } else {
+      const value = definition[key];
+      selected[key] = value !== null && typeof value === 'object' ? structuredClone(value) : value;
+    }
+  }
+  return selected;
 }
 
 type MetadataRead = {
@@ -172,17 +211,31 @@ export function registerMetadata(tools: ToolRegistry, sites: SiteRegistry, timeo
       across(site, signal, async (target, signal) => {
         const data = await cached(target, path, signal, raw => catalog(raw[key],
           item => ({ definition: { id: item.id ?? null, name: nameText(item.name) } })));
-        return { [outputKey]: matchingNames(data, name).map(row => copyCatalogRow(row.definition)) };
+        return { [outputKey]: matchingNames(data, name).map(catalogIdentity) };
       }),
     );
   }
-  tools.register(contracts.list_custom_fields, ({ site, name, field_id, include_values }, signal) =>
-    across(site, signal, async (target, signal) => {
+  tools.register(contracts.list_custom_fields, ({ site, name, field_id, include_values, fields, limit, offset = 0 }, signal) => {
+    if (include_values === false && fields?.includes('possible_values')) {
+      throw new ToolError('possible_values 需要 include_values=true');
+    }
+    return across(site, signal, async (target, signal) => {
       const data = await cached(target, '/custom_fields.json', signal, customFields);
-      const fields = customFieldRows(data, field_id, name);
-      return { custom_fields: fields.map(row => copyCatalogRow(include_values === false ? row.definition : fullField(row))) };
-    }),
-  );
+      const matches = customFieldRows(data, field_id, name);
+      const start = Math.min(offset, matches.length);
+      const end = Math.min(limit == null ? matches.length : start + limit, matches.length);
+      const rows: JsonObject[] = [];
+      const namesOnly = fields && fields.includes('name') && fields.every(key => key === 'name' || key === 'id');
+      const format = namesOnly ? catalogIdentity : fields ? (row: CatalogRow) => projectField(row, fields) :
+        (row: CatalogRow) => copyCatalogRow(include_values === false ? row.definition : fullField(row));
+      for (let i = start; i < end; i++) rows.push(format(matches[i]));
+      return {
+        ...((limit != null || offset > 0) && {total_count: matches.length}),
+        ...(end < matches.length && {next_offset: end}),
+        custom_fields: rows,
+      };
+    });
+  });
   tools.register(contracts.get_current_user, ({ site }, signal) =>
     across(site, signal, async (target, signal) => {
       const { user } = await requestObject(target, 'GET', '/users/current.json', { signal });

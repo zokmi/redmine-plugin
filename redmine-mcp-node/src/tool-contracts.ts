@@ -57,6 +57,10 @@ export const contracts = {
     fields: {
       name: exactName,
       site: readSite,
+      fields: selectFields(['id','name','customized_type','field_format','possible_values_total','possible_values'],
+        '只列指定欄及 id。possible_values 最多 50 項，截斷時另附總數。'),
+      limit: nullable(integer('每站篩選後最多回傳筆數，下一頁用 next_offset。', { minimum: 1 })),
+      offset: defaulted(integer('從符合的欄位跳過 N 筆。', { minimum: 0 }), 0),
       field_id: nullable(integer('只查指定 id 的欄位定義及可選值。', { minimum: 1 })),
       include_values: defaulted(boolean('設為 false 只列欄位定義與 possible_values_total；需要選項時指定 field_id 重查。'), true),
     },
