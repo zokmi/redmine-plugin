@@ -259,3 +259,27 @@ test('partial download errors preserve numeric site order and special names as o
   assert.deepEqual(Object.keys(result.site_errors), ['2', '11', '__proto__']);
   assert.equal(result.site_errors.__proto__, 'offline');
 });
+
+test('attachment projections and pagination use matching rows per site and preserve duplicate filenames', async () => {
+  const rows = [null, {id:2,filename:'other'}, false, {id:3,filename:'<x>'}, [], {id:5,filename:'<x>',author:{id:1,name:'<member>'}}, {id:7,filename:'<x>'}];
+  const tools = await directHandlers({json: async () => ({data:{issue:{attachments:rows}}})});
+  const list = async opts => (await tools.get('list_attachments')({issue_id:1,...opts}, new AbortController().signal)).sites.one;
+  const original = await list({});
+  assert.deepEqual(await list({fields:null,limit:null,offset:0}), original);
+  const page = await list({fields:['id','author'],filename:'<x>',limit:1,offset:1});
+  assert.deepEqual(page, {total_attachments:4,matched_attachments:3,next_offset:2,attachments:[{id:5,author:'&lt;member&gt; (#1)'}]});
+  assert.deepEqual(await list({fields:['filename'],filename:'<x>',limit:2,offset:page.next_offset}),
+    {total_attachments:4,matched_attachments:3,attachments:[{filename:original.attachments[1].filename}]});
+  assert.deepEqual(await list({fields:['id'],offset:Number.MAX_SAFE_INTEGER}), {total_attachments:4,attachments:[]});
+});
+
+test('image upload recognizes only complete magic bytes and preserves dotted filename interiors', async () => {
+  const tools = await directHandlers({upload:async()=>({data:{upload:{token:'t'}}})});
+  const call = (data,filename) => tools.get('upload_attachment')({content_base64:Buffer.from(data,'hex').toString('base64'),filename},new AbortController().signal);
+  const dots = '.'.repeat(3000);
+  for(const [hex,ext] of [['89504e470d0a1a0a','png'],['ffd8ff','jpg'],['474946383761','gif'],['474946383961','gif'],['524946460000000057454250','webp']]){
+    assert.equal((await call(hex,'..a'+dots+'b.x..')).filename, 'a'+dots+'b.'+ext);
+    await assert.rejects(call(hex.slice(0,-2),'x'), /只接受/);
+  }
+  await assert.rejects(call('c74946383961','x'), /只接受/);
+});

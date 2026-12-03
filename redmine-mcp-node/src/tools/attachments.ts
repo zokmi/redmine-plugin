@@ -2,16 +2,19 @@ import { basename, extname } from 'node:path';
 import { createRequire } from 'node:module';
 import { finished } from 'node:stream/promises';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { array, formatAttachment, isObject, object, neutralizeUntrustedMarkers } from '../formatting.js';
+import { array, flattenRef, formatAttachment, isObject, object, neutralizeUntrustedMarkers, wrapUntrusted, type JsonObject } from '../formatting.js';
 import { fanOut, requestObject, type SiteRegistry } from '../sites.js';
 import { ToolError, type ToolRegistry } from '../tool-registry.js';
-import { attachmentContracts } from './attachment-contracts.js';
+import { attachmentContracts, type attachmentFields } from './attachment-contracts.js';
 import type { AttachmentStore } from '../storage/store.js';
 
 function filename(value: string): string {
   const lastSeparator = Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'));
-  const name = value.slice(lastSeparator + 1).replace(/[\x00-\x1f\x7f<>:"|?*]/g, '').trim().replace(/^\.+|\.+$/g, '');
-  return name || 'attachment';
+  const name = value.slice(lastSeparator + 1).replace(/[\x00-\x1f\x7f<>:"|?*]/g, '').trim();
+  let start = 0, end = name.length;
+  while (start < end && name[start] === '.') start++;
+  while (end > start && name[end - 1] === '.') end--;
+  return name.slice(start, end) || 'attachment';
 }
 const IMAGE_CHUNK = 64 * 1024;
 // Python's str.isspace() also accepts U+001C–U+001F and excludes the BOM.
@@ -27,8 +30,28 @@ async function findInChunks(payload: string, start: number, pattern: RegExp, sig
   return payload.length;
 }
 
+function identifyImage(data: Buffer): [Buffer, string, string] {
+  const magic = data.toString('latin1', 0, 12);
+  if (magic.startsWith('\x89PNG\r\n\x1a\n')) return [data, 'image/png', '.png'];
+  if (magic.startsWith('\xff\xd8\xff')) return [data, 'image/jpeg', '.jpg'];
+  if (magic.startsWith('GIF87a') || magic.startsWith('GIF89a')) return [data, 'image/gif', '.gif'];
+  if (magic.startsWith('RIFF') && magic.startsWith('WEBP', 8)) return [data, 'image/webp', '.webp'];
+  throw new ToolError('content_base64 只接受 PNG／JPEG／GIF／WebP 圖片');
+}
+
 async function image(payload: string, max: number, signal: AbortSignal): Promise<[Buffer, string, string]> {
   signal.throwIfAborted();
+  const cap = Math.ceil(max / 3) * 4 + 4;
+  // A complete plain block can be validated, sized and decoded in one turn.
+  if (payload.length <= IMAGE_CHUNK && payload.length <= cap && payload.length % 4 === 0
+      && /^[A-Za-z0-9+/]+={0,2}$/.test(payload)) {
+    const padding = payload.endsWith('==') ? 2 : payload.endsWith('=') ? 1 : 0;
+    const size = payload.length / 4 * 3 - padding;
+    if (size > max) throw new ToolError('圖片內容為空或超過大小上限');
+    const data = Buffer.allocUnsafe(size);
+    data.write(payload, 0, 'base64');
+    return identifyImage(data);
+  }
   let pos = await findInChunks(payload, 0, nonWhitespace, signal);
   if (payload.slice(pos, pos + 5).toLowerCase() === 'data:') {
     const cursor = await findInChunks(payload, pos + 5, /[;,]/, signal);
@@ -36,7 +59,6 @@ async function image(payload: string, max: number, signal: AbortSignal): Promise
   }
   const chunks: string[] = [];
   let count = 0, padding = 0;
-  const cap = Math.ceil(max / 3) * 4 + 4;
   for (let offset = pos; offset < payload.length; offset += IMAGE_CHUNK) {
     if (offset > pos) await nextTurn(undefined, { signal });
     const block = payload.slice(offset, offset + IMAGE_CHUNK);
@@ -66,37 +88,57 @@ async function image(payload: string, max: number, signal: AbortSignal): Promise
   const size = count / 4 * 3 - padding;
   if (!size || size > max) throw new ToolError('圖片內容為空或超過大小上限');
   const data = Buffer.allocUnsafe(size);
-  let carry = '', written = 0;
-  for (const chunk of chunks) {
-    if (written) await nextTurn(undefined, { signal });
-    const encoded = carry + chunk;
-    const end = encoded.length - encoded.length % 4;
-    written += data.write(encoded.slice(0, end), written, 'base64');
-    carry = encoded.slice(end);
+  if (chunks.length === 1) {
+    data.write(chunks[0], 0, 'base64');
+  } else {
+    let carry = '', written = 0;
+    for (const chunk of chunks) {
+      if (written) await nextTurn(undefined, { signal });
+      const encoded = carry + chunk;
+      const end = encoded.length - encoded.length % 4;
+      written += data.write(encoded.slice(0, end), written, 'base64');
+      carry = encoded.slice(end);
+    }
   }
-  if (data.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return [data, 'image/png', '.png'];
-  if (data.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))) return [data, 'image/jpeg', '.jpg'];
-  if (['GIF87a', 'GIF89a'].includes(data.subarray(0, 6).toString())) return [data, 'image/gif', '.gif'];
-  if (data.subarray(0, 4).toString() === 'RIFF' && data.subarray(8, 12).toString() === 'WEBP') return [data, 'image/webp', '.webp'];
-  throw new ToolError('content_base64 只接受 PNG／JPEG／GIF／WebP 圖片');
+  return identifyImage(data);
 }
 let lookupMime: ((name: string) => string | false) | undefined;
 function mime(name: string): string {
   lookupMime ??= (createRequire(import.meta.url)('mime-types') as { lookup(name: string): string | false }).lookup;
   return lookupMime(name) || 'application/octet-stream';
 }
+function projectAttachment(row: JsonObject, fields: readonly typeof attachmentFields[number][]): JsonObject {
+  const out: JsonObject = {};
+  for (const key of fields) {
+    if (key === 'filename') out[key] = wrapUntrusted(row.filename);
+    else if (key === 'author') out[key] = flattenRef(row.author);
+    else out[key] = row[key] ?? null;
+  }
+  return out;
+}
+
 export function registerAttachments(tools: ToolRegistry, sites: SiteRegistry, store: AttachmentStore, timeoutMs?: number): void {
-  tools.register(attachmentContracts.list_attachments, async ({ issue_id, site, filename }, signal) => {
+  tools.register(attachmentContracts.list_attachments, async ({ issue_id, site, filename, fields, limit, offset = 0 }, signal) => {
     const result = await fanOut(sites.resolve(site), async (target, signal) => {
       const raw = await requestObject(target, 'GET', `/issues/${issue_id}.json`, { signal, query: { include: 'attachments' } });
       const attachments = [];
-      let total = 0;
+      const paged = limit != null || offset !== 0;
+      let total = 0, matched = 0;
       for (const row of array(object(raw.issue).attachments)) {
         if (!isObject(row)) continue;
         total++;
-        if (filename == null || row.filename === filename) attachments.push(formatAttachment(row));
+        if (filename != null && row.filename !== filename) continue;
+        matched++;
+        if (matched <= offset || (limit != null && attachments.length >= limit)) continue;
+        attachments.push(fields ? projectAttachment(row, fields) : formatAttachment(row));
       }
-      return { ...(filename != null && { total_attachments: total }), attachments };
+      const next = offset + attachments.length;
+      return {
+        ...((filename != null || paged) && { total_attachments: total }),
+        ...(paged && filename != null && { matched_attachments: matched }),
+        ...(paged && next < matched && { next_offset: next }),
+        attachments,
+      };
     }, { signal, timeoutMs, noneOnNotFound: true });
     return { issue_id, found_in: result.foundIn, sites: result.payload };
   });

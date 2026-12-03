@@ -87,6 +87,13 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.deepEqual(attachmentFields.filename?.anyOf, [{ type: 'string' }, { type: 'null' }]);
   assert.equal(attachmentFields.filename.default, null);
   delete attachmentFields.filename;
+  assert.deepEqual(attachmentFields.fields?.anyOf, [{ type:'array', items:{type:'string',enum:['id','filename','filesize','author','created_on']}, minItems:1 }, {type:'null'}]);
+  assert.equal(attachmentFields.fields.default, null);
+  assert.deepEqual(attachmentFields.limit?.anyOf, [{type:'integer',minimum:1},{type:'null'}]);
+  assert.equal(attachmentFields.limit.default, null);
+  assert.equal(attachmentFields.offset.minimum, 0);
+  assert.equal(attachmentFields.offset.default, 0);
+  for (const name of ['fields', 'limit', 'offset']) delete attachmentFields[name];
   const listFields = current.find(({ name }) => name === 'list_issues').inputSchema.properties;
   selectedSchema(listFields, listSelectable);
   assert.equal(listFields.ids_only.type, 'boolean');
