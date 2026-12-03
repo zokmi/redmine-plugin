@@ -283,3 +283,37 @@ test('image upload recognizes only complete magic bytes and preserves dotted fil
   }
   await assert.rejects(call('c74946383961','x'), /只接受/);
 });
+
+test('attachment count and table outputs preserve per-site filtering, order and wrappers', async () => {
+  const rows = [{id:7,filename:'hit'}, null, {id:8,filename:'other'}, {id:9,filename:'hit'}];
+  const handlers = await directHandlers({ names:['one','two'], json: async () => ({ data:{ issue:{ attachments:rows } } }) });
+  const list = (args) => handlers.get('list_attachments')({issue_id:1, ...args}, new AbortController().signal);
+  const args = {filename:'hit', fields:['filename','id'], limit:1, offset:1};
+  const named = await list(args), table = await list({...args,output:'table'});
+  assert.deepEqual(table.columns, ['filename','id']);
+  for (const key of ['one','two']) {
+    const row = named.sites[key].attachments[0];
+    assert.deepEqual(table.sites[key], {total_attachments:3, matched_attachments:2, attachments:[[row.filename,9]]});
+  }
+  const counts = await list({...args,output:'count',offset:999});
+  assert.deepEqual(counts.sites.one, {total_attachments:3,matched_attachments:2});
+  const missing = await list({filename:'nope',output:'count'});
+  assert.deepEqual(missing.sites.two, {total_attachments:3,matched_attachments:0});
+});
+
+test('large base64 blocks preserve bytes across raw and normalized boundaries', async () => {
+  const bytes = Buffer.alloc(220000);
+  for (let i=0;i<bytes.length;i++) bytes[i]=i%251;
+  bytes.write('GIF89a',0,'latin1');
+  let uploaded=0;
+  const handlers = await directHandlers({max:bytes.length, upload: async (_name,data) => {
+    assert.deepEqual(data,bytes); uploaded++; return {data:{upload:{token:'ok'}}};
+  }});
+  const image=bytes.toString('base64'), signal=new AbortController().signal;
+  for(const cut of [0,65535,65536,65537,131071]) {
+    const wrapped=image.slice(0,cut)+'\u0085'+image.slice(cut);
+    await handlers.get('upload_attachment')({content_base64:wrapped},signal);
+  }
+  assert.equal(uploaded,5);
+  await assert.rejects(handlers.get('upload_attachment')({content_base64:'data:;base64,data:;base64,'+image.slice(0,12)},signal),/base64/);
+});

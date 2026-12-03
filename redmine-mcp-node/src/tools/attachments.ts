@@ -5,7 +5,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { array, flattenRef, formatAttachment, isObject, object, neutralizeUntrustedMarkers, wrapUntrusted, type JsonObject } from '../formatting.js';
 import { fanOut, requestObject, type SiteRegistry } from '../sites.js';
 import { ToolError, type ToolRegistry } from '../tool-registry.js';
-import { attachmentContracts, type attachmentFields } from './attachment-contracts.js';
+import { attachmentContracts, attachmentFields } from './attachment-contracts.js';
 import type { AttachmentStore } from '../storage/store.js';
 
 function filename(value: string): string {
@@ -30,27 +30,36 @@ async function findInChunks(payload: string, start: number, pattern: RegExp, sig
   return payload.length;
 }
 
-function identifyImage(data: Buffer): [Buffer, string, string] {
+function imageType(data: Buffer): [string, string] {
   const magic = data.toString('latin1', 0, 12);
-  if (magic.startsWith('\x89PNG\r\n\x1a\n')) return [data, 'image/png', '.png'];
-  if (magic.startsWith('\xff\xd8\xff')) return [data, 'image/jpeg', '.jpg'];
-  if (magic.startsWith('GIF87a') || magic.startsWith('GIF89a')) return [data, 'image/gif', '.gif'];
-  if (magic.startsWith('RIFF') && magic.startsWith('WEBP', 8)) return [data, 'image/webp', '.webp'];
+  if (magic.startsWith('\x89PNG\r\n\x1a\n')) return ['image/png', '.png'];
+  if (magic.startsWith('\xff\xd8\xff')) return ['image/jpeg', '.jpg'];
+  if (magic.startsWith('GIF87a') || magic.startsWith('GIF89a')) return ['image/gif', '.gif'];
+  if (magic.startsWith('RIFF') && magic.startsWith('WEBP', 8)) return ['image/webp', '.webp'];
   throw new ToolError('content_base64 只接受 PNG／JPEG／GIF／WebP 圖片');
 }
+
+const shortDataUri = /^data:[^;,]{0,128};base64,/i;
 
 async function image(payload: string, max: number, signal: AbortSignal): Promise<[Buffer, string, string]> {
   signal.throwIfAborted();
   const cap = Math.ceil(max / 3) * 4 + 4;
+  // Most browser image uploads have a short data URI header. Strip only a
+  // complete header and leave unusual forms to the bounded scanner below.
+  let plain = payload;
+  if (payload.length <= IMAGE_CHUNK + 142 && (payload[0] === 'd' || payload[0] === 'D')) {
+    const header = shortDataUri.exec(payload);
+    if (header) plain = payload.slice(header[0].length);
+  }
   // A complete plain block can be validated, sized and decoded in one turn.
-  if (payload.length <= IMAGE_CHUNK && payload.length <= cap && payload.length % 4 === 0
-      && /^[A-Za-z0-9+/]+={0,2}$/.test(payload)) {
-    const padding = payload.endsWith('==') ? 2 : payload.endsWith('=') ? 1 : 0;
-    const size = payload.length / 4 * 3 - padding;
+  if (plain.length <= IMAGE_CHUNK && plain.length <= cap && plain.length % 4 === 0
+      && /^[A-Za-z0-9+/]+={0,2}$/.test(plain)) {
+    const padding = plain.endsWith('==') ? 2 : plain.endsWith('=') ? 1 : 0;
+    const size = plain.length / 4 * 3 - padding;
     if (size > max) throw new ToolError('圖片內容為空或超過大小上限');
     const data = Buffer.allocUnsafe(size);
-    data.write(payload, 0, 'base64');
-    return identifyImage(data);
+    data.write(plain, 0, 'base64');
+    return [data, ...imageType(data)];
   }
   let pos = await findInChunks(payload, 0, nonWhitespace, signal);
   if (payload.slice(pos, pos + 5).toLowerCase() === 'data:') {
@@ -58,7 +67,7 @@ async function image(payload: string, max: number, signal: AbortSignal): Promise
     if (payload.slice(cursor, cursor + 8).toLowerCase() === ';base64,') pos = cursor + 8;
   }
   const chunks: string[] = [];
-  let count = 0, padding = 0;
+  let plainEnd = pos, count = 0, padding = 0;
   for (let offset = pos; offset < payload.length; offset += IMAGE_CHUNK) {
     if (offset > pos) await nextTurn(undefined, { signal });
     const block = payload.slice(offset, offset + IMAGE_CHUNK);
@@ -67,7 +76,8 @@ async function image(payload: string, max: number, signal: AbortSignal): Promise
     if (!padding && block.length <= cap - count && /^[A-Za-z0-9+/]+={0,2}$/.test(block)) {
       count += block.length;
       padding = block.endsWith('==') ? 2 : block.endsWith('=') ? 1 : 0;
-      chunks.push(block);
+      if (offset === plainEnd) plainEnd += block.length;
+      else chunks.push(block);
       continue;
     }
     const clean = block.replace(whitespace, '');
@@ -87,38 +97,52 @@ async function image(payload: string, max: number, signal: AbortSignal): Promise
   if (!count || count % 4 !== 0 || (padding && count < 4)) throw new ToolError('content_base64 不是合法的 base64 內容');
   const size = count / 4 * 3 - padding;
   if (!size || size > max) throw new ToolError('圖片內容為空或超過大小上限');
-  const data = Buffer.allocUnsafe(size);
-  if (chunks.length === 1) {
-    data.write(chunks[0], 0, 'base64');
-  } else {
-    let carry = '', written = 0;
-    for (const chunk of chunks) {
-      if (written) await nextTurn(undefined, { signal });
-      const encoded = carry + chunk;
-      const end = encoded.length - encoded.length % 4;
-      written += data.write(encoded.slice(0, end), written, 'base64');
-      carry = encoded.slice(end);
-    }
+  // Once the entire input is validated, at most 16 base64 characters identify
+  // its format. Reject unsupported files before allocating their decoded size.
+  let prefix = payload.slice(pos, Math.min(plainEnd, pos + 16));
+  for (const chunk of chunks) {
+    if (prefix.length >= 16) break;
+    prefix += chunk.slice(0, 16 - prefix.length);
   }
-  return identifyImage(data);
+  const type = imageType(Buffer.from(prefix, 'base64'));
+  const data = Buffer.allocUnsafe(size);
+  let written = 0;
+  // The ordinary prefix is contiguous and quartet aligned at every block boundary.
+  // Native decoding can consume several validated blocks per event-loop turn.
+  const decodeChunk = IMAGE_CHUNK * 4;
+  for (let offset = pos; offset < plainEnd; offset += decodeChunk) {
+    if (offset > pos) await nextTurn(undefined, { signal });
+    written += data.write(payload.slice(offset, Math.min(offset + decodeChunk, plainEnd)), written, 'base64');
+  }
+  let carry = '';
+  for (const chunk of chunks) {
+    if (written) await nextTurn(undefined, { signal });
+    const encoded = carry + chunk;
+    const end = encoded.length - encoded.length % 4;
+    written += data.write(encoded.slice(0, end), written, 'base64');
+    carry = encoded.slice(end);
+  }
+  return [data, ...type];
 }
 let lookupMime: ((name: string) => string | false) | undefined;
 function mime(name: string): string {
   lookupMime ??= (createRequire(import.meta.url)('mime-types') as { lookup(name: string): string | false }).lookup;
   return lookupMime(name) || 'application/octet-stream';
 }
+function attachmentValue(row: JsonObject, key: typeof attachmentFields[number]): unknown {
+  if (key === 'filename') return wrapUntrusted(row.filename);
+  if (key === 'author') return flattenRef(row.author);
+  return row[key] ?? null;
+}
 function projectAttachment(row: JsonObject, fields: readonly typeof attachmentFields[number][]): JsonObject {
   const out: JsonObject = {};
-  for (const key of fields) {
-    if (key === 'filename') out[key] = wrapUntrusted(row.filename);
-    else if (key === 'author') out[key] = flattenRef(row.author);
-    else out[key] = row[key] ?? null;
-  }
+  for (const key of fields) out[key] = attachmentValue(row, key);
   return out;
 }
 
 export function registerAttachments(tools: ToolRegistry, sites: SiteRegistry, store: AttachmentStore, timeoutMs?: number): void {
-  tools.register(attachmentContracts.list_attachments, async ({ issue_id, site, filename, fields, limit, offset = 0 }, signal) => {
+  tools.register(attachmentContracts.list_attachments, async ({ issue_id, site, filename, fields, limit, offset = 0, output }, signal) => {
+    const columns = fields ?? attachmentFields;
     const result = await fanOut(sites.resolve(site), async (target, signal) => {
       const raw = await requestObject(target, 'GET', `/issues/${issue_id}.json`, { signal, query: { include: 'attachments' } });
       const attachments = [];
@@ -129,9 +153,11 @@ export function registerAttachments(tools: ToolRegistry, sites: SiteRegistry, st
         total++;
         if (filename != null && row.filename !== filename) continue;
         matched++;
-        if (matched <= offset || (limit != null && attachments.length >= limit)) continue;
-        attachments.push(fields ? projectAttachment(row, fields) : formatAttachment(row));
+        if (output === 'count' || matched <= offset || (limit != null && attachments.length >= limit)) continue;
+        if (output === 'table') attachments.push(columns.map(key => attachmentValue(row, key)));
+        else attachments.push(fields ? projectAttachment(row, fields) : formatAttachment(row));
       }
+      if (output === 'count') return { total_attachments: total, ...(filename != null && { matched_attachments: matched }) };
       const next = offset + attachments.length;
       return {
         ...((filename != null || paged) && { total_attachments: total }),
@@ -140,7 +166,7 @@ export function registerAttachments(tools: ToolRegistry, sites: SiteRegistry, st
         attachments,
       };
     }, { signal, timeoutMs, noneOnNotFound: true });
-    return { issue_id, found_in: result.foundIn, sites: result.payload };
+    return { issue_id, found_in: result.foundIn, ...(output === 'table' && { columns: [...columns] }), sites: result.payload };
   });
   tools.register(attachmentContracts.download_attachment, async ({ attachment_id, site }, signal) => {
     const targets = sites.resolve(site);

@@ -1,9 +1,16 @@
-import { defaulted, integer, nullable, readSite, selectFields, string, writeSite, type ToolRegistry } from '../tool-registry.js';
+import { defaulted, integer, ToolError, nullable, readSite, selectFields, string, writeSite, type ToolRegistry } from '../tool-registry.js';
 export const attachmentFields = ['id', 'filename', 'filesize', 'author', 'created_on'] as const;
 export const attachmentContracts = {
   list_attachments: { name: "list_attachments", description: "列出指定 issue 的附件清單，包含附件 id、檔名、大小、上傳者與時間。", annotations: {"readOnlyHint":true}, fields: {
     issue_id: integer("issue 編號。"),
     filename: nullable(string("精確比對原始檔名，保留所有同名附件。total_attachments 為該站本單的附件總數。"), { parseJsonStrings: false }),
+    output: defaulted({
+      schema: { type: 'string', enum: ['rows', 'table', 'count'], description: 'rows 為物件，table 依 columns 排列，count 只回各站總數與檔名命中數並忽略分頁。' },
+      read(value: unknown, path: string): 'rows' | 'table' | 'count' {
+        if (value === 'rows' || value === 'table' || value === 'count') return value;
+        throw new ToolError(path + ' 必須是 rows、table 或 count');
+      },
+    }, 'rows'),
     fields: selectFields(attachmentFields, "只傳回指定的附件欄位。"),
     limit: nullable(integer("每站最多回傳幾筆；有下一頁時回傳 next_offset。", {minimum:1})),
     offset: defaulted(integer("每站跳過幾筆符合檔名的附件；分頁時 total_attachments 為全單總數，篩選時另回傳 matched_attachments。", {minimum:0}), 0),

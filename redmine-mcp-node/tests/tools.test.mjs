@@ -100,7 +100,9 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.equal(attachmentFields.limit.default, null);
   assert.equal(attachmentFields.offset.minimum, 0);
   assert.equal(attachmentFields.offset.default, 0);
-  for (const name of ['fields', 'limit', 'offset']) delete attachmentFields[name];
+  assert.deepEqual(attachmentFields.output.enum, ['rows','table','count']);
+  assert.equal(attachmentFields.output.default, 'rows');
+  for (const name of ['fields', 'limit', 'offset', 'output']) delete attachmentFields[name];
   const listFields = current.find(({ name }) => name === 'list_issues').inputSchema.properties;
   assert.equal(listFields.count_only.type,'boolean');
   assert.equal(listFields.count_only.default,false);
