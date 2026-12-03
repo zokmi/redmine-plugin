@@ -106,3 +106,45 @@ test('large fingerprints capture two file snapshots and batch complete reads', a
     await fd.close(); await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('reopening different records with the same instants reuses valid calendar checks', async t => {
+  const { parseItemRecord } = await import('../dist/storage/record.js?calendar-reopens');
+  const stamp = '2040-02-29T12:00:01.555666+00:00';
+  const re = RegExp.prototype.exec;
+  let calendarChecks = 0;
+  const hook = t.mock.method(RegExp.prototype, 'exec', function (value) {
+    if (value === stamp) calendarChecks++;
+    return re.call(this, value);
+  });
+  try {
+    for (let i = 0; i < 8; i++) {
+      const record = { ...input, created_at: stamp, last_used_at: stamp, item_id: i.toString(16).padStart(32, '0') };
+      assert.deepEqual(parseItemRecord(record), record);
+    }
+  } finally { hook.mock.restore(); }
+  assert.equal(calendarChecks, 1);
+  assert.throws(() => parseItemRecord({ ...input, last_used_at: '2041-02-29T12:00:01.555666+00:00' }), /Invalid/);
+});
+
+test('a recent archive checks its retention deadline before unrelated dates', t => {
+  const record = { ...input, state: 'archived', created_at: '2025-05-01T01:01:01+00:00',
+    last_used_at: '2025-05-04T01:02:01+00:00', archived_at: '2025-05-15T01:03:01.000001+00:00' };
+  const firstDay = Date.parse(record.archived_at) + 86400000;
+  const parse = Date.parse;
+  const checked = [];
+  const spy = t.mock.method(Date, 'parse', value => { checked.push(value); return parse(value); });
+  try { assert.equal(records.isSweepDue(record, firstDay), false); } finally { spy.mock.restore(); }
+  assert.deepEqual(checked, [record.archived_at]);
+  const expired = Date.parse(record.archived_at) + 30 * 86400000 + 1;
+  assert.equal(records.isSweepDue(record, expired), true);
+  assert.equal(records.isSweepDue({ ...record, created_at: '2026-01-01T00:00:00+00:00' }, expired), false);
+});
+
+test('site keys preserve long internal slash runs and discard the trailing run', async () => {
+  const { siteStorageKey } = await import('../dist/storage/site-key.js');
+  const significant = 'https://example.invalid/redmine' + '/'.repeat(8192) + 'v1';
+  const expected = crypto.createHash('sha256').update(significant).digest('hex');
+  assert.equal(siteStorageKey(significant + '/'.repeat(17)), expected);
+  assert.equal(siteStorageKey(significant), expected);
+  assert.notEqual(siteStorageKey(significant.replace('v1', 'v2')), expected);
+});

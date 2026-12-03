@@ -46,6 +46,8 @@ export function privateDescriptor(): {descriptor: unknown, release: () => void} 
 export function ownerDescriptor(): {descriptor: unknown, release: () => void} {
   return securityDescriptor(`O:${currentSid()}`);
 }
+// Only the parsed descriptor text is reusable. Each handle supplies fresh ownership and ACL data.
+const verifiedDescriptors = new Map<string, boolean>();
 /** Strict allow-list: owner, LOCAL SYSTEM and built-in Administrators only. */
 export function verifyPrivateHandle(handle: unknown, requireProtected = false): void {
   const flags = [0];
@@ -57,13 +59,19 @@ export function verifyPrivateHandle(handle: unknown, requireProtected = false): 
     if (!stringify?.(sd[0], 1, 5, out, null) || !out[0]) throw new Error('Cannot inspect DACL');
     try {
       const sddl = koffi.decode.string16(out[0]);
-      const match = /^O:([^:]+)D:([A-Z]*)(\(.*\))?$/.exec(sddl);
       const sid = currentSid();
       const ownerSid = sidString(owner[0], 'owner');
       if (ownerSid !== sid && ownerSid === 'S-1-5-32-544') {
         throw new AdministratorsOwnedItemError();
       }
-      if (!match || ownerSid !== sid || !match[3] || (requireProtected && !match[2].includes('P'))) throw new Error('Unsafe owner or DACL');
+      if (ownerSid !== sid) throw new Error('Unsafe owner or DACL');
+      const cachedProtection = verifiedDescriptors.get(sddl);
+      if (cachedProtection !== undefined) {
+        if (requireProtected && !cachedProtection) throw new Error('Unsafe owner or DACL');
+        return;
+      }
+      const match = /^O:([^:]+)D:([A-Z]*)(\(.*\))?$/.exec(sddl);
+      if (!match || !match[3] || (requireProtected && !match[2].includes('P'))) throw new Error('Unsafe owner or DACL');
       const aces = match[3].match(/\([^()]*\)/g) ?? [];
       if (!aces.length || aces.join('') !== match[3]) throw new Error('Unsafe DACL');
       // The serialized owner alias is trusted only after its actual SID matches this user.
@@ -71,6 +79,10 @@ export function verifyPrivateHandle(handle: unknown, requireProtected = false): 
       for (const ace of aces) {
         const fields = ace.slice(1, -1).split(';');
         if (fields.length !== 6 || (fields[0] !== 'A' && fields[0] !== 'D') || (fields[0] === 'A' && !trusted.has(fields[5])) ) throw new Error('Unsafe DACL principal or ACE');
+      }
+      if (sddl.length <= 2048) {
+        if (verifiedDescriptors.size === 16) verifiedDescriptors.delete(verifiedDescriptors.keys().next().value!);
+        verifiedDescriptors.set(sddl, match[2].includes('P'));
       }
     } finally { free?.(out[0]); }
   } finally { if (sd[0]) free?.(sd[0]); }

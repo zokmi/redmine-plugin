@@ -24,7 +24,10 @@ export function siteStorageKey(input: string): string {
   const port = portText ? Number(portText) : undefined;
   if (port !== undefined && (!Number.isSafeInteger(port) || port > 65535)) return invalid();
   const suffix = port === undefined || port === (scheme === 'http' ? 80 : 443) ? '' : `:${port}`;
-  const normalized = `${scheme}://${host}${suffix}${(match[3] ?? '').replace(/\/+$/, '')}`;
+  const path = match[3] ?? '';
+  let end = path.length;
+  while (end > 0 && path[end - 1] === '/') end--;
+  const normalized = `${scheme}://${host}${suffix}${path.slice(0, end)}`;
   const key = createHash('sha256').update(normalized, 'utf8').digest('hex');
   if (input.length <= 2048) {
     if (recent.size >= 32) recent.delete(recent.keys().next().value!);

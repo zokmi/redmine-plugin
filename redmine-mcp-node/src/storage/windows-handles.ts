@@ -192,7 +192,8 @@ export function writeHandle(handle: Handle, data: Buffer): void {
   while (offset < data.length) {
     verifyRegularFile(handle);
     const count = [0];
-    if (!writeFile(handle, data.subarray(offset), data.length - offset, count, null) || count[0] === 0) throw new Error(`Cannot write file (${lastError?.()})`);
+    const remaining = offset === 0 ? data : data.subarray(offset);
+    if (!writeFile(handle, remaining, data.length - offset, count, null) || count[0] === 0) throw new Error(`Cannot write file (${lastError?.()})`);
     offset += count[0];
   }
 }

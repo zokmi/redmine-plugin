@@ -14,6 +14,12 @@ function ceilTimestamp(value: string): number {
 
 export function isSweepDue(record: ItemRecord, now: number): boolean {
   const day = 86_400_000;
+  if (record.state === 'archived') {
+    const origin = record.archived_at ?? record.created_at;
+    if (!(now - ceilTimestamp(origin) >= 30 * day)) return false;
+    if (record.last_used_at !== origin && ceilTimestamp(record.last_used_at) > now) return false;
+    return record.created_at === origin || record.created_at === record.last_used_at || !(ceilTimestamp(record.created_at) > now);
+  }
   const used = ceilTimestamp(record.last_used_at);
   if (used > now || (record.state === 'active' && !(now - used >= 7 * day))) return false;
   const created = record.created_at === record.last_used_at ? used : ceilTimestamp(record.created_at);
@@ -22,12 +28,14 @@ export function isSweepDue(record: ItemRecord, now: number): boolean {
   if (record.archived_at != null && record.archived_at !== record.created_at) {
     archived = record.archived_at === record.last_used_at ? used : ceilTimestamp(record.archived_at);
   }
-  if (archived > now) return false;
-  return record.state !== 'archived' || now - archived >= 30 * day;
+  return !(archived > now);
 }
 
+// Records are reopened while verifying and publishing an attachment.
+const validTimestamps = new Set<string>();
 function utcTimestamp(value: unknown): value is string {
-  if (typeof value !== 'string') return false;
+  if (typeof value !== 'string' || value.length < 25 || value.length > 32) return false;
+  if (validTimestamps.has(value)) return true;
   // Python's isoformat() emits this form. Keep the original microseconds intact.
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?\+00:00$/.exec(value);
   if (!m) return false;
@@ -35,8 +43,13 @@ function utcTimestamp(value: unknown): value is string {
   const y = Number(yy), month = Number(mm), day = Number(dd);
   const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
   const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  return y >= 1 && month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1]
+  const valid = y >= 1 && month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1]
     && Number(hh) <= 23 && Number(mi) <= 59 && Number(ss) <= 59;
+  if (valid) {
+    if (validTimestamps.size === 32) validTimestamps.delete(validTimestamps.values().next().value!);
+    validTimestamps.add(value);
+  }
+  return valid;
 }
 
 export function parseItemRecord(input: unknown): ItemRecord {
