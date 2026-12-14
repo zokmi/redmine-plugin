@@ -1,0 +1,95 @@
+import { array, object, wrapUntrusted, type JsonObject } from './formatting.js';
+import { previewChanges, uncheckedFields } from './issue-writes.js';
+import { requestObject, type Site } from './sites.js';
+import { ToolError } from './tool-registry.js';
+import { TransportError } from './transport.js';
+import { digest, reserve, type Reservation } from './write-ledger.js';
+
+interface Options {
+  dry_run: boolean;
+  idempotency_key: string | null;
+  expected_updated_on?: string | null;
+}
+interface Operation {
+  tool: 'create_issue' | 'update_issue' | 'add_issue_note';
+  siteName: string;
+  target: Site;
+  signal: AbortSignal;
+  issue: JsonObject;
+  id?: number;
+  defaultAssignee?: boolean;
+  directory?: string;
+}
+
+export async function safeWrite(op: Operation, options: Options, send: () => Promise<JsonObject>): Promise<JsonObject> {
+  const { siteName: site, target, signal, issue, id, tool } = op;
+  const { dry_run, idempotency_key: key, expected_updated_on: expected } = options;
+  if (key != null && (!key.trim() || key.length > 256)) throw new ToolError('操作鍵不可空白或超過 256 字元');
+  if (expected != null && !expected.trim()) throw new ToolError('expected_updated_on 不可空白');
+  const base = { site, ...(id == null ? {} : { issue_id: id }) };
+  let reservation: Reservation | undefined;
+  if (op.defaultAssignee || (key != null && !dry_run)) {
+    const user = object((await requestObject(target, 'GET', '/users/current.json', { signal })).user);
+    if (typeof user.id !== 'number' || !Number.isSafeInteger(user.id) || user.id <= 0) {
+      throw new ToolError('Redmine 未回傳有效的當前帳號 ID，無法指派負責人');
+    }
+    if (op.defaultAssignee) issue.assigned_to_id = user.id;
+    if (key != null && !dry_run) {
+      const url = new URL(target.settings.url).href.replace(/\/+$/, '');
+      const claim = await reserve(digest([url, user.id, tool, key]), digest([id, expected, issue]), op.directory);
+      if ('prior' in claim) return { ...base, ...claim.prior };
+      reservation = claim;
+    }
+  }
+
+  let outcome: 'release' | 'sent' | 'unknown' = 'release';
+  let resultId = id;
+  try {
+    let current: JsonObject | undefined;
+    if (id != null && (dry_run || expected != null)) {
+      try {
+        current = object((await requestObject(target, 'GET', '/issues/' + id + '.json', { signal })).issue);
+      } catch {
+        signal.throwIfAborted();
+        return { ...base, status: 'precheck_failed' };
+      }
+      const stamp = current.updated_on;
+      if (current.id !== id || typeof stamp !== 'string' || !Number.isFinite(Date.parse(stamp))) {
+        return { ...base, status: 'precheck_failed' };
+      }
+      if (expected != null && expected !== stamp) return { ...base, status: 'conflict', updated_on: stamp };
+    }
+    if (dry_run) return {
+      ...base, dry_run: true, status: 'preview', updated_on: current?.updated_on ?? null,
+      defaults: op.defaultAssignee ? { assigned_to_id: issue.assigned_to_id } : {},
+      changes: previewChanges(issue, current),
+      ...(issue.notes ? { note: { action: 'append', private: !!issue.private_notes } } : {}),
+      filenames: array(issue.uploads).map(item => wrapUntrusted(object(item).filename)),
+      unchecked: uncheckedFields(issue), warning: '尚未寫入，實際權限、流程與欄位套用結果須於送出後確認。',
+    };
+    signal.throwIfAborted();
+    outcome = 'unknown';
+    const result = await send();
+    if (typeof result.id === 'number' && Number.isSafeInteger(result.id) && result.id > 0) resultId = result.id;
+    if (reservation && resultId == null) return { ...base, status: 'unknown', warning: '未取得工單編號，請核對，勿重送。' };
+    outcome = 'sent';
+    if (!reservation) return result;
+    const unchecked = tool === 'add_issue_note' ? { verified: { unchecked: uncheckedFields(issue) } } : {};
+    return { ...result, ...unchecked, status: 'sent' };
+  } catch (error) {
+    if (!reservation || outcome !== 'unknown') throw error;
+    if (error instanceof TransportError && [401, 403, 404, 422].includes(error.status ?? 0)) {
+      outcome = 'release';
+      throw error;
+    }
+    return { ...base, status: 'unknown', warning: '無法確認寫入結果，請先核對工單與歷程，勿重送。' };
+  } finally {
+    try {
+      reservation?.finish(outcome, resultId);
+    } catch {
+      // Keep the pending record. A receipt failure must never invite another write.
+      throw new ToolError(outcome === 'release' ? '未送出，無法釋放操作鍵。' :
+        '無法保存寫入結果，請先核對工單及歷程，勿重送。');
+    }
+  }
+}

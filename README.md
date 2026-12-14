@@ -1,6 +1,8 @@
 # Redmine Plugin
 
-本套件僅提供 **plugin 安裝**，整合 Redmine MCP 、三個工作流程 skills 與站台初始化 skill。比照 `bdd-skills`，由 Claude Code／Codex 的 plugin 管理器統一載入、更新與移除。
+目前工作樹為 [v1.0.0-rc.1 候選版](docs/v1.0.0-rc.1.md)。升級前請先閱讀寫入保護與回復限制。
+
+本套件僅提供 **plugin 安裝**，整合 Redmine MCP、工單工作流程、站台初始化與診斷。由 Claude Code／Codex 的 plugin 管理器統一載入、更新與移除。
 
 ## 內容
 
@@ -8,6 +10,44 @@
 - `skills/redmine-issue-writing/` 提供公司標準 Redmine 單子格式。[新需求模板](skills/redmine-issue-writing/references/feature_request/feature.md)預設用一張單記錄需求與驗收，有可獨立交付、需要分開追蹤的成果時再拆子單。
 - `skills/issue-code-consistency-check/`：需求與程式異動一致性查核。
 - `skills/release-change-items/`：版更項目與重大功能檢核彙整。
+
+- [批次更新](skills/redmine-batch-update/SKILL.md) 可預覽及逐筆修改同站工單的狀態、負責人、完成度或到期日。
+
+- [每日工作摘要](skills/redmine-daily-brief/SKILL.md) 依所在時區整理本人未結案工單。
+
+## 每日工作摘要
+
+可以直接問「今天有哪些指派給我的單？先列出逾期和今天到期的項目」。或使用 `list_issues` 傳入 `{"daily_brief":true,"time_zone":"Asia/Taipei"}`。省略 site 時合併各站，省略 time_zone 時採服務本機時區。按需查詢，不建立排程。
+
+每張工單按站台與單號去重，列入逾期、今日到期、未來到期、無期限、日期未知其中一類。清單缺少到期日欄位時按需補查，明確空值表示無期限，無法確認時列為未知。可附加 `"verification_status_ids":{"office":[5,8]}` 指定各站待驗證狀態 ID，未設定的站台不推算待驗證數量。
+
+若 complete 為 false，總數只涵蓋已取得的工單。請看各站的 received、total_count 及 warnings，確認哪些站台、分頁或日期未能完整取得。
+
+## 開單前查重
+
+例如「查 demo 專案是否已有帳號登入失敗 E401 的工單」。使用 `list_issues` 傳入 `{"site":"office","project_id":"demo","similar_to":"帳號登入失敗 E401"}`，不搭配其他篩選。此模式只讀取指定站台和專案，不會寫入或自動合併工單。
+
+依工單編號由新到舊讀取帳號可見的清單，包含已結案工單。每頁最多 100 筆，最多五頁。依主旨的共同詞組、常見用語與錯誤碼排序，列出最多五筆候選。分數是排序依據，不能當作重複機率。必要時另讀候選概述確認差異。
+
+查看 `sites[站台]` 的 scanned、total_count、complete 與 warnings。權限不足、逾時、分頁截斷或結案狀態不明時會標示搜尋不完整。即使 complete 為 true，也只表示已處理可見清單，無法排除使用不同用字或只有概述提及的問題。
+
+## 批次更新
+
+例如「先預覽 demo 站 #42、#43 的完成度改為 100%，不要送出」。核對後可指定執行。批次 Skill 使用既有 update_issue 和本機 SQLite 檔保存進度，需支援 node:sqlite 的 Node.js。指令、輸入格式與復原方式見 [批次更新指引](skills/redmine-batch-update/SKILL.md)。
+
+批次限定單一站台，重複編號會拒絕整批。每張單獨立驗證。停止時保留已完成的修改，尚未派送的項目標為 not_sent。重試須指定已排除問題且確認未寫入的編號，先重新預覽。批次檔包含站台、工單編號、欄位差異及操作鍵，請存放於私人目錄。
+
+## 工單安全寫入
+
+升級後先重新連線，透過 MCP `tools/list` 核對服務支援的參數。三個工單寫入工具都應提供 `dry_run` 和 `idempotency_key`，更新與留言另有 `expected_updated_on`。舊服務可能忽略未知參數而直接寫入，切勿用送出請求的方式測試預覽支援性。
+
+開單、更新、留言可帶 `dry_run: true` 預覽。預覽會讀取必要資料，不檢驗所有伺服器權限，也不保留操作鍵。附件上傳是獨立操作，純預覽請勿呼叫上傳工具。
+
+例如先以 `update_issue` 傳入 `{"site":"demo","issue_id":42,"status_id":2,"dry_run":true}`。核對預覽與原單後，送出時移除 dry_run，帶入原單的 `expected_updated_on` 與本次唯一的 `idempotency_key`。更新和留言會在送出前比對時間，仍有讀取後至寫入前的競態與時間精度限制。
+
+操作鍵需要可載入 `node:sqlite` 的 Node.js，建議使用 Node.js 24。服務將雜湊、狀態、時間與工單 ID 存於服務帳號的 `~/.redmine-mcp/writes/operations.sqlite`。同一資料目錄、站台 URL、帳號、工具與操作鍵共用紀錄。成功紀錄保留七天，未決紀錄不自動過期。跨主機、刪除資料庫或超過保留期無法防止重送。
+
+遇到 `conflict` 或 `precheck_failed` 請重讀工單。遇到 `in_progress`、`unknown` 或 `replayed: true` 請核對工單及歷程，勿換鍵重送。程序中斷後，未完成的操作兩分鐘後顯示 unknown。送出成功仍須檢查 verified 與警告。省略選用參數維持原有操作方式。
 
 ## 前置需求
 
@@ -23,7 +63,7 @@
 ```
 
 依提示選擇安裝範圍。安裝由 GitHub 取得，無需自行 clone 或提供本機 marketplace 路徑。
-首次設定執行 `/redmine:redmine-setup`；工作流程指令為 `/redmine:redmine-issue-writing`、`/redmine:issue-code-consistency-check`、`/redmine:release-change-items`。
+首次設定執行 `/redmine:redmine-setup`。工作流程指令包括 `/redmine:redmine-issue-writing`、`/redmine:redmine-batch-update`、`/redmine:redmine-daily-brief`、`/redmine:issue-code-consistency-check` 和 `/redmine:release-change-items`。
 
 ## 安裝到 Codex
 
@@ -116,14 +156,13 @@ Claude Code 可在 `/plugin` 的 Installed 管理更新與移除；Codex 使用 
 
 ## GitHub Release
 
-發布前同步更新三個 plugin manifest、`redmine-mcp-node/package.json` 與 `redmine-mcp-node/package-lock.json` 的版本，以 `node scripts/check-plugin-release.mjs vMAJOR.MINOR.PATCH` 驗證，再將已驗證的提交與對應 tag 推送到 `main`。
+發布前同步更新三個 plugin manifest、`redmine-mcp-node/package.json` 及 `redmine-mcp-node/package-lock.json`。正式版標籤採 `vMAJOR.MINOR.PATCH`，候選版採 `vMAJOR.MINOR.PATCH-rc.N`，N 從 1 開始。以下指令僅檢查本機檔案。
 
 ```sh
-git tag -a v0.19.1 -m "Redmine plugin v0.19.1"
-git push origin v0.19.1
+node scripts/check-plugin-release.mjs v1.0.0-rc.1
 ```
 
-`vMAJOR.MINOR.PATCH` tag 會觸發 Release workflow。工作流程驗證 tag 位於 `main`、版本與資源一致，通過 Node 測試後建立 GitHub Release。安裝仍透過 plugin marketplace。範例版本請換成實際版本。
+推送版本標籤後，Release workflow 檢查目標提交是否已合併至 `main`、版本及資源是否一致，通過跨平台測試後才建立 GitHub Release。有相應的 `docs/<標籤>.md` 時一併附上版本說明。候選版標示為預發布，且不設為 Latest。兩個市集來源均追蹤 `main`，合併到該分支仍會影響從市集更新的使用者。
 
 若 tag 已推送但 Release 尚未建立，可在 Actions 手動執行 Release workflow，輸入既有 tag。
 

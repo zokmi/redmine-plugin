@@ -70,6 +70,207 @@ function withoutSchemaTitles(value) {
     .map(([key, field]) => [key, withoutSchemaTitles(field)]));
 }
 
+test('write verification refuses a different issue and never submits camelCase safety controls',async t=>{
+  const methods=[];
+  const client=await connect(t,['north'],(_,method)=>{
+    methods.push(method);
+    return ok({issue:{id:88,done_ratio:50}});
+  });
+  for (const extra of [{dryRun:true},{expectedUpdatedOn:'stale'},{idempotencyKey:'key'}]) {
+    await error(client,'update_issue',{issue_id:22,done_ratio:50,...extra},/參數/);
+  }
+  assert.deepEqual(methods,[]);
+  const result=await call(client,'update_issue',{issue_id:22,done_ratio:50});
+  assert.equal(result.updated,true);
+  assert.match(result.verified.error,/編號/);
+  assert.deepEqual(methods,['PUT','GET']);
+});
+
+test('dry runs reuse write validation and preview only requested fields without secrets', async t => {
+  const stamp = '2026-12-14T00:00:00Z';
+  const methods = [];
+  const client = await connect(t, ['north','south'], (_, method, path) => {
+    methods.push(method);
+    return path === '/users/current.json' ? ok({ user: { id: 5 } })
+      : ok({ issue: { id: 9, status: { id: 1 }, subject: 'hidden', updated_on: stamp } });
+  });
+  const preview = { dry_run: true, site: 'north', idempotency_key: 'key' };
+  const create = await call(client,'create_issue',{ ...baselineIssue, ...preview });
+  assert.deepEqual(create.defaults, { assigned_to_id: 5 });
+  assert.equal(create.status, 'preview');
+  const update = await call(client,'update_issue',{ ...preview, issue_id: 9, status_id: 2 });
+  assert.equal(update.updated_on, stamp);
+  assert.deepEqual(update.changes, [{ field: 'status_id', before: 1, after: 2 }]);
+  const note = await call(client,'add_issue_note',{ ...preview, issue_id: 9, notes: 'private text',
+    private_notes: true, uploads: [{ token: 'secret-token', filename: 'file.png' }] });
+  assert.deepEqual(note.note, { action: 'append', private: true });
+  assert.deepEqual(note.filenames, [wrapped('file.png')]);
+  assert.doesNotMatch(JSON.stringify(note), /private text|secret-token|hidden/);
+  await error(client,'create_issue',{ ...baselineIssue, dry_run: true }, /site|站台/);
+  await error(client,'create_issue',{ ...baselineIssue, ...preview, due_date: undefined }, /due_date/);
+  assert.deepEqual(methods, ['GET','GET','GET']);
+});
+
+test('stale and unreadable issues block writes, matching timestamps allow only the payload', async t => {
+  const stamp = '2026-12-14T00:00:00Z';
+  const writes = [];
+  const client = await connect(t, ['north'], (_, method, path, opts) => {
+    if (method === 'PUT') { writes.push(opts.body); return ok(); }
+    if (path.includes('/10.')) throw new TransportError('auth','denied',403);
+    return ok({ issue: { id: 9, updated_on: stamp } });
+  });
+  const args = { issue_id: 9, notes: 'hello', expected_updated_on: stamp };
+  assert.equal((await call(client,'update_issue',{ ...args, expected_updated_on: 'stale' })).status, 'conflict');
+  assert.equal((await call(client,'add_issue_note',{ ...args, issue_id: 10 })).status, 'precheck_failed');
+  assert.equal((await call(client,'add_issue_note',args)).note_added, true);
+  assert.deepEqual(writes, [{ issue: { notes: 'hello' } }]);
+});
+
+test('A1: Taipei midnight, paginated personal open issues, independent per-site IDs and status mapping', async t => {
+  const {briefDate} = await import('../dist/daily-brief.js');
+  const instant = new Date('2026-12-14T16:00:00Z');
+  assert.equal(briefDate('Asia/Taipei',instant).date,'2026-12-15');
+  assert.equal(briefDate('Asia/Taipei',new Date(+instant-1)).date,'2026-12-14');
+  assert.equal(briefDate('America/New_York',instant).date,'2026-12-14');
+  const today = briefDate('Asia/Taipei').date;
+  const requests=[];
+  const issue = (id,due_date) => ({id,due_date,subject:'<external>',status:{id:7,name:'QA'}});
+  const client = await connect(t,['north','south'],(site,method,path,{query})=>{
+    requests.push([site,method,path,query]);
+    if (site === 'south') return ok({total_count:1,offset:0,issues:[issue(1,null)]});
+    const issues = query.offset ? [issue(1,'2001-01-01')] : [issue(3,'2099-01-01'),issue(2,today)];
+    return ok({total_count:3,offset:query.offset,issues});
+  });
+  const report = await call(client,'list_issues',{daily_brief:true,time_zone:'Asia/Taipei',
+    verification_status_ids:{north:[7],south:[8]}});
+  assert.equal(report.complete,true);
+  assert.equal(report.total,4);
+  assert.equal(report.date,today);
+  assert.deepEqual(report.counts,{overdue:1,today:1,future:1,no_due_date:1,unknown:0});
+  assert.deepEqual(report.issues.map(r=>[r.site,r.id]),[['north',1],['north',2],['north',3],['south',1]]);
+  assert.equal(report.issues[0].subject,wrapped('&lt;external&gt;'));
+  assert.equal(report.sites.north.pending_verification,3);
+  assert.equal(report.sites.south.pending_verification,0);
+  assert.equal(requests.length,3);
+  for (const [,method,path,query] of requests) {
+    assert.equal(method,'GET');
+    assert.equal(path,'/issues.json');
+    assert.deepEqual(query,{assigned_to_id:'me',status_id:'open',sort:'id:desc',limit:100,offset:query.offset});
+  }
+});
+
+test('A2: distinguish unavailable dates and missing mappings, keep other sites and deduplicate',async t=>{
+  const details=[];
+  const client = await connect(t,['north','denied'],(site,method,path,{query})=>{
+    if (site==='denied') throw new TransportError('auth','denied',403);
+    if (path!=='/issues.json') {
+      details.push([method,path]);
+      if (path==='/issues/2.json') return ok({issue:{id:2,due_date:null}});
+      throw new TransportError('auth','denied',403);
+    }
+    const rows = query.offset ? [{id:2},{id:3,due_date:'2026-02-29'}] :
+      [{id:1,status:{id:7,name:'待驗證'}},{id:2}];
+    return ok({offset:query.offset,total_count:4,issues:rows});
+  });
+  const report=await call(client,'list_issues',{daily_brief:true});
+  assert.equal(report.complete,false);
+  assert.equal(report.sites.denied.complete,false);
+  assert.match(report.sites.denied.warnings.join(''),/權限/);
+  assert.equal(report.sites.north.pending_verification,null);
+  assert.equal(report.total,3);
+  assert.equal(report.counts.unknown,2);
+  assert.equal(report.counts.no_due_date,1);
+  assert.equal(Object.values(report.counts).reduce((a,b)=>a+b),report.total);
+  assert.ok(report.issues.every(r=>r.pending_verification===null));
+  assert.deepEqual(details,[['GET','/issues/1.json'],['GET','/issues/2.json']]);
+});
+
+test('daily brief retains first page on timeout and rejects invalid combinations before network',async t=>{
+  let calls=0;
+  const client=await connect(t,['north'],(_,method,path,{query})=>{
+    calls++;
+    if (query.offset) return new Promise(()=>{});
+    return ok({offset:0,total_count:2,issues:[{id:10,due_date:null}]});
+  },{fanoutTimeoutMs:50});
+  for (const args of [{time_zone:'bad/zone'},{verification_status_ids:{other:[3]}},{status_id:'closed'},
+    {daily_brief:false,time_zone:'UTC'},{similar_to:'query'},{count_only:true}]) {
+    await error(client,'list_issues',{daily_brief:true,...args},/daily_brief|time_zone|verification_status_ids/);
+  }
+  assert.equal(calls,0);
+  const result=await call(client,'list_issues',{daily_brief:true,site:'north'});
+  assert.equal(result.total,1);
+  assert.equal(result.complete,false);
+  assert.equal(result.sites.north.total_count,2);
+  assert.match(result.sites.north.warnings.join(''),/逾時/);
+});
+
+test('D1: same-site project search compares wording, codes and closed issues without writing', async t => {
+  const requests = [];
+  const issue = (id,subject,project=12) => ({ id,subject,project:{id:project},status:{id:id===5?3:1,name:'external'} });
+  const pages = [
+    [issue(9,'付款作業 E401'),issue(8,'登入失敗 E401',99),issue(7,'無關主旨')],
+    [issue(6,'登入失敗 E502'),issue(5,'帳號登錄異常 E401'),issue(4,'登入失敗 E401 <tag>')],
+  ];
+  const client = await connect(t,['north','south'],(site,method,path,{query})=>{
+    requests.push([site,method,path,query]);
+    if (path === '/projects/demo.json') return ok({project:{id:12}});
+    if (path === '/issue_statuses.json') return ok({issue_statuses:[{id:3,is_closed:true},{id:1,is_closed:false}]});
+    return ok({offset:query.offset,total_count:6,issues:pages[query.offset/3]});
+  });
+  const args = {site:'north',project_id:'demo',similar_to:'帳號登入失敗 E401'};
+  const {sites} = await call(client,'list_issues',args);
+  assert.deepEqual(Object.keys(sites),['north']);
+  const result = sites.north;
+  const ids = result.issues.map(r=>r.id);
+  assert.ok(ids.slice(0,3).includes(5));
+  assert.ok(ids.includes(9) && ids.indexOf(5)<ids.indexOf(9));
+  assert.ok(!ids.includes(8) && !ids.includes(7));
+  assert.equal(result.issues.find(r=>r.id===5).is_closed,true);
+  assert.ok(result.issues.find(r=>r.id===6).differences.includes('代碼不同'));
+  assert.match(result.issues.find(r=>r.id===4).subject,/&lt;tag&gt;/);
+  assert.equal(result.complete,false);
+  assert.equal(result.scanned,5);
+  assert.equal(result.pages,2);
+  assert.equal(requests.length,4);
+  for (const [site,method,path,query] of requests) {
+    assert.equal(site,'north');
+    assert.equal(method,'GET');
+    if (path === '/issues.json') {
+      assert.equal(query.status_id,'*');
+      assert.equal(query.project_id,12);
+      assert.equal(query.similar_to,undefined);
+    }
+  }
+  for (const extra of [{site:null},{project_id:null},{project_id:'..'},{similar_to:' '},{status_id:'open'},{fields:['id']}]) {
+    await error(client,'list_issues',{...args,...extra},/similar_to/);
+  }
+  assert.equal(requests.length,4);
+});
+
+test('D2: missing permissions, page failures, incomplete pagination and timeouts never imply no duplicates', async t => {
+  const args={site:'north',project_id:'12',similar_to:'匯出報表'};
+  const row=id=>({id,project:{id:12},subject:'報表匯出報表',status:{name:'done',is_closed:true}});
+  for (const mode of ['permission','partial','timeout','cap','missing','empty','complete']) {
+    let requests=0;
+    const client = await connect(t,['north'],(_,method,path,{query})=>{
+      requests++;
+      assert.equal(method,'GET');
+      if (mode==='timeout') return new Promise(()=>{});
+      if (mode==='permission' || (mode==='partial' && query.offset>0)) throw new TransportError('auth','denied',403);
+      if (mode==='missing') return ok({issues:[],offset:0});
+      if (mode==='empty') return ok({issues:[],offset:0,total_count:0});
+      if (mode==='complete') return ok({issues:Array.from({length:8},(_,i)=>row(i+1)),offset:0,total_count:8});
+      return ok({issues:[row(query.offset+1)],offset:query.offset,total_count:12});
+    },{fanoutTimeoutMs:mode==='timeout'?30:2000});
+    const result=(await call(client,'list_issues',args)).sites.north;
+    assert.equal(result.complete,['empty','complete'].includes(mode),mode);
+    assert.equal(result.warnings.length===0,result.complete);
+    if (mode==='partial') assert.equal(result.issues.length,1);
+    if (mode==='cap') assert.equal(requests,5);
+    if (mode==='complete') assert.deepEqual(result.issues.map(r=>r.id),[8,7,6,5,4]);
+  }
+});
+
 test('MCP tools/list preserves the sixteen migrated contracts with the current journal inputs and feature guidance', async (t) => {
   const closed = [];
   const client = await connect(t, ['north', 'south'], () => assert.fail('Unexpected network request'), { closed });
@@ -78,6 +279,17 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.deepEqual(tools.map((tool) => tool.name), expected.map((tool) => tool.name));
   // Check the additional optional inputs separately from the captured fixture.
   const current = withoutSchemaTitles(tools);
+  for (const name of ['create_issue','update_issue','add_issue_note']) {
+    const props = current.find(tool => tool.name === name).inputSchema.properties;
+    assert.equal(props.dry_run.default, false);
+    assert.equal(props.dry_run.type, 'boolean');
+    delete props.dry_run;
+    for (const key of ['idempotency_key', ...(name === 'create_issue' ? [] : ['expected_updated_on'])]) {
+      assert.equal(props[key].default, null);
+      assert.equal(props[key].anyOf[0].type, 'string');
+      delete props[key];
+    }
+  }
   for (const name of ['list_issues','list_projects','list_trackers','list_issue_statuses','list_priorities']) {
     const props = current.find(tool => tool.name === name).inputSchema.properties;
     assert.deepEqual(props.output.enum, ['rows','table']);
@@ -111,6 +323,13 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.equal(attachmentFields.output.default, 'rows');
   for (const name of ['fields', 'limit', 'offset', 'output']) delete attachmentFields[name];
   const listFields = current.find(({ name }) => name === 'list_issues').inputSchema.properties;
+  assert.equal(listFields.daily_brief.default,false);
+  assert.equal(listFields.time_zone.default,null);
+  assert.equal(listFields.verification_status_ids.anyOf[0].additionalProperties.items.minimum,1);
+  for (const field of ['daily_brief','time_zone','verification_status_ids']) delete listFields[field];
+  assert.equal(listFields.similar_to.default,null);
+  assert.equal(listFields.similar_to.anyOf[0].type,'string');
+  delete listFields.similar_to;
   assert.equal(listFields.count_only.type,'boolean');
   assert.equal(listFields.count_only.default,false);
   delete listFields.count_only;

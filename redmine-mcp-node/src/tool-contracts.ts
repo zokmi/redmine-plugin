@@ -4,6 +4,14 @@ export const featureDataLocation = '資料表與關聯寫在資料工作的承�
 export const listColumns = ['id', 'subject', 'status', 'tracker', 'assigned_to', 'updated_on'] as const;
 const detailColumns = [...listColumns, 'project', 'priority', 'author', 'parent_id', 'done_ratio', 'start_date', 'due_date', 'created_on'] as const;
 export const defaultJournalLimit = 20;
+const writeOptions = {
+  dry_run: defaulted(boolean('只預覽，不寫入或保留操作鍵。'), false),
+  idempotency_key: nullable(string('每次操作使用唯一鍵，重試沿用。unknown 時先核對，勿換鍵重送。'), { parseJsonStrings: false }),
+};
+const editOptions = {
+  ...writeOptions,
+  expected_updated_on: nullable(string('送出前比對原單 updated_on，衝突即停止。'), { parseJsonStrings: false }),
+};
 
 // The tools/list contract test covers both the captured legacy schema and its intentional revisions.
 const exactName = nullable(string('精確比對原名，保留所有同名結果。'), { parseJsonStrings: false });
@@ -102,6 +110,10 @@ export const contracts = {
       tracker_id: nullable(integer('追蹤標籤 id。')),
       assigned_to_id: nullable(string('user id，me 表示自己。')),
       subject_keyword: nullable(string('主旨模糊比對（subject=~關鍵字）。')),
+      daily_brief: defaulted(boolean('按期限彙整本人未結案工單，省略 site 查全站。僅搭配 site、time_zone、verification_status_ids。'), false),
+      time_zone: nullable(string('每日摘要使用者時區，例如 Asia/Taipei。省略使用服務本機時區。')),
+      verification_status_ids: nullable(dictionary('每日摘要各站待驗證狀態 ID 清單，未設定不推測。',list(integer('',{minimum:1})))),
+      similar_to: nullable(string('開單前以主旨查重，必填 site 與 project_id。含結案單，最多掃描 500 筆並列前 5 筆。complete=false 代表搜尋不完整。不可併用其他篩選或輸出模式。'), { parseJsonStrings: false }),
       custom_field_filters: nullable(dictionary('欄位 id 對應比對值，轉 cf_<id>=值。', string())),
       sort: nullable(string('排序欄位，例如 updated_on:desc。')),
       offset: defaulted(integer('起始位置。'), 0),
@@ -139,6 +151,7 @@ export const contracts = {
     description: '在指定站建立一張工單。先讀 redmine-issue-writing 或 ~/.redmine-issue-guides/SKILL.md 的單別與階段骨架，確認專案與欄位。建單授權只涵蓋建單，依 next_step 執行已獲授權的後續工作。以 verified 確認實際結果，有 warning 勿回報完成。',
     annotations: WRITE,
     fields: {
+      ...writeOptions,
       compact_verification: compactVerification,
       project_id: string('專案 identifier 或數字 id（必填）。'),
       subject: string('主旨（必填）。'),
@@ -160,6 +173,7 @@ export const contracts = {
     description: '在指定站更新一張工單，只送提供的欄位。updated 與 fields 只表示已送出，實際結果看 verified。ignored 為未套用欄位，有 warning 勿回報完成。',
     annotations: WRITE,
     fields: {
+      ...editOptions,
       compact_verification: compactVerification,
       issue_id: integer('要更新的 issue 編號（必填）。'),
       site: writeSite,
@@ -183,6 +197,7 @@ export const contracts = {
     description: '這會實際寫入指定站台，在既有 issue 上新增一則註解，並通知關注者。',
     annotations: WRITE,
     fields: {
+      ...editOptions,
       issue_id: integer('issue 編號。'),
       notes: string('不可空白。實作／除錯／測試須獲回覆授權，只列實際驗證與未驗證項目，驗收以概述為準。摘要、根因及實作留開發報告。另獲授權的診斷（stage=diagnose）或評估（stage=assess）用對應格式。新需求評估與修正用 update_issue 更新概述。' + featureDataLocation),
       site: writeSite,

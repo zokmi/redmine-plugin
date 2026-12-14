@@ -12,7 +12,7 @@
         "repo": "zokmi/redmine-plugin",
         "ref": "main"
       },
-      "description": "Redmine MCP 與三個工作流程技能"
+      "description": "Redmine MCP、每日摘要、工單查重與批次更新、異動查核及版更整理"
     }
   ]
 }
