@@ -108,6 +108,9 @@ function npm.cmd {
     }
 }`);
   await writeFile(script, fixtureScript);
+  const inheritance = await readFile(resolve('../scripts/token-inheritance.ps1'), 'utf8');
+  await writeFile(join(root, 'scripts', 'token-inheritance.ps1'), inheritance +
+    '\nfunction Send-RedmineEnvironmentChange { return $true }\n');
   await copyFile(resolve('../scripts/doctor.ps1'), join(root, 'scripts', 'doctor.ps1'));
   const s = createServer().listen(0, '127.0.0.1'); await once(s, 'listening'); const port = s.address().port; await new Promise(r => s.close(r));
   const config = join(root, '使用者設定.toml'); const fixture = 'download_dir = "unused-legacy-setting"\n[sites.test]\nurl = "https://example.invalid"\napi_key = "fixture-key"\n'; await writeFile(config, fixture);
@@ -236,7 +239,8 @@ await import('./dist/cli.js');
   await writeFile(manifest, JSON.stringify(state));
   await t.test('doctor verifies an owned listener with an authenticated MCP initialize', async () => {
     const doctor = (expected, extra) => run(process.execPath, [join(sourceNode, 'dist', 'cli.js'), 'doctor'], expected, extra);
-    assert.match(await doctor(0), /^HEALTHY\b/);
+    assert.match(await doctor(0), /^HEALTHY\b.*ENV_REFRESH_SENT/);
+    assert.match(await doctor(0, {REDMINE_MCP_LOCAL_TOKEN:'b'.repeat(32)}), /^HEALTHY\b.*TOKEN_OVERRIDE/);
     assert.match(await doctor(1, {INSTALL_FIXTURE_USER_TOKEN:'b'.repeat(32)}), /^AUTHENTICATED_PROBE_FAILED\b/);
     const {envHash, ...beforeMigration} = state;
     await writeFile(manifest, JSON.stringify(beforeMigration));

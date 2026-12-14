@@ -28,7 +28,16 @@ try {
 } catch {
     $status = $_.Exception.Message
 }
+$suffix = ''
+if ($status -is [array] -and $status.Count -eq 2 -and $status[0] -in @('HEALTHY','RECOVERED')) {
+    $suffix = switch ($status[1]) {
+        'ENV_REFRESH_SENT' { ' ENV_REFRESH_SENT. Process token missing. Windows notified. Fully exit and reopen the MCP host from Start.' }
+        'ENV_REFRESH_FAILED' { ' ENV_REFRESH_FAILED. Process token missing. Save work and sign out and back in.' }
+        'TOKEN_OVERRIDE' { ' TOKEN_OVERRIDE. Process and user tokens differ. Check the host override. No environment changes made.' }
+    }
+    if ($suffix) { $status = $status[0] }
+}
 if ($status -isnot [string] -or -not $messages.ContainsKey($status)) { $status = 'DOCTOR_FAILED' }
-Write-Output "$($status): $($messages[$status])"
+Write-Output "$($status): $($messages[$status])$suffix"
 if ($status -in @('HEALTHY','RECOVERED')) { exit 0 }
 exit 1

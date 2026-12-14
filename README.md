@@ -60,11 +60,19 @@ Windows 附件目錄與其中的檔案必須由執行服務的使用者擁有。
 
 服務安裝於目前使用者的 `%LOCALAPPDATA%\redmine-mcp\service`。Node.js worker 退出後，共用端點會在兩秒後重啟 worker。復原期間端點回傳 HTTP 503。既有自動化可繼續使用 `-UseNode`。`-Restart` 會重啟已安裝的引擎；從 Python 升級時請執行不加參數的安裝命令。
 
-當 agent 發現 MCP 的 `ECONNREFUSED`、重連失敗或啟動逾時時，使用 `redmine-doctor` skill 執行診斷。Windows 可以從已安裝 plugin 直接執行：
+當 agent 發現 MCP 缺少 `REDMINE_MCP_LOCAL_TOKEN`、`ECONNREFUSED`、重連失敗或啟動逾時時，使用 `redmine-doctor` skill 執行診斷。Windows 請從發生問題的宿主執行，另開的終端可能繼承不同的環境。
 
 ```powershell
 & '<已安裝 plugin 根目錄>/scripts/doctor.ps1'
 ```
+
+Windows 安裝、重啟或 Doctor 驗證服務成功後，會比對使用者與呼叫行程的 Redmine 本機權杖。首次寫入權杖由 Windows 通知。服務顯示 `HEALTHY` 或 `RECOVERED` 時仍請查看附註。
+
+- `ENV_REFRESH_SENT` 表示使用者權杖有效，但行程缺值。外掛已廣播一次 `WM_SETTINGCHANGE`（Environment）。這無法更新執行中的 Orca，也無法確認 Explorer 已重載。請完全退出 Orca，從開始功能表再開啟並重連。
+- `ENV_REFRESH_FAILED` 表示廣播失敗或逾時。請儲存工作後登出 Windows 再登入。
+- `TOKEN_OVERRIDE` 表示行程已有不同值。請檢查宿主啟動設定。外掛不廣播，也不覆寫該值。
+
+繼承檢查不會重建權杖或改寫登錄。Doctor 找不到有效使用者權杖時仍回報 `TOKEN_UNAVAILABLE`。
 
 Node CLI 也提供 `node '<套件絕對路徑>/dist/cli.js' doctor`。Doctor 會檢查部署紀錄、程序身分、監聽連接埠及 MCP 授權初始化。服務已健康時回報結果；確認已安裝服務停止且連接埠空閒時，自動啟動同一份服務並驗證。已登錄程序仍在，但未監聽或持續回應 502／503 時，doctor 會核對啟動身分及設定後重啟同一部署。遇到外部程序占用、PID 重用、權杖或設定不相容時，回報具體原因並結束。Agent 在成功後重新連線，以 `get_current_user` 驗證再接續任務。
 

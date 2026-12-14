@@ -27,7 +27,7 @@ for (const skill of ['redmine-issue-writing', 'issue-code-consistency-check', 'r
 }
 for (const file of [
   'scripts/install-local-service.ps1', 'scripts/validate-service-config.mjs',
-  'scripts/validate-service-config.py', 'scripts/doctor.ps1',
+  'scripts/validate-service-config.py', 'scripts/doctor.ps1', 'scripts/token-inheritance.ps1',
   'skills/issue-code-consistency-check/scripts/collect_issue_changes.mjs',
   'skills/issue-code-consistency-check/scripts/consistency_gate.mjs',
   'skills/issue-code-consistency-check/references/bdd-write-gate.md',
