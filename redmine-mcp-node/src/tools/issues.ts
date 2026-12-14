@@ -7,6 +7,9 @@ import { clampLimit, fanOut, redactSiteSecret, requestJson, requestObject, type 
 import { contracts, defaultJournalLimit, featureDataLocation, listColumns } from '../tool-contracts.js';
 import { ToolError, type ToolRegistry } from '../tool-registry.js';
 import { TransportError } from '../transport.js';
+import { safeWrite } from '../safe-write.js';
+import { searchSimilar } from '../similar-issues.js';
+import { dailyBrief } from '../daily-brief.js';
 
 const ALLOWED_INCLUDES = ['journals', 'attachments', 'relations', 'children', 'watchers'];
 const MAX_TOTAL_ROWS = 200;
@@ -37,8 +40,34 @@ function selectIssueColumns(raw: JsonObject, fields: string[]): JsonObject {
 export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeoutMs?: number): void {
   const snapshots = journalSnapshots(sites);
   tools.register(contracts.list_issues, async ({
-    site, limit, output, count_only, ids_only, subjects_only, fields, subject_keyword: subject, custom_field_filters: filters, ...queryFields
+    daily_brief, time_zone, verification_status_ids,
+    site, limit, output, count_only, ids_only, subjects_only, fields, subject_keyword: subject, similar_to: similar, custom_field_filters: filters, ...queryFields
   }, signal) => {
+    if (daily_brief) {
+      const {offset,...extra} = queryFields;
+      if (output !== 'rows' || count_only || ids_only || subjects_only || fields || subject != null || filters ||
+          similar != null || limit !== 25 || offset !== 0 || Object.values(extra).some(value => value != null)) {
+        throw new ToolError('daily_brief 不可搭配其他篩選、分頁或輸出模式');
+      }
+      return dailyBrief(sites.resolve(site),time_zone,verification_status_ids,signal,timeoutMs);
+    }
+    if (time_zone != null || verification_status_ids != null) throw new ToolError('摘要參數需要 daily_brief=true');
+    if (similar != null) {
+      const {project_id, offset, ...extra} = queryFields;
+      if (!site?.trim() || !project_id || !/^[a-zA-Z0-9_-]+$/.test(project_id)) {
+        throw new ToolError('similar_to 需要明確 site 和 project_id');
+      }
+      if (!similar.trim() || similar.length > 1024) throw new ToolError('similar_to 需要 1 至 1024 字元的主旨');
+      if (output !== 'rows' || count_only || ids_only || subjects_only || fields || subject != null || filters ||
+          limit !== 25 || offset !== 0 || Object.values(extra).some(value => value != null)) {
+        throw new ToolError('similar_to 不可搭配其他篩選、分頁或輸出模式');
+      }
+      const result = await fanOut(sites.resolve(site), (target, inner) =>
+        searchSimilar(target, project_id, similar, inner), {signal,timeoutMs});
+      const data = object(result.payload[site]);
+      return {sites:{[site]:data.complete === undefined ?
+        {project_id,complete:false,issues:[],warnings:[data.error ?? '搜尋失敗']} : data}};
+    }
     if (count_only && output === 'table') throw new ToolError('count_only 不可併用 table');
     if (count_only && (ids_only || subjects_only || fields)) throw new ToolError('count_only 不可併用 ids_only、subjects_only 或 fields');
     if (ids_only && subjects_only) throw new ToolError('ids_only 與 subjects_only 請擇一使用');
@@ -138,30 +167,27 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     return { issue_id, found_in: result.foundIn, sites: result.payload };
   });
 
-  tools.register(contracts.create_issue, async ({ site, uploads, compact_verification, ...fields }, signal) => {
+  tools.register(contracts.create_issue, async (args, signal) => {
+    const { site, uploads, compact_verification, ...fields } = args;
     const [siteName, target] = sites.resolveForWrite(site);
     if (!fields.subject.trim()) throw new ToolError('subject 不可為空白');
     const issue = issuePayload(fields);
     const attached = attachUploads(issue, uploads);
-    if (fields.assigned_to_id == null) {
-      const { user } = await requestObject(target, 'GET', '/users/current.json', { signal });
-      const id = object(user).id;
-      if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) {
-        throw new ToolError('Redmine 未回傳有效的當前帳號 ID，無法指派負責人');
-      }
-      issue.assigned_to_id = id;
-    }
-    const raw = await requestObject(target, 'POST', '/issues.json', { signal, body: { issue } })
-      .finally(() => snapshots.invalidate(target));
-    const created = object(raw.issue);
-    const verified = verifyPayload(issue, created, compact_verification);
-    return {
-      site: siteName, id: created.id ?? null, subject: wrapUntrusted(created.subject),
-      uploads: attached, verified, next_step: createNextStep, ...warningFor(verified, compact_verification),
-    };
+    return safeWrite({ tool: 'create_issue', siteName, target, signal, issue,
+      defaultAssignee: fields.assigned_to_id == null }, args, async () => {
+      const raw = await requestObject(target, 'POST', '/issues.json', { signal, body: { issue } })
+        .finally(() => snapshots.invalidate(target));
+      const created = object(raw.issue);
+      const verified = verifyPayload(issue, created, compact_verification);
+      return {
+        site: siteName, id: created.id ?? null, subject: wrapUntrusted(created.subject),
+        uploads: attached, verified, next_step: createNextStep, ...warningFor(verified, compact_verification),
+      };
+    });
   });
 
-  tools.register(contracts.update_issue, async ({ issue_id, site, notes, uploads, compact_verification, ...fields }, signal) => {
+  tools.register(contracts.update_issue, async (args, signal) => {
+    const { issue_id, site, notes, uploads, compact_verification, ...fields } = args;
     const [siteName, target] = sites.resolveForWrite(site);
     const issue = issuePayload(fields);
     if (notes?.trim()) issue.notes = notes;
@@ -170,36 +196,46 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
     if (!keys.length) throw new ToolError('至少要提供一個要更新的欄位');
     const path = `/issues/${issue_id}.json`;
     const affectedIssue = keys.some(key => hierarchyFields.has(key)) ? undefined : issue_id;
-    await requestJson(target, 'PUT', path, { signal, body: { issue } })
-      .finally(() => snapshots.invalidate(target, affectedIssue, keys.includes('subject')));
-    const unchecked = uncheckedFields(issue, keys);
-    let verified: ReturnType<typeof verifyPayload>;
-    if (keys.length === unchecked.length) {
-      verified = { applied: [], ignored: [], unchecked };
-    } else {
-      try {
-        const raw = await requestObject(target, 'GET', path, { signal });
-        verified = verifyPayload(issue, object(raw.issue), compact_verification, unchecked);
-      } catch (error) {
-        // The update succeeded. Keep the write result even when the later verification fails.
-        const detail = error instanceof TransportError
-          ? redactSiteSecret(error.message, target.settings)
-          : '查詢此站台時發生非預期錯誤';
-        verified = { error: `寫入已送出，但回查以確認結果時失敗：${detail}`, unchecked };
+    return safeWrite({ tool: 'update_issue', siteName, target, signal, issue,
+      id: issue_id }, args, async () => {
+      await requestJson(target, 'PUT', path, { signal, body: { issue } })
+        .finally(() => snapshots.invalidate(target, affectedIssue, keys.includes('subject')));
+      const unchecked = uncheckedFields(issue, keys);
+      let verified: ReturnType<typeof verifyPayload>;
+      if (keys.length === unchecked.length) {
+        verified = { applied: [], ignored: [], unchecked };
+      } else {
+        try {
+          const raw = await requestObject(target, 'GET', path, { signal });
+          const actual = object(raw.issue);
+          verified = (actual.id !== undefined || args.idempotency_key != null) && actual.id !== issue_id
+            ? { error: '寫入已送出，但回查工單編號不符，請核對原單，勿重送。', unchecked }
+            : verifyPayload(issue, actual, compact_verification, unchecked);
+        } catch (error) {
+          // The update succeeded. Keep the write result even when the later verification fails.
+          const detail = error instanceof TransportError
+            ? redactSiteSecret(error.message, target.settings)
+            : '查詢此站台時發生非預期錯誤';
+          verified = { error: `寫入已送出，但回查以確認結果時失敗：${detail}`, unchecked };
+        }
       }
-    }
-    return {
-      site: siteName, issue_id, updated: true, fields: keys, verified, ...warningFor(verified, compact_verification),
-    };
+      return {
+        site: siteName, issue_id, updated: true, fields: keys, verified, ...warningFor(verified, compact_verification),
+      };
+    });
   });
 
-  tools.register(contracts.add_issue_note, async ({ issue_id, site, notes, private_notes, uploads }, signal) => {
+  tools.register(contracts.add_issue_note, async (args, signal) => {
+    const { issue_id, site, notes, private_notes, uploads } = args;
     const [siteName, target] = sites.resolveForWrite(site);
     if (!notes.trim()) throw new ToolError('notes 不可為空白');
     const issue: JsonObject = { notes, ...(private_notes && { private_notes }) };
     const attached = attachUploads(issue, uploads);
-    await requestJson(target, 'PUT', `/issues/${issue_id}.json`, { signal, body: { issue } })
-      .finally(() => snapshots.invalidate(target, issue_id));
-    return { site: siteName, issue_id, note_added: true, uploads: attached };
+    return safeWrite({ tool: 'add_issue_note', siteName, target, signal, issue,
+      id: issue_id }, args, async () => {
+      await requestJson(target, 'PUT', `/issues/${issue_id}.json`, { signal, body: { issue } })
+        .finally(() => snapshots.invalidate(target, issue_id));
+      return { site: siteName, issue_id, note_added: true, uploads: attached };
+    });
   });
 }

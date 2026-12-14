@@ -4,7 +4,8 @@ import { readFile } from 'node:fs/promises';
 const root = new URL('../', import.meta.url);
 const readJson = async path => JSON.parse(await readFile(new URL(path, root), 'utf8'));
 const tag = process.argv[2] ?? '';
-assert.match(tag, /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/, 'Expected vMAJOR.MINOR.PATCH');
+assert.match(tag, /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-rc\.[1-9]\d*)?$/,
+  'Expected vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N starting at rc.1');
 const version = tag.slice(1);
 
 for (const path of ['plugin.json', '.claude-plugin/plugin.json', '.codex-plugin/plugin.json']) {
@@ -12,7 +13,17 @@ for (const path of ['plugin.json', '.claude-plugin/plugin.json', '.codex-plugin/
   assert.equal(manifest.version, version, path);
   if (manifest.mcpServers) {
     const config = await readJson(manifest.mcpServers);
-    assert.equal(config.mcpServers?.redmine?.url, 'http://127.0.0.1:18765/mcp', path);
+    const service = config.mcpServers?.redmine;
+    assert.equal(service?.url, 'http://127.0.0.1:18765/mcp', path);
+    if (path === '.claude-plugin/plugin.json') {
+      assert.equal(service.type, 'http', path);
+      assert.equal(service.headers?.Authorization, 'Bearer ${REDMINE_MCP_LOCAL_TOKEN}', path);
+    }
+    if (path === '.codex-plugin/plugin.json') {
+      assert.equal(service.bearer_token_env_var, 'REDMINE_MCP_LOCAL_TOKEN', path);
+    }
+  } else {
+    assert.equal(path, 'plugin.json', 'Missing MCP configuration in ' + path);
   }
 }
 const pkg = await readJson('redmine-mcp-node/package.json');
@@ -22,10 +33,11 @@ assert.equal(lock.version, version, 'npm lock');
 for (const key of ['name', 'version', 'engines', 'dependencies', 'devDependencies']) {
   assert.deepEqual(lock.packages[''][key], pkg[key], `npm lock root: ${key}`);
 }
-for (const skill of ['redmine-issue-writing', 'issue-code-consistency-check', 'release-change-items', 'redmine-setup', 'redmine-doctor']) {
+for (const skill of ['redmine-issue-writing', 'redmine-batch-update', 'redmine-daily-brief', 'issue-code-consistency-check', 'release-change-items', 'redmine-setup', 'redmine-doctor']) {
   await readFile(new URL(`skills/${skill}/SKILL.md`, root));
 }
 for (const file of [
+  'skills/redmine-batch-update/scripts/batch.mjs',
   'scripts/install-local-service.ps1', 'scripts/validate-service-config.mjs',
   'scripts/validate-service-config.py', 'scripts/doctor.ps1', 'scripts/token-inheritance.ps1',
   'skills/issue-code-consistency-check/scripts/collect_issue_changes.mjs',

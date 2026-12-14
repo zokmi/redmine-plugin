@@ -233,6 +233,18 @@ function formattedIgnoredValue(value: unknown): unknown {
   return value ?? null;
 }
 
+export function previewChanges(payload: JsonObject, current?: JsonObject): JsonObject[] {
+  const changes: JsonObject[] = [];
+  for (const [field, sent] of Object.entries(payload)) {
+    if (!comparable.has(field)) continue;
+    if (!current) changes.push({ field, after: formattedIgnoredValue(sent) });
+    else for (const diff of checkedValue(field, sent, current)) {
+      changes.push({ field: diff.field, before: formattedIgnoredValue(diff.actual), after: formattedIgnoredValue(diff.sent) });
+    }
+  }
+  return changes;
+}
+
 export function verifyPayload(payload: JsonObject, issue: JsonObject, compact = false, knownUnchecked?: string[]): Verification {
   const unchecked = knownUnchecked ?? [];
   if (!Object.keys(issue).length) {

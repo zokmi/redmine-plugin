@@ -5,6 +5,20 @@ description: 當使用者要開單、撰寫或整理 Redmine 臭蟲（bug）、�
 
 # 撰寫 Redmine 單子
 
+## 開單前查重
+
+- 要建立新單時，確認站台、專案與主旨後，先用 list_issues 的 similar_to 傳入擬定主旨，明確填 site 及 project_id。保留功能名稱與錯誤碼，省略其他篩選。若工具未提供 similar_to，請說明無法執行此查重，不把普通清單當作查重結果。
+- 讀取 sites[站台]，說明搜尋範圍、scanned、total_count。complete 不是 true 時標註「搜尋不完整」及 warnings，不可推論沒有重複單。完整搜尋也只涵蓋帳號可見的主旨。
+- 列出最多五筆候選的單號、主旨、狀態、相似理由與差異。is_closed=true 標「已結案」，null 標「結案狀態未知」。同碼不代表同問題，必要時在原站用 get_issue 比對概述、重現步驟與功能位置。
+- 查重只提供建議，不寫入、不自行合併、留言或關單。若可能重複且使用者尚未決定如何處理，先呈現差異讓使用者選擇。已獲明確指示仍要建單時，依原有開單流程執行。
+
+## 安全寫入
+
+- 先核對目前連線工具的輸入結構。預覽需有 dry_run，防重送需有 idempotency_key，更新與留言還需有 expected_updated_on。缺少所需欄位或無法確認時停止該操作。舊服務可能忽略未知參數而直接寫入，不可用寫入工具試探支援性。
+- 已獲寫入授權且工具支援時，開單、更新、留言先以 dry_run=true 預覽，核對站台、目標、預設指派及異動。單純預覽不呼叫 upload_attachment。不得把預覽當作已送出。
+- 編輯時比對原先讀到的 updated_on 與預覽。若不同，重讀並重新檢視。正式送出帶入一致的 expected_updated_on。每次操作產生獨立 idempotency_key，重試沿用相同鍵、內容與原時間。
+- conflict 或 precheck_failed 時停止並核對。in_progress、unknown 或 replayed 時查原操作及歷程，不換鍵重送。sent 仍須檢查 verified、warning 與未驗證項目。
+
 ## 依既有工單實作
 
 - 只查指定章節可用 `get_issue(description_section="驗收標準")`，填標題原文。重名、未找到或格式混用時讀全文核對。

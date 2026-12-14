@@ -210,6 +210,16 @@ export function bindToolRegistry(mcp: McpServer, redact: (text: string) => strin
           outputSchema: { type: 'object', additionalProperties: true },
         },
         run(args, signal) {
+          // Unknown inputs are otherwise ignored for legacy clients. Never silently
+          // discard a misspelled safety control and proceed with a real write.
+          if (Object.hasOwn(fields, 'dry_run')) {
+            for (const key of Object.keys(args)) {
+              if (!Object.hasOwn(fields, key) && /^(dryrun|expectedupdatedon|idempotencykey|preview)$/.test(
+                key.replace(/[-_\s]/g, '').toLowerCase())) {
+                throw new ToolError('寫入保護參數不正確，請依工具欄位使用 dry_run、expected_updated_on 或 idempotency_key');
+              }
+            }
+          }
           const parsed: JsonObject = { ...defaults };
           for (const { key, field, reuse } of inputs) {
             const supplied = Object.hasOwn(args, key);
