@@ -1,4 +1,5 @@
 import type { Settings, SiteSettings } from './config.js';
+import { QueryLimiter } from './query-limiter.js';
 import { isObject, neutralizeUntrustedMarkers, pythonRepr, type JsonObject } from './formatting.js';
 import { ToolError } from './tool-registry.js';
 import { createTransport, TransportError, type JsonOptions, type JsonResponse, type RedmineTransport } from './transport.js';
@@ -12,6 +13,7 @@ export type TransportFactory = (site: SiteSettings) => RedmineTransport;
 export interface Site {
   readonly settings: SiteSettings;
   readonly transport: RedmineTransport;
+  readonly queries?: QueryLimiter;
 }
 
 export interface SiteRegistry {
@@ -27,7 +29,8 @@ export function createSiteRegistry(settings: Settings, factory: TransportFactory
   function close() {
     if (closed) return;
     closed = true;
-    for (const { transport } of sites.values()) {
+    for (const { transport, queries } of sites.values()) {
+      queries?.close();
       try {
         transport.close();
       } catch {
@@ -37,7 +40,7 @@ export function createSiteRegistry(settings: Settings, factory: TransportFactory
   }
   try {
     for (const [name, site] of settings.sites) {
-      sites.set(name, { settings: site, transport: factory(site) });
+      sites.set(name, { settings: site, transport: factory(site), queries: new QueryLimiter(site.maxConcurrentQueries) });
     }
   } catch (error) {
     close();
@@ -91,7 +94,8 @@ function httpErrorMessage(error: TransportError, path: string, site: SiteSetting
 
 export async function requestJson(site: Site, method: string, path: string, options: JsonOptions): Promise<JsonResponse> {
   try {
-    return await site.transport.json(method, path, options);
+    const send = () => site.transport.json(method, path, options);
+    return await (method === 'GET' && site.queries ? site.queries.run(send, options.signal) : send());
   } catch (error) {
     if (!(error instanceof TransportError)) throw error;
     const message = redactSiteSecret(httpErrorMessage(error, path, site.settings), site.settings);
@@ -160,7 +164,8 @@ export async function fanOut<T>(
         } else if (error instanceof TransportError) {
           results[index] = options.noneOnNotFound && error.code === 'not_found'
             ? { value: null }
-            : { error: redactSiteSecret(error.message, site.settings) };
+            : { error: redactSiteSecret(error.message, site.settings),
+                ...(error.code === 'challenge' ? { error_code: error.code, http_status: error.status } : {}) };
         } else {
           results[index] = { error: '查詢此站台時發生非預期錯誤' };
         }

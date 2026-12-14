@@ -49,13 +49,14 @@ export async function safeWrite(op: Operation, options: Options, send: () => Pro
     if (id != null && (dry_run || expected != null)) {
       try {
         current = object((await requestObject(target, 'GET', '/issues/' + id + '.json', { signal })).issue);
-      } catch {
+      } catch (error) {
         signal.throwIfAborted();
-        return { ...base, status: 'precheck_failed' };
+        return { ...base, status: 'precheck_failed', ...(error instanceof TransportError
+          ? { error_code: error.code, http_status: error.status ?? null } : { error_code: 'unexpected' }) };
       }
       const stamp = current.updated_on;
       if (current.id !== id || typeof stamp !== 'string' || !Number.isFinite(Date.parse(stamp))) {
-        return { ...base, status: 'precheck_failed' };
+        return { ...base, status: 'precheck_failed', error_code: 'invalid_issue' };
       }
       if (expected != null && expected !== stamp) return { ...base, status: 'conflict', updated_on: stamp };
     }

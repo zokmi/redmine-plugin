@@ -14,6 +14,15 @@ async function configFile(t, contents) {
   return filename;
 }
 
+test('site query concurrency accepts only limits from one to four', async t => {
+  for (const limit of ['1','2','4','5','0','-1','1.0','true']) {
+    const filename = await configFile(t, `[sites.demo]\nurl="https://example.org"\napi_key="dummy"\nmax_concurrent_queries=${limit}`);
+    const result = loadSettings({REDMINE_CONFIG:filename, REDMINE_CONFIG_FILE:filename});
+    if (/^[124]$/.test(limit)) assert.equal((await result).sites.get('demo').maxConcurrentQueries,Number(limit));
+    else await assert.rejects(result,/max_concurrent_queries/);
+  }
+});
+
 test('legacy config priority', async (t) => {
   const filename = await configFile(t, `
 url = 'https://file.example/redmine/'

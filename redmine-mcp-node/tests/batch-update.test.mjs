@@ -116,8 +116,12 @@ test('B2: validate whole request and previews before dispatch, reject unsafe inp
   assert.throws(()=>step('prepare',[list[0],list[0]]));
   assert.throws(()=>step('prepare',[list[0],{...list[1],site:'wrong'}]));
   assert.throws(()=>step('next'));
-  assert.deepEqual(step('prepare',[{...list[0],changes:[]},{...list[1],status:'precheck_failed'}]).counts,
+  assert.deepEqual(step('prepare',[{...list[0],changes:[]},{...list[1],status:'precheck_failed',error_code:'challenge',http_status:403,error:'secret'}]).counts,
     {unchanged:1,precheck_failed:1});
+  const item = step('report').items[1];
+  assert.equal(item.error_code,'challenge');
+  assert.equal(item.http_status,403);
+  assert.equal(item.error,undefined);
   assert.equal(step('next').tool,undefined);
 });
 

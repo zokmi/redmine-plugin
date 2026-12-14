@@ -37,8 +37,14 @@ function init(input) {
   return { site, rows, stopped: false };
 }
 
+function diagnostic(result) {
+  const { error_code, http_status } = result;
+  if (!['challenge','auth','not_found','timeout','network','tls','invalid_json','invalid_issue','server'].includes(error_code)) return {};
+  return { error_code, ...(Number.isInteger(http_status) && http_status >= 400 && http_status <= 599 ? { http_status } : {}) };
+}
+
 function preview(row, result) {
-  if (result.status === 'precheck_failed') return { status: 'precheck_failed' };
+  if (result.status === 'precheck_failed') return { status: 'precheck_failed', ...diagnostic(result) };
   check(result.status === 'preview' && result.dry_run === true && Array.isArray(result.changes) &&
     typeof result.updated_on === 'string' && Number.isFinite(Date.parse(result.updated_on)), '缺少有效預覽');
   const seen = new Set();
@@ -74,9 +80,9 @@ function classify(row, site, result) {
 
 function summary(batch) {
   const counts = {};
-  const items = batch.rows.map(({issue_id, status, diff, history}) => {
+  const items = batch.rows.map(({issue_id, status, diff, history, ...rest}) => {
     counts[status] = (counts[status] ?? 0) + 1;
-    return { issue_id, status, diff, history };
+    return { issue_id, status, diff, history, ...diagnostic(rest) };
   });
   return { site: batch.site, stopped: batch.stopped, total: items.length, counts, items };
 }
@@ -103,7 +109,8 @@ function step(batch, command, data) {
   if (command === 'record') {
     check(active && active.issue_id === data.issue_id && data.site === site && data.key === active.key, '回覆與派送不符');
     active.status = classify(active, site, data.result);
-    return { issue_id: active.issue_id, status: active.status };
+    if (active.status === 'precheck_failed') Object.assign(active, diagnostic(data.result));
+    return { issue_id: active.issue_id, status: active.status, ...diagnostic(active) };
   }
   check(!active, '尚有已派送工單，請先核對結果，不得重送');
   if (command === 'retry') {
@@ -118,6 +125,8 @@ function step(batch, command, data) {
       row.key = randomUUID();
       delete row.updated_on;
       delete row.diff;
+      delete row.error_code;
+      delete row.http_status;
     }
     batch.stopped = false;
     return step(batch, 'previews');

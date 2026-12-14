@@ -275,7 +275,7 @@ export function convertLegacy(text: string): string {
 
 function convertLegacyDocument(text: string, raw: Record<string, any>) {
   if (raw.sites !== undefined || (raw.url === undefined && raw.api_key === undefined)) throw new ConfigError('不是可轉換的舊格式');
-  const keys = new Set(['url','api_key','description','allow_insecure_http','attachment_upload_root']);
+  const keys = new Set(['url','api_key','description','allow_insecure_http','attachment_upload_root','max_concurrent_queries']);
   const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const keep: string[] = [], moved: string[] = [];
   for (let i = 0; i < lines.length;) {
