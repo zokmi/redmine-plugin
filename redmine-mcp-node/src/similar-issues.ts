@@ -47,7 +47,10 @@ function compare(query: ReturnType<typeof features>, subject: string) {
 }
 
 function failure(error: unknown) {
-  if (error instanceof TransportError && [401,403].includes(error.status ?? 0)) return '權限不足';
+  if (error instanceof TransportError && error.code === 'challenge') {
+    return `非 JSON 回應（HTTP ${error.status}），請檢查站台 URL、反向代理或 WAF`;
+  }
+  if (error instanceof TransportError && error.code === 'auth') return '權限不足';
   return '讀取失敗或逾時';
 }
 

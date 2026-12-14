@@ -247,6 +247,26 @@ test('D1: same-site project search compares wording, codes and closed issues wit
   assert.equal(requests.length,4);
 });
 
+test('non-JSON 403 is not an auth verdict and blocks writes without retry', async t => {
+  const methods = [];
+  const client = await connect(t,['north'],(_,method)=>{
+    methods.push(method);
+    throw new TransportError('challenge','HTTP 403 '+secret,403);
+  });
+  const args = {site:'north',issue_id:12};
+  const one = (await call(client,'get_issue',args)).sites.north;
+  assert.equal(one.error_code,'challenge');
+  assert.equal(one.http_status,403);
+  assert.ok(!one.error.includes(secret));
+  const search = (await call(client,'list_issues',{site:'north',project_id:'12',similar_to:'匯出報表'})).sites.north;
+  assert.equal(search.complete,false);
+  assert.match(search.warnings.join(),/非 JSON.*403/);
+  assert.doesNotMatch(search.warnings.join(),/權限不足/);
+  assert.deepEqual(await call(client,'update_issue',{...args,done_ratio:20,expected_updated_on:'2026-01-01T00:00:00Z'}),
+    {...args,status:'precheck_failed',error_code:'challenge',http_status:403});
+  assert.deepEqual(methods,['GET','GET','GET']);
+});
+
 test('D2: missing permissions, page failures, incomplete pagination and timeouts never imply no duplicates', async t => {
   const args={site:'north',project_id:'12',similar_to:'匯出報表'};
   const row=id=>({id,project:{id:12},subject:'報表匯出報表',status:{name:'done',is_closed:true}});

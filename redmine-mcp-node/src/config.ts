@@ -14,6 +14,7 @@ export interface SiteSettings {
   readonly apiKey: string;
   readonly description: string | null;
   readonly maxAttachmentBytes: number;
+  readonly maxConcurrentQueries?: number;
   readonly allowInsecureHttp: boolean;
   readonly attachmentUploadRoot: string | null;
 }
@@ -30,6 +31,7 @@ const MB = 1024 * 1024;
 const LEGACY_KEYS = ['download_dir', 'upload_dir'];
 const GLOBAL_KEYS = new Set(['max_attachment_mb']);
 const SITE_KEYS = new Set([
+  'max_concurrent_queries',
   ...GLOBAL_KEYS, 'url', 'api_key', 'description', 'allow_insecure_http', 'attachment_upload_root',
 ]);
 const LEGACY_CONFIG = fileURLToPath(new URL('../../redmine-mcp/config.toml', import.meta.url));
@@ -124,7 +126,7 @@ function collect(table: Table, allowed: ReadonlySet<string>, obsolete: Set<strin
       throw new ConfigError(`${where}的 ${key} 只接受單一值，不支援表格、陣列或布林值`);
     }
     // Keep TOML floats distinguishable from integers even when their value is integral.
-    const asString = key === 'max_attachment_mb' && typeof value === 'number' ? `${value}.0`
+    const asString = (key === 'max_attachment_mb' || key === 'max_concurrent_queries') && typeof value === 'number' ? `${value}.0`
       : value && typeof value === 'object' ? (value as { toISOString(): string }).toISOString()
       : String(value);
     fields.set(key, asString);
@@ -189,7 +191,12 @@ function siteSettings(name: string, fields: Fields, defaultLimit: (where: string
     }
   }
   const limit = fields.get('max_attachment_mb')?.trim();
+  const queries = fields.get('max_concurrent_queries')?.trim();
+  if (queries !== undefined && !/^[1-4]$/.test(queries)) {
+    throw new ConfigError(`${where}的 max_concurrent_queries 必須是 1 到 4 的整數`);
+  }
   return {
+    ...(queries === undefined ? {} : { maxConcurrentQueries: Number(queries) }),
     name, url: withoutTrailingSlashes(url), apiKey, allowInsecureHttp, attachmentUploadRoot,
     description: fields.get('description')?.trim() || null,
     maxAttachmentBytes: limit ? maxBytes(limit, where) : defaultLimit(where),
