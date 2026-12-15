@@ -344,6 +344,13 @@ await import('./dist/cli.js');
     const doctor = (expected, extra) => run(windowsPowerShell, ['-NoProfile', '-File', helper], expected, {...doctorEnv, ...extra});
 
     process.kill(pid);
+    // Never target a terminated supervisor's PID during cleanup. Windows can
+    // reuse it while the subsequent recovery probes start other processes.
+    pid = undefined;
+    const absentPid = 0x7fffffff;
+    assert.throws(() => process.kill(absentPid, 0), {code:'ESRCH'});
+    state = {...state, pid:absentPid};
+    await writeFile(manifest, JSON.stringify(state));
     const occupiedPort = createServer();
     t.after(() => occupiedPort.close());
     let reached = false;
@@ -383,7 +390,7 @@ await import('./dist/cli.js');
     assert.match(output, /^RECOVERED\b/);
     assert.doesNotMatch(output, /fixture-key|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/);
     const recovered = JSON.parse((await readFile(manifest, 'utf8')).replace(/^\uFEFF/, ''));
-    assert.notEqual(recovered.pid, pid);
+    assert.notEqual(recovered.pid, absentPid);
     pid = recovered.pid;
     assert.equal(recovered.deployment, state.deployment);
     assert.equal(recovered.port, port);
