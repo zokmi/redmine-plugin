@@ -109,7 +109,7 @@ function step(batch, command, data) {
   if (command === 'record') {
     check(active && active.issue_id === data.issue_id && data.site === site && data.key === active.key, '回覆與派送不符');
     active.status = classify(active, site, data.result);
-    if (active.status === 'precheck_failed') Object.assign(active, diagnostic(data.result));
+    if (active.status === 'precheck_failed' || active.status === 'unknown') Object.assign(active, diagnostic(data.result));
     return { issue_id: active.issue_id, status: active.status, ...diagnostic(active) };
   }
   check(!active, '尚有已派送工單，請先核對結果，不得重送');

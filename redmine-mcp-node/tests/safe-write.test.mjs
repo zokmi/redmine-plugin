@@ -93,6 +93,58 @@ test('concurrent claim, changed content, durable replay before precheck, site an
   assert.doesNotMatch(bytes.toString(), /private-note|unique-operation|secret-key/);
 });
 
+test('after dispatch non-JSON 401/403 retain an unknown receipt across tools and processes', async t => {
+  const { op } = await fixture(t);
+  const probes = [];
+  for (const tool of ['create_issue','update_issue','add_issue_note']) {
+    for (const status of [401,403]) {
+      const request = { ...op, tool, id: tool === 'create_issue' ? undefined : 7 };
+      const options = { dry_run:false, idempotency_key:tool + status };
+      let sends = 0;
+      const send = async () => { sends++; throw new TransportError('challenge','secret-key',status); };
+      const result = await safeWrite(request, options, send);
+      assert.equal(result.status,'unknown');
+      assert.equal(result.error_code,'challenge');
+      assert.equal(result.http_status,status);
+      assert.ok(!JSON.stringify(result).includes('secret-key'));
+      assert.equal((await safeWrite(request,options,send)).status,'unknown');
+      assert.equal(sends,1);
+      probes.push({ tool, id: request.id, options });
+    }
+  }
+  const url = new URL('../dist/safe-write.js', import.meta.url).href;
+  execFileSync(process.execPath,['--input-type=module','-e',`
+    import { safeWrite } from ${JSON.stringify(url)};
+    import assert from 'node:assert/strict';
+    let sends = 0;
+    for (const {tool,id,options} of JSON.parse(process.argv[2])) {
+      const result = await safeWrite({tool,id,siteName:'north',directory:process.argv[1],
+        target:{settings:{url:'https://north.invalid/'},transport:{json:async()=>({data:{user:{id:3}}})}},
+        signal:new AbortController().signal,issue:{notes:'private-note',status_id:2}},options,
+        async()=>{sends++;return {id:7}});
+      assert.equal(result.status,'unknown');
+    }
+    assert.equal(sends,0);
+  `,op.directory,JSON.stringify(probes)],{stdio:'pipe'});
+});
+
+test('precheck challenge releases an unused key and confirmed API denial permits corrected retry', async t => {
+  const { op, options } = await fixture(t);
+  const json = op.target.transport.json;
+  op.target.transport.json = async (method,path) => {
+    if (path.startsWith('/issues/')) throw new TransportError('challenge','secret-key',403);
+    return json(method,path);
+  };
+  let sends = 0;
+  const send = async () => { sends++; return {updated:true}; };
+  assert.equal((await safeWrite(op,options,send)).status,'precheck_failed');
+  assert.equal(sends,0);
+  op.target.transport.json = json;
+  await assert.rejects(safeWrite(op,options,async()=>{throw new TransportError('auth','denied',403)}),/denied/);
+  assert.equal((await safeWrite(op,options,send)).status,'sent');
+  assert.equal(sends,1);
+});
+
 test('timeout blocks retries, rejected requests release the key, failed verification preserves success', async t => {
   const { op, options } = await fixture(t);
   let attempts = 0;

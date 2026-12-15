@@ -45,7 +45,38 @@ test('doctor reports an absent installation from the bundled helper', {skip:proc
   await assert.rejects(access(join(root, 'redmine-mcp')), {code:'ENOENT'});
 });
 
-test('default Node installation without Python preserves verified context across restart and migration rollback', {skip:process.platform !== 'win32', timeout:480000}, async t => {
+// Keep a hard limit on each process. The cold build and subsequent 33 launches
+// have independent costs, so a slow build must not consume the recovery budget.
+async function runLifecycleProcess(program, args, options, signal, timeout, label) {
+  signal.throwIfAborted();
+  const child = spawn(program, args, options);
+  let expired = false;
+  const stop = () => child.kill();
+  const timer = setTimeout(() => { expired = true; stop(); }, timeout);
+  signal.addEventListener('abort', stop, {once:true});
+  try {
+    const [code] = await once(child, 'exit');
+    signal.throwIfAborted();
+    assert.ok(!expired, `${label} exceeded ${timeout}ms`);
+    return code;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', stop);
+  }
+}
+
+test('lifecycle process deadline and cancellation stop a stalled probe', async () => {
+  const run = (signal, ms) => runLifecycleProcess(process.execPath,
+    ['-e', 'setInterval(()=>{}, 1000)'], {stdio:'ignore'}, signal, ms, 'fixture step');
+  await assert.rejects(run(new AbortController().signal, 100), /fixture step exceeded 100ms/);
+  const controller = new AbortController();
+  const pending = run(controller.signal, 30000);
+  controller.abort();
+  await assert.rejects(pending, {name:'AbortError'});
+  await assert.rejects(run(controller.signal, 30000), {name:'AbortError'});
+});
+
+test('default Node installation without Python preserves verified context across restart and migration rollback', {skip:process.platform !== 'win32', timeout:16*60_000}, async t => {
   const root = await mkdtemp(join(tmpdir(), 'redmine-install-'));
   let pid;
   t.after(async () => { if (pid) { try { process.kill(pid); } catch {} } await rm(root, {recursive:true, force:true, maxRetries:10, retryDelay:200}); });
@@ -122,13 +153,26 @@ function npm.cmd {
   env.INSTALL_FIXTURE_BUILD_HELPER = resolve('test-support/installer-build.mjs');
   const buildEvents = [];
   Object.assign(env, {PATH:[dirname(process.execPath), systemPath].join(';'), LOCALAPPDATA:root, INSTALL_FIXTURE_USER_TOKEN:'a'.repeat(32), INSTALL_FIXTURE_NODE_MODULES:join(sourceNode, 'node_modules'), REDMINE_CONFIG:config});
+  let step = 0;
   const run = async (program, args, expected = 0, extra = {}) => {
+    t.signal.throwIfAborted();
+    const start = performance.now();
+    const label = args.includes(script) ? 'install' : 'doctor';
+    const phase = [label, ...args.filter(arg => ['-Restart','-UseNode','-AdoptEnvironment'].includes(arg))].join(' ');
     const log = join(root, 'installer.log');
     const fd = openSync(log, 'w');
     const childEnv = {...env, ...extra};
     for (const name of Object.keys(childEnv)) if (childEnv[name] === undefined) delete childEnv[name];
-    const child = spawn(program, args, {env:childEnv, stdio:['ignore',fd,fd]});
-    const [code] = await once(child, 'exit'); closeSync(fd);
+    const stage = `Lifecycle ${++step} ${phase}`;
+    let code;
+    try {
+      code = await runLifecycleProcess(program, args, {env:childEnv, stdio:['ignore',fd,fd]},
+        t.signal, step === 1 ? 480_000 : 180_000, stage);
+    } finally {
+      closeSync(fd);
+    }
+    t.signal.throwIfAborted();
+    console.log(`${stage} exit=${code} elapsed=${Math.round(performance.now()-start)}ms`);
     const output = await readFile(log, 'utf8');
     for (const [, action, deployment] of output.matchAll(/^Fixture build (built|restored) ([a-f0-9]{32})\r?$/gm)) {
       buildEvents.push({action, deployment});
@@ -237,7 +281,18 @@ await import('./dist/cli.js');
   await invoke(['-Restart'], 1);
   assert.equal((await fetch(`http://127.0.0.1:${port}/mcp`)).status, 401);
   await writeFile(manifest, JSON.stringify(state));
-  await t.test('doctor verifies an owned listener with an authenticated MCP initialize', async () => {
+  // A cancelled parent can already have removed the sandbox and stopped its PID.
+  const doctorTest = async (name, probe) => {
+    t.signal.throwIfAborted();
+    let completed = false;
+    await t.test(name, async () => {
+      await probe();
+      completed = true;
+    });
+    t.signal.throwIfAborted();
+    assert.ok(completed, `Stopping lifecycle after failed probe: ${name}`);
+  };
+  await doctorTest('doctor verifies an owned listener with an authenticated MCP initialize', async () => {
     const doctor = (expected, extra) => run(process.execPath, [join(sourceNode, 'dist', 'cli.js'), 'doctor'], expected, extra);
     assert.match(await doctor(0), /^HEALTHY\b.*ENV_REFRESH_SENT/);
     assert.match(await doctor(0, {REDMINE_MCP_LOCAL_TOKEN:'b'.repeat(32)}), /^HEALTHY\b.*TOKEN_OVERRIDE/);
@@ -249,7 +304,7 @@ await import('./dist/cli.js');
     assert.equal(JSON.parse((await readFile(manifest, 'utf8')).replace(/^\uFEFF/, '')).pid, pid);
   });
 
-  await t.test('doctor repairs an identified supervisor that persistently returns 503', async () => {
+  await doctorTest('doctor repairs an identified supervisor that persistently returns 503', async () => {
     const deployment = join(dirname(manifest), state.deployment);
     await writeFile(join(deployment, '.fixture-unavailable-' + pid), '');
     assert.equal((await initialize()).status, 503);
@@ -264,7 +319,7 @@ await import('./dist/cli.js');
     state = restarted;
   });
 
-  await t.test('doctor repairs an identified supervisor that lost its listener', async () => {
+  await doctorTest('doctor repairs an identified supervisor that lost its listener', async () => {
     const deployment = join(dirname(manifest), state.deployment);
     await writeFile(join(deployment, '.fixture-close-' + pid), '');
     for (let attempt = 0; attempt < 30; attempt++) {
@@ -282,7 +337,7 @@ await import('./dist/cli.js');
     state = restarted;
   });
 
-  await t.test('doctor restarts a dead supervisor in place after verifying the installed context', async () => {
+  await doctorTest('doctor restarts a dead supervisor in place after verifying the installed context', async () => {
     const helper = join(dirname(manifest), 'doctor', 'doctor.ps1');
     const windowsPowerShell = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const doctorEnv = {HOME:join(root, 'other-shell'), PATH:systemPath, REDMINE_CONFIG:undefined, REDMINE_MCP_STORAGE_ROOT:undefined, REDMINE_MCP_LOCAL_TOKEN:'b'.repeat(32), INSTALL_FIXTURE_NODE_MODULES:undefined};
