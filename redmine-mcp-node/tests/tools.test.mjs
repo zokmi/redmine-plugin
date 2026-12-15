@@ -1262,6 +1262,41 @@ test('multi-site first pages issue a scoped token per site and reject tokens fro
   assert.equal(gets, 2);
 });
 
+test('create verifies a project identifier against the returned numeric ID on the selected site', async t => {
+  for (const [sent,project,lookup,expected] of [
+    ['demo',{id:42,name:'Display'},{id:42,identifier:'demo'},'applied'],
+    ['demo',{id:42,name:'demo'},{id:42,identifier:'different'},'ignored'],
+    ['demo',{id:42},{id:99,identifier:'demo'},'unchecked'],
+    ['demo',{id:42},{id:42},'unchecked'],
+    ['demo',{id:42},'denied','unchecked'],
+    ['demo',{id:42,identifier:'demo'},null,'applied'],
+    ['demo',{id:42,identifier:'different',name:'demo'},null,'ignored'],
+    ['42',{id:42},null,'applied'],
+    ['43',{id:42,name:'43'},null,'ignored'],
+    ['demo',{},null,'unchecked'],
+  ]) {
+    const requests=[];
+    const client=await connect(t,['north','south'],(site,method,path,{body})=>{
+      requests.push([site,method,path]);
+      if (method==='POST') return ok({issue:{id:15,project,subject:body.issue.subject,
+        description:body.issue.description,due_date:body.issue.due_date,assigned_to:{id:9}}});
+      if (lookup==='denied') throw new TransportError('auth','secret detail',403);
+      return ok({project:lookup});
+    });
+    const result=await call(client,'create_issue',{...baselineIssue,site:'south',project_id:sent,
+      assigned_to_id:9,compact_verification:expected==='ignored'});
+    assert.equal(result.id,15);
+    assert.deepEqual(requests,[['south','POST','/issues.json'],...(lookup?[['south','GET','/projects/42.json']]:[])]);
+    const v=result.verified;
+    assert.equal(v.applied.includes('project_id'),expected==='applied');
+    assert.equal(v.unchecked.includes('project_id'),expected==='unchecked');
+    assert.deepEqual(v.ignored,expected==='ignored'?[{field:'project_id'}]:[]);
+    if (expected==='applied') assert.equal(result.warning,undefined);
+    if (expected==='unchecked') assert.match(result.warning,/勿重送/);
+    assert.doesNotMatch(JSON.stringify(result),/secret detail/);
+  }
+});
+
 test('issue writes preserve validation and payload', async (t) => {
   const calls = [];
   const client = await connect(t, ['north'], (site, method, path, { body }) => {
