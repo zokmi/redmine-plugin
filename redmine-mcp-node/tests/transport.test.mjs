@@ -266,6 +266,39 @@ test('requests queued for a socket can wait longer than the connection timeout',
   assert.deepEqual(paths, ['/hold', '/hold', '/hold', '/hold', '/queued']);
 });
 
+test('HTTPS keeps live connections but does not resume TLS sessions after reconnecting', async t => {
+  const https = (await import('node:https')).default;
+  const Agent = https.Agent;
+  const cert = readFileSync(new URL('./fixtures/untrusted-local-cert.pem', import.meta.url));
+  // Trust only this test server, without disabling hostname or certificate checks.
+  t.mock.method(https, 'Agent', function (options) {
+    assert.equal(options.rejectUnauthorized, true);
+    return new Agent({ ...options, ca: cert });
+  });
+  const requests = [];
+  const server = createSecureServer({
+    key: readFileSync(new URL('./fixtures/untrusted-local-key.pem', import.meta.url)),
+    cert, maxVersion: 'TLSv1.2',
+  }, (req,res) => {
+    const resumed = req.socket.isSessionReused();
+    requests.push({ socket: req.socket, resumed, method: req.method });
+    if (req.url === '/close') res.setHeader('Connection','close');
+    if (resumed || req.url === '/denied') {
+      res.writeHead(403, {'Content-Type':'text/html'}).end('denied');
+    } else res.end('{}');
+  });
+  const url = await listen(t, server, 'https');
+  const transport = client(t, url, {allowInsecureHttp:false});
+  await transport.json('GET','/first');
+  await transport.json('GET','/close');
+  assert.ok(requests[0].socket === requests[1].socket);
+  await transport.json('GET','/again');
+  assert.ok(requests[1].socket !== requests[2].socket);
+  await assert.rejects(transport.json('PUT','/denied',{body:{}}),failure('challenge',403));
+  assert.deepEqual(requests.map(r=>r.method),['GET','GET','GET','PUT']);
+  assert.ok(requests.every(r=>!r.resumed));
+});
+
 test('HTTPS verifies the local self-signed certificate and HTTP requires site opt-in', { timeout: 5000 }, async (t) => {
   let requests = 0;
   const server = createSecureServer({
