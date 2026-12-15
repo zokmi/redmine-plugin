@@ -185,7 +185,11 @@ export function createTransport(site: SiteSettings): RedmineTransport {
   const request = secure ? https.request : http.request;
   const basePath = `${siteUrl.pathname.replace(/\/+$/, '')}/`;
   const agents = { keepAlive: true, maxSockets: 4 };
-  const newAgent = () => secure ? new https.Agent({ ...agents, rejectUnauthorized: true }) : new http.Agent(agents);
+  // Reuse live sockets, but request a full handshake on a new connection.
+  // Some HTTPS gateways reject requests after TLS session resumption.
+  const newAgent = () => secure
+    ? new https.Agent({ ...agents, rejectUnauthorized: true, maxCachedSessions: 0 })
+    : new http.Agent(agents);
   let apiAgent: http.Agent | undefined;
   let downloadAgent: http.Agent | undefined;
   const shutdown = new AbortController();
