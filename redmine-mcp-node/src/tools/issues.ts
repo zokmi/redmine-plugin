@@ -1,7 +1,7 @@
 import { flattenRef, isObject, mapRecords, neutralizeUntrustedMarkers, object, paginated, wrapUntrusted, type JsonObject } from '../formatting.js';
 import { formatIssueDetail, formatIssueRow, formatIssueSubjectRow, selectedCustomFields } from '../issue-formatting.js';
 import { formatIssueSection } from '../issue-section.js';
-import { attachUploads, issuePayload, uncheckedFields, verifyPayload, warningFor } from '../issue-writes.js';
+import { attachUploads, issuePayload, uncheckedFields, verifyCreatedIssue, verifyPayload, warningFor } from '../issue-writes.js';
 import { journalSnapshots } from '../journal-snapshots.js';
 import { clampLimit, fanOut, redactSiteSecret, requestJson, requestObject, type SiteRegistry } from '../sites.js';
 import { contracts, defaultJournalLimit, featureDataLocation, listColumns } from '../tool-contracts.js';
@@ -178,10 +178,16 @@ export function registerIssues(tools: ToolRegistry, sites: SiteRegistry, timeout
       const raw = await requestObject(target, 'POST', '/issues.json', { signal, body: { issue } })
         .finally(() => snapshots.invalidate(target));
       const created = object(raw.issue);
-      const verified = verifyPayload(issue, created, compact_verification);
+      const verified = await verifyCreatedIssue(issue, created, compact_verification, async id =>
+        object((await requestObject(target, 'GET', '/projects/' + id + '.json', {signal})).project));
+      const warning = verified.unchecked.includes('project_id')
+        ? '無法確認 project_id，請核對已建立的工單與其他欄位，勿重送。'
+        : 'ignored' in verified && verified.ignored.length
+          ? verified.ignored.map(item => item.field).join('、') + ' 未套用，請核對已建立的工單，勿重送。'
+          : undefined;
       return {
         site: siteName, id: created.id ?? null, subject: wrapUntrusted(created.subject),
-        uploads: attached, verified, next_step: createNextStep, ...warningFor(verified, compact_verification),
+        uploads: attached, verified, next_step: createNextStep, ...(warning && {warning}),
       };
     });
   });

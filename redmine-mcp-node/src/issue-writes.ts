@@ -211,7 +211,8 @@ function checkedValue(field: string, sent: unknown, issue: JsonObject): Ignored[
   if (field === 'custom_fields') return ignoredCustomFields(sent as CustomField[], issue.custom_fields);
   if (field === 'project_id') {
     const project = object(issue.project);
-    if ([project.id, project.identifier, project.name].some((value) => sameValue(sent, value))) return [];
+    const actual = /^\d+$/.test(String(sent).trim()) ? project.id : project.identifier;
+    if (sameValue(sent, actual)) return [];
     return [{ field, sent, actual: project.id }];
   }
   const nested = nestedIds.get(field);
@@ -243,6 +244,31 @@ export function previewChanges(payload: JsonObject, current?: JsonObject): JsonO
     }
   }
   return changes;
+}
+
+export async function verifyCreatedIssue(payload: JsonObject, issue: JsonObject, compact: boolean,
+  lookup: (id: number) => Promise<JsonObject>): Promise<Verification> {
+  const project = object(issue.project);
+  const numeric = /^\d+$/.test(String(payload.project_id).trim());
+  const id = project.id;
+  const validId = typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
+  const hasIdentifier = (value: unknown) => typeof value === 'string' && !!value.trim();
+  if (numeric ? validId : hasIdentifier(project.identifier)) return verifyPayload(payload, issue, compact);
+  if (!numeric && validId) {
+    try {
+      const detail = await lookup(id);
+      if (detail.id === id && hasIdentifier(detail.identifier)) {
+        return verifyPayload(payload, { ...issue, project: detail }, compact);
+      }
+    } catch {
+      // The POST already succeeded. A failed read cannot establish a mismatch.
+    }
+  }
+  const { project_id, ...remaining } = payload;
+  const result = verifyPayload(remaining, issue, compact);
+  result.unchecked.push('project_id');
+  result.unchecked.sort();
+  return result;
 }
 
 export function verifyPayload(payload: JsonObject, issue: JsonObject, compact = false, knownUnchecked?: string[]): Verification {

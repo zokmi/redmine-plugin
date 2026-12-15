@@ -11,7 +11,7 @@ const check = tag => spawnSync(process.execPath,[checker,tag],{encoding:'utf8',w
 test('release checker accepts the current package and detects mismatched stable and RC versions',()=>{
   const current = check('v' + version);
   assert.equal(current.status,0,current.stderr);
-  for (const tag of ['v1.0.0','v1.0.0-rc.1','v1.0.0-rc.12']) {
+  for (const tag of ['v1.0.0','v1.0.1','v1.0.0-rc.1','v1.0.0-rc.3','v1.0.0-rc.12']) {
     if (tag === 'v' + version) continue;
     const other = check(tag);
     assert.equal(other.status,1);
