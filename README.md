@@ -1,6 +1,6 @@
 # Redmine Plugin
 
-目前工作樹為 [v1.0.0-rc.2 候選版](docs/v1.0.0-rc.2.md)。升級前請先閱讀 [RC.1 寫入保護與回復限制](docs/v1.0.0-rc.1.md)。
+目前工作樹為 [v1.0.0-rc.3 候選版](docs/v1.0.0-rc.3.md)。升級前請先閱讀 [RC.1 寫入保護與回復限制](docs/v1.0.0-rc.1.md)。
 
 同一服務內，每個站台預設一次送出一筆 JSON GET，不同站台可並行。站台可承受更多並行查詢時，在對應的 `[sites.代號]` 下加入 `max_concurrent_queries = 2`（1 至 4），重新載入服務後生效。排隊計入工具逾時，取消的查詢不會送出。
 
@@ -161,7 +161,7 @@ Claude Code 可在 `/plugin` 的 Installed 管理更新與移除；Codex 使用 
 發布前同步更新三個 plugin manifest、`redmine-mcp-node/package.json` 及 `redmine-mcp-node/package-lock.json`。正式版標籤採 `vMAJOR.MINOR.PATCH`，候選版採 `vMAJOR.MINOR.PATCH-rc.N`，N 從 1 開始。以下指令僅檢查本機檔案。
 
 ```sh
-node scripts/check-plugin-release.mjs v1.0.0-rc.2
+node scripts/check-plugin-release.mjs v1.0.0-rc.3
 ```
 
 推送版本標籤後，Release workflow 檢查目標提交是否已合併至 `main`、版本及資源是否一致，通過跨平台測試後才建立 GitHub Release。有相應的 `docs/<標籤>.md` 時一併附上版本說明。候選版標示為預發布，且不設為 Latest。兩個市集來源均追蹤 `main`，合併到該分支仍會影響從市集更新的使用者。

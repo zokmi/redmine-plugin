@@ -166,6 +166,18 @@ test('CLI restart after lost dispatch retains uncertainty, resumes only undelive
   assert.deepEqual(cli('retry',{ids:[2],confirmed_not_sent:true}),[requests[1]]);
 });
 
+test('challenge after dispatch remains unknown with diagnostics and cannot be retried', async t => {
+  const {step} = await fixture(t);
+  step('prepare',step('init',items(1)).map(preview));
+  const call = step('next');
+  const result = {site,issue_id:call.arguments.issue_id,status:'unknown',error_code:'challenge',http_status:403};
+  assert.equal(step('record',record(call,result)).status,'unknown');
+  const row = step('report').items[0];
+  assert.equal(row.error_code,'challenge');
+  assert.equal(row.http_status,403);
+  assert.throws(()=>step('retry',{ids:[row.issue_id],confirmed_not_sent:true}));
+});
+
 test('unverified, replayed, pending and ambiguous errors never count as verified', async t => {
   const {step} = await fixture(t);
   step('prepare',step('init',items(4)).map(preview));

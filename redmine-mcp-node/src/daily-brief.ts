@@ -1,6 +1,7 @@
 import { flattenRef, isObject, object, wrapUntrusted, type JsonObject } from './formatting.js';
 import { fanOut, requestObject, type Site } from './sites.js';
 import { ToolError } from './tool-registry.js';
+import { TransportError } from './transport.js';
 
 const buckets = ['overdue', 'today', 'future', 'no_due_date', 'unknown'] as const;
 type Bucket = typeof buckets[number];
@@ -80,8 +81,9 @@ async function collect(site: Site, name: string, state: Progress, today: string,
     }
     // Retain all rows already received even if a detail request or later page times out.
     let next = 0;
+    let challenge: TransportError | undefined;
     async function fillDates() {
-      while (next < missing.length) {
+      while (!challenge && next < missing.length) {
         signal.throwIfAborted();
         const item = missing[next++];
         try {
@@ -90,12 +92,14 @@ async function collect(site: Site, name: string, state: Progress, today: string,
           if (detail.id !== item.id) continue;
           item.bucket = bucket(detail.due_date,today);
           if (item.bucket !== 'unknown') item.due_date = String(detail.due_date || '') || null;
-        } catch {
+        } catch (error) {
           signal.throwIfAborted();
+          if (error instanceof TransportError && error.code === 'challenge') challenge ??= error;
         }
       }
     }
-    await Promise.all(Array.from({length:Math.min(4,missing.length)},fillDates));
+    await Promise.all(Array.from({length:Math.min(site.settings.maxConcurrentQueries ?? 1,missing.length)},fillDates));
+    if (challenge) throw challenge;
     offset += page.issues.length;
     if (!known || offset >= count) break;
     if (previous === rows.size) { warnings.add('分頁未前進'); break; }
@@ -122,7 +126,7 @@ export async function dailyBrief(targets: ReadonlyMap<string,Site>, zone: string
   const issues: Item[] = [];
   let complete = targets.size > 0;
   const sites = Object.fromEntries([...progress].map(([name,{rows,warnings,total}]) => {
-    const error = object(result.payload[name]).error;
+    const {error,error_code,http_status} = object(result.payload[name]);
     if (typeof error === 'string') warnings.add(error);
     let pending: number | null = verification.has(name) ? 0 : null;
     for (const item of rows.values()) {
@@ -134,6 +138,7 @@ export async function dailyBrief(targets: ReadonlyMap<string,Site>, zone: string
     }
     if (warnings.size) complete = false;
     return [name,{received:rows.size,total_count:total,complete:!warnings.size,warnings:[...warnings],
+      ...(error_code === 'challenge' ? {error_code,http_status} : {}),
       pending_verification:error && !rows.size ? null : pending}];
   }));
   issues.sort((a,b) => buckets.indexOf(a.bucket) - buckets.indexOf(b.bucket) ||

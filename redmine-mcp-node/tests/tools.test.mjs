@@ -185,6 +185,22 @@ test('A2: distinguish unavailable dates and missing mappings, keep other sites a
   assert.deepEqual(details,[['GET','/issues/1.json'],['GET','/issues/2.json']]);
 });
 
+test('daily brief stops fetching details after a gateway challenge and retains the page',async t=>{
+  const paths=[];
+  const client=await connect(t,['north'],(_,method,path)=>{
+    paths.push(path);
+    if (path==='/issues.json') return ok({offset:0,total_count:8,issues:[{id:1},{id:2},{id:3}]});
+    throw new TransportError('challenge','HTTP 403 '+secret,403);
+  });
+  const report=await call(client,'list_issues',{daily_brief:true});
+  assert.equal(report.complete,false);
+  assert.equal(report.counts.unknown,3);
+  assert.equal(report.sites.north.error_code,'challenge');
+  assert.equal(report.sites.north.http_status,403);
+  assert.ok(!JSON.stringify(report).includes(secret));
+  assert.deepEqual(paths,['/issues.json','/issues/1.json']);
+});
+
 test('daily brief retains first page on timeout and rejects invalid combinations before network',async t=>{
   let calls=0;
   const client=await connect(t,['north'],(_,method,path,{query})=>{

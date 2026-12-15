@@ -79,7 +79,16 @@ export async function safeWrite(op: Operation, options: Options, send: () => Pro
     return { ...result, ...unchecked, status: 'sent' };
   } catch (error) {
     if (!reservation || outcome !== 'unknown') throw error;
-    if (error instanceof TransportError && [401, 403, 404, 422].includes(error.status ?? 0)) {
+    // A gateway response does not establish whether the upstream write succeeded.
+    if (error instanceof TransportError && error.code === 'challenge') {
+      return { ...base, status: 'unknown', error_code: error.code, http_status: error.status,
+        warning: '送出後收到非 JSON 回應，無法確認寫入結果。請核對工單與歷程，勿重送或更換操作鍵。' };
+    }
+    if (error instanceof TransportError && (
+      (error.code === 'auth' && (error.status === 401 || error.status === 403)) ||
+      (error.code === 'not_found' && error.status === 404) ||
+      (error.code === 'validation' && error.status === 422)
+    )) {
       outcome = 'release';
       throw error;
     }
