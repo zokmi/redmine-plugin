@@ -40,7 +40,7 @@ function fixture(t, kind = 'stage', tool = 'add_issue_note') {
   const path = join(dir,'01.png');
   writeFileSync(path,png);
   const draft = { site, issue_id, updated_on, tool, kind, author:'writer', version:run.version,
-    notes:'## 修正結果\n'+summary(run)+'\n{{image:1}}', idempotency_key:'operation-1', sources,
+    notes:'## 修正結果\n### 修正項目 1：查詢\n結果：已修正。搜尋後列出 120 筆訂單。\n圖片 1：清單共 120 筆。\n{{image:1}}', idempotency_key:'operation-1', sources,
     attachments:[{ path, filename:'01.png', image:true }], runs:[run] };
   return { dir, draft, path };
 }
@@ -48,7 +48,7 @@ function fixture(t, kind = 'stage', tool = 'add_issue_note') {
 function approve(draft) {
   const fingerprint = inspect('snapshot',draft).fingerprint;
   const lines = draft.notes.split('\n').filter(Boolean).map(text => {
-    const ref = draft.runs.find(r => summary(r) === text) ?? run;
+    const ref = draft.runs[0] ?? run;
     return {text, source:ref.output, quote:ref.excerpt, location:'line 1', status:'PASS'};
   });
   return {fingerprint, reviewer:'reader', readOnly:true, independent:true, status:'PASS', issues:[], checks, lines,
@@ -66,7 +66,7 @@ for (const [name, original, wrong, reason] of [
   test('BDD regression: '+name+' rejects false text despite matching PASS summary', t => {
     const { draft } = fixture(t);
     draft.runs = [original];
-    draft.notes = summary(original)+'\n{{image:1}}';
+    draft.notes = draft.notes.replaceAll('120',String(original.total));
     assert.equal(inspect('upload',draft,approve(draft)).status,'PASS');
     draft.notes += '\n'+wrong;
     for (const runs of [[original],[]]) {
@@ -212,7 +212,8 @@ test('snapshot protects compact replies and unlabelled image bytes before approv
   draft.runs = [];
   const path = join(dir,'draft.json');
   writeFileSync(path,JSON.stringify(draft));
-  execFileSync(process.execPath,[cli,'snapshot',path],{stdio:'pipe'});
+  // Even rejected legacy prose must remain registered against bypass.
+  assert.throws(() => execFileSync(process.execPath,[cli,'snapshot',path],{stdio:'pipe'}));
   for (const extras of [{},{review_key:'general'}]) {
     await call('upload_attachment',{site,...extras,filename:'different.png',content_base64:png.toString('base64')},true);
     await call('add_issue_note',{site,issue_id,...extras,notes:draft.notes},true);
@@ -228,7 +229,7 @@ for (const [kind,tool,image] of [['stage','update_issue',true],['final','add_iss
   ['correction','add_issue_note',false]]) {
   test(kind+' binds actual MCP upload, preview, dispatch and journal through '+tool,async t => {
     const {draft,dir} = fixture(t,kind,tool);
-    if (!image) { draft.attachments=[]; draft.notes=summary(run); }
+    if (!image) { draft.attachments=[]; draft.notes='## 修正結果\n- 修正項目 1：更正註記 #8，搜尋後列出 120 筆訂單。'; }
     const { call,calls } = await mock(t,dir);
     const review = approve(draft);
     const permit = inspect('upload',draft,review);
@@ -407,7 +408,8 @@ test('snapshot blocks canonical equivalents, pre-embed text, aliases and old upl
   const path = join(dir,'draft.json');
   writeFileSync(path,JSON.stringify(draft));
   const {token} = await call('upload_attachment',{site:'alias',file_path:'plain.png'});
-  execFileSync(process.execPath,[cli,'snapshot',path],{stdio:'pipe'});
+  // Even rejected legacy prose must remain registered against bypass.
+  assert.throws(() => execFileSync(process.execPath,[cli,'snapshot',path],{stdio:'pipe'}));
   execFileSync(process.execPath,[cli,'revoke',path],{stdio:'pipe'});
   const rendered = draft.notes.replace('{{image:1}}','![](01.png)');
   for (const extras of legacyKeys) for (const name of [site,'alias']) {
@@ -447,5 +449,44 @@ for (const field of ['idempotency_key','sources']) {
       await call('add_issue_note',{site,issue_id,...extras,notes:'修正後可以再次查詢。'},'review');
     }
     assert.deepEqual(calls,{puts:0,uploads:0});
+  });
+}
+
+for (const kind of ['stage','final','correction']) {
+  test(kind+' keeps reports local and validates PM notes before upload and send', t => {
+    const {draft} = fixture(t,kind);
+    const compact = {...draft, attachments:[], notes:
+      '## 修正結果\n- 修正項目 1：部分驗證，查詢列出 120 筆訂單，匯出權限待確認，尚未驗證。'};
+    for (const note of [draft,compact]) {
+      assert.equal(inspect('upload',note,approve(note)).status,'PASS');
+      for (const extra of [summary(run),'受測版本：rev2','測試環境：QA','驗證範圍：全部',
+        '測試摘要：全部通過','### 其他資訊補充','### 另請留意','無','先執行查詢再開始測試']) {
+        for (const notes of [note.notes.replace('## 修正結果','## 修正結果\n'+extra),note.notes+'\n'+extra]) {
+          const bad = {...note,notes};
+          const review = approve(bad);
+          for (const phase of ['snapshot','upload','send']) {
+            assert.ok(inspect(phase,bad,review,{receipts:[],request:{},preview:{}})
+              .errors.some(e => e.startsWith('body.')),extra);
+          }
+        }
+      }
+    }
+    for (const result of ['未驗證，尚未確認退款金額。','未通過，仍顯示原金額 300 元。',
+      '阻塞，尚無法送出退款。','查詢回傳 120 筆，包含「其他資訊補充」欄位。']) {
+      const note = {...compact,notes:'## 修正結果\n### 修正項目 2：退款\n結果：'+result};
+      assert.equal(inspect('upload',note,approve(note)).status,'PASS');
+    }
+    for (const result of ['已修正。','功能正常','測試通過','受測版本：rev2','測試摘要：通過','上線注意：先更新設定','已修正。'+summary(run)]) {
+      const bad = {...compact,notes:'## 修正結果\n### 修正項目 2：退款\n結果：'+result};
+      assert.equal(inspect('upload',bad,approve(bad)).status,'FAIL');
+    }
+    const shared = {...draft,notes:draft.notes+'\n### 修正項目 2：筆數\n結果：頁尾顯示 120 筆。\n圖片 1：同圖片 1，見頁尾。'};
+    assert.equal(inspect('upload',shared,approve(shared)).status,'PASS');
+    for (const notes of [draft.notes.replace('圖片 1：清單共 120 筆。',''),draft.notes.replace('{{image:1}}','')]) {
+      assert.equal(inspect('snapshot',{...draft,notes}).status,'FAIL');
+    }
+    for (const key of ['versions','counts']) {
+      assert.equal(inspect('upload',draft,{...approve(draft),checks:{...checks,[key]:'FAIL'}}).status,'FAIL');
+    }
   });
 }

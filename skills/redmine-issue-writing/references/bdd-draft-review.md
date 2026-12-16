@@ -1,17 +1,18 @@
 # BDD 全文送審與回讀
 
-適用階段、最終驗收、補充、更正、精簡、無圖及重試。add_issue_note、update_issue.notes 同規則，禁止改走批次、概述、手動貼上或拆成數則避審。一般開單、留言、欄位更新、附件上傳與其他插件的一般呼叫維持舊參數，省略 review_key。僅為相容舊呼叫保留 general，與省略欄位同樣接受檢查。
+適用階段、最終驗收、更正、精簡、無圖及重試。add_issue_note、update_issue.notes 同規則，禁止改走批次、概述、手動貼上或拆成數則避審。一般開單、留言、欄位更新、附件上傳與其他插件的一般呼叫維持舊參數，省略 review_key。僅為相容舊呼叫保留 general，與省略欄位同樣接受檢查。
 
 ## 凍結實際待送內容
 
 1. 在原站讀完整概述、歷程（含所有相關分頁）、附件與 updated_on，確認授權、重複註記、既有圖片及工具能力。更正先定位原註記，逐句查遍原文與後續紀錄，再彙整所有需更正處、正確結論及範圍為一則。沒有新事實不追加。
-2. 依[模板](bdd-verification-note.md)完成所有段落、前言、結論、圖說、引用、附件清單及補充。保留逐句證據索引（句子→原件路徑、行號／情境、受測版本、執行範圍）。原件、圖檔、Git 差異、測試輸出留本機。審核前禁止上傳任何檔案或正式寫入。
+2. 依[模板](bdd-verification-note.md)完成修正結果標題、逐項業務結果、必要圖說、引用與附件清單。保留逐句證據索引（句子→原件路徑、行號／情境、受測版本、執行範圍）。原件、圖檔、Git 差異、測試輸出留本機。審核前禁止上傳任何檔案或正式寫入。
 3. 用下方 snapshot 固定完整送審包，交給**未參與撰寫的獨立唯讀子代理**，只允許讀原件、看圖及回傳報告，不改稿、不寫檔、不上傳、不寫單。審核者核對指紋、原始需求、Git、驗證紀錄與下列全文清單。可兼任一致性與截圖審核，分列結論。
 4. bdd-skills 負責實測、原始證據、版本及驗證結論，Redmine 負責最終文案、模板、圖片引用及送出一致性。可沿用 bdd-skills 的獨立全文 PASS，須核實相同站單、完整草稿、附件位元組與證據版本，且涵蓋全部檢查。有可驗證的原送審包可重算指紋比對，不可替舊報告直接補簽目前指紋。僅測試、審圖或摘要 PASS、不能證明同一份時重新派審。未安裝時由 Redmine 直接派獨立唯讀子代理依本頁執行。
 
 ## 子代理逐項清單
 
-- 全文逐句對照原始證據，含標題、決策、缺陷、連帶異動、影響範圍、其他資訊補充、未驗證、待確認與上線注意。確認沒有漏列失敗或擴張結論。PM、QA 只需理解驗收結果和限制，刪去非必要技術細節，禁止補猜。
+- 依 bdd-skills 的 issue-reply-draft 核對 body 與 notes。標題後直接逐項交代業務結果，含影響判定的未驗、部分驗證、待確認、失敗或阻塞。逐句對照原件，檢查漏項與過度宣稱。前言、受測版本、測試摘要、整批結論、技術分析或「其他資訊補充」（含改名、空段）均給 FAIL，退回重審。缺少這些資訊不扣分。業務數值與必要圖說須保留。
+- 以下統計、版本及技術細節在本機原件與報告核對，保留 counts、versions 審核及逐句證據索引，不放進 notes。
 - 每次執行分列全量、篩選條件、局部複測、歷史結果。從原始輸出重算各組、總數、通過、失敗、阻塞、未執行，排除重複計入。區分列、情境、前置準備與測試筆數。未保留輸出不得宣稱該次結果。「偶發失敗」需同條件多次紀錄，「與本單無關」「不影響其他功能」需隔離比對與相應回歸證據。
 - 核對修正前後版本、各批受測版、重拍與實際重跑範圍。點名未重跑項目，不得跨版合併宣稱同版全過。例如篩選測試有 120 筆紀錄，全量測試未保存輸出，僅能報告篩選結果。A 組 30 列加 B 組 12 列共 42 列，應說明是否包含前置準備列。舊版回歸若未在新版重跑，須單獨列為歷史結果。
 - 依模板逐張實際看最終遮罩圖，核對操作、狀態、可見結果、圖號、檔名、說明與全部交叉引用。檢查非圖片附件內容。無附圖仍核對證據與不適用理由。
@@ -25,21 +26,21 @@
 
 - 固定 site、issue_id、原 updated_on、kind（stage、final、correction）、author（撰稿代理 ID）、version、tool（add_issue_note 或 update_issue）、唯一 idempotency_key、notes 全文。私有註記用 add_issue_note 加 private_notes=true。一次只送註記及附件，其他欄位另依授權處理。
 - sources 列出索引、原始輸出、結構化執行紀錄與其他原件的路徑。每筆 runs 用 output 指向原始輸出、excerpt 逐字引用含總數的文字，record 指向該次實測的獨立 JSON 紀錄，索引從零起算。執行紀錄含下例 run 的 label 至 notRun 及原始輸出的 output_sha256，不含 output、record、excerpt。優先使用執行時產生的紀錄，格式不同時，由獨立審核者從原始輸出、版本及指令核實正規化的各欄。**不得從文案倒填或自行補造測試輸出**。缺件、來源無法核對時停止並補證。
-- 使用 all、filtered、retest 或 history。前三種限受測版，history 列原受測版本且不得據以結案。label 限簡短測試名稱或篩選條件，unit 為列、筆、個情境或項。統計行用腳本匯出的 summary(run) 產生，每次各列一次，其他段落只寫可查證的觀察，不再自行摘要統計、全過、偶發或無影響等判斷。無測試結果的純說明才可 runs=[]，仍需原件。
+- 使用 all、filtered、retest 或 history。前三種限受測版，history 列原受測版本且不得據以結案。label 限簡短測試名稱或篩選條件，unit 為列、筆、個情境或項。可用 summary(run) 產生本機報告統計，禁止寫入 notes。無測試結果的純說明才可 runs=[]，仍需原件。
 - attachments 按順序填 path、filename、image，無則 []。唯一檔名使用文字、數字、點、底線及連字號。新圖只能以 {{image:1}} 等占位符獨佔一行，依附件次序從 1 起，其他引用用「同圖片 N」。提交前確認每個來源和附件可讀。
 
 以下為合成資料的欄位示例，實際 notes 要含完整模板。
 
 ```json
-{"site":"demo","issue_id":42,"updated_on":"2026-12-15T12:00:00Z","kind":"stage","author":"writer","version":"rev1","tool":"add_issue_note","idempotency_key":"demo-42-batch-1","notes":"測試：查詢（rev1，篩選）2筆，通過 2、失敗 0、阻塞 0、未執行 0。","sources":["run.log","record.json"],"attachments":[],"runs":[{"output":0,"record":1,"excerpt":"passed 2 of 2","label":"查詢","scope":"filtered","version":"rev1","unit":"筆","groups":[2],"total":2,"passed":2,"failed":0,"blocked":0,"notRun":0}]}
+{"site":"demo","issue_id":42,"updated_on":"2026-12-15T12:00:00Z","kind":"stage","author":"writer","version":"rev1","tool":"add_issue_note","idempotency_key":"demo-42-batch-1","notes":"## 修正結果\n### 修正項目 1：查詢訂單\n結果：已修正。查詢後清單顯示 2 筆訂單。","sources":["run.log","record.json","observations.txt"],"attachments":[],"runs":[{"output":0,"record":1,"excerpt":"passed 2 of 2","label":"查詢","scope":"filtered","version":"rev1","unit":"筆","groups":[2],"total":2,"passed":2,"failed":0,"blocked":0,"notRun":0}]}
 ```
 
 ### 2. 獨立送審
 
-執行 `node scripts/bdd-review.mjs snapshot draft.json` 取得包含全文、原件及附件的 SHA-256 fingerprint。SNAPSHOT 自動撤銷同操作鍵的舊許可，本身不放行。獨立子代理回傳報告後，原樣保存結論為 review.json。lines 依序覆蓋每一非空行（含標題、圖說及占位符），text 逐字一致，source 指向 sources，location 是原件定位，quote 必須可在該文字原件找到。統計行引用該 run 的 output 與 excerpt。圖說可引本機操作紀錄，另按順序對每個附件填寫 filename、sha256、observation（實際看到的依據）、status。
+執行 `node scripts/bdd-review.mjs snapshot draft.json` 取得包含全文、原件及附件的 SHA-256 fingerprint。SNAPSHOT 自動撤銷同操作鍵的舊許可，本身不放行。獨立子代理回傳報告後，原樣保存結論為 review.json。lines 依序覆蓋每一非空行（含標題、圖說及占位符），text 逐字一致，source 指向 sources，location 是原件定位，quote 必須可在該文字原件找到。每個 run 另在本機核對 output、excerpt 與 record。圖說可引本機操作紀錄，另按順序對每個附件填寫 filename、sha256、observation（實際看到的依據）、status。
 
 ```json
-{"fingerprint":"受審指紋","reviewer":"reader","independent":true,"readOnly":true,"status":"PASS","issues":[],"checks":{"fullText":"PASS","evidence":"PASS","counts":"PASS","versions":"PASS","images":"PASS","impact":"PASS","consistency":"PASS"},"lines":[{"text":"測試：查詢（rev1，篩選）2筆，通過 2、失敗 0、阻塞 0、未執行 0。","source":0,"location":"run.log 第 1 行","quote":"passed 2 of 2","status":"PASS"}],"attachments":[]}
+{"fingerprint":"受審指紋","reviewer":"reader","independent":true,"readOnly":true,"status":"PASS","issues":[],"checks":{"fullText":"PASS","evidence":"PASS","counts":"PASS","versions":"PASS","images":"PASS","impact":"PASS","consistency":"PASS"},"lines":[{"text":"## 修正結果","source":2,"location":"observations.txt 第 1 行","quote":"查詢後清單顯示 2 筆訂單。","status":"PASS"},{"text":"### 修正項目 1：查詢訂單","source":2,"location":"observations.txt 第 1 行","quote":"查詢後清單顯示 2 筆訂單。","status":"PASS"},{"text":"結果：已修正。查詢後清單顯示 2 筆訂單。","source":2,"location":"observations.txt 第 1 行","quote":"查詢後清單顯示 2 筆訂單。","status":"PASS"}],"attachments":[]}
 ```
 
 ### 3. 鎖定、上傳、預覽、正式送出
@@ -58,6 +59,6 @@
 
 ### 4. 回讀與結案
 
-服務送出後讀取 journals 與 attachments，核對新增註記、作者、可見性、全文、附件 ID、名稱及大小。確認 bdd_readback.status=PASS、journal_id 及摘要，再以 get_issue 讀回實際註記與附件，逐圖核對位置、顯示與引用；必要時下載比對 SHA-256。結果不明、重複或不符即停止結案，回報差異，不自動重送、補傳或追加更正。階段及更正不能當成最終結案依據。
+獨立審核者依相同版面與逐項標準複核本次回讀內容，另查更正取代關係，不改歷史註記。服務送出後讀取 journals 與 attachments，核對新增註記、作者、可見性、全文、附件 ID、名稱及大小。確認 bdd_readback.status=PASS、journal_id 及摘要，再以 get_issue 讀回實際註記與附件，逐圖核對位置、顯示與引用；必要時下載比對 SHA-256。結果不明、重複或不符即停止結案，回報差異，不自動重送、補傳或追加更正。階段及更正不能當成最終結案依據。
 
 工具可核對資料一致性，無法驗證同一作業系統帳號下申報的代理身分、原件是否造假或任何自由文字的真偽。服務會攔截已登記的內容及明顯的 BDD 模板與結論。尚未建立快照、無識別資訊的自由文字或普通檔名無從可靠判斷用途，所有 BDD 呼叫者都必須先建立快照、完成全文審核再呼叫工具。

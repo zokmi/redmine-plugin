@@ -13,7 +13,7 @@ const checks = ['fullText', 'evidence', 'counts', 'versions', 'images', 'impact'
 const unique = values => new Set(values).size === values.length;
 const scopes = { all:'全量', filtered:'篩選', retest:'局部複測', history:'歷史，未於本版重跑' };
 
-// Execution summaries are rendered, not copied from free-form assertions.
+// For local reports only. Published notes contain business observations.
 export function summary(run) {
   const { label, version, scope, groups, total, unit, passed, failed, blocked, notRun } = run;
   return '測試：' + label + '（' + version + '，' + scopes[scope] + '）' +
@@ -31,12 +31,43 @@ function matchesRunRecord(run, sources, files) {
   } catch { return false; }
 }
 
+// Match the PM-facing body only. Run metadata stays in the signed draft.
+function checkLayout(lines, check) {
+  check(lines[0]?.trim() === '## 修正結果' && lines.length > 1, 'body.layout');
+  let needsResult = false;
+  let hasItem = false;
+  let needsImage = false;
+  for (const raw of lines.slice(1)) {
+    const line = raw.normalize('NFKC').trim();
+    const slot = /^\{\{image:\d+\}\}$/.test(line);
+    check(slot === needsImage, 'body.imageCaption');
+    needsImage = false;
+    if (slot) continue;
+    if (needsResult) {
+      check(/^結果:\s*\S/.test(line), 'body.result');
+      needsResult = false;
+    } else if (/^(###|[-*])\s+修正項目\s*[^:]+:\s*\S/.test(line)) {
+      needsResult = line.startsWith('###');
+      hasItem = true;
+    } else if (hasItem && /^圖片\s*\d+[^:]*:\s*\S/.test(line)) {
+      needsImage = !/:\s*同圖片\s*\d+/.test(line);
+    } else {
+      check(false, 'body.layout');
+    }
+    check(!/^(?:結果:|[-*] 修正項目[^:]*:)\s*(?:已修正[。,:，]?\s*)?(?:功能正常|測試通過|驗證通過|已修正|無)?[。!]*$/.test(line),
+      'body.observation');
+  }
+  check(hasItem && !needsResult && !needsImage, 'body.incomplete');
+}
+
 function checkText(draft, sources, files, review, check) {
   const { notes, runs } = draft;
   const lines = notes.split(/\r?\n/).filter(filled);
-  const summaries = new Map();
+  checkLayout(lines, check);
   check(unique(runs.map(r => files[r.record]?.sha256)) &&
     unique(runs.map(r => digest([files[r.output]?.sha256, r.excerpt]))), 'duplicate run');
+  // Identical local summaries must not be counted twice even with different source files.
+  check(unique(runs.map(summary)), 'duplicate summary');
   runs.forEach((run, i) => {
     check(matchesRunRecord(run, sources, files), 'run record ' + i);
     const { output, version, scope, groups, total, passed, failed, blocked, notRun, excerpt } = run;
@@ -51,30 +82,26 @@ function checkText(draft, sources, files, review, check) {
       groups.every(count) && groups.reduce((a,b) => a+b, 0) === total && total > 0 &&
       [total,passed,failed,blocked,notRun].every(count) &&
       total === passed + failed + blocked + notRun, 'counts ' + i);
-    const line = summary(run);
-    check(lines.filter(s => s === line).length === 1 && !summaries.has(line), 'summary ' + i);
-    summaries.set(line, run);
   });
   if (review) check(Array.isArray(review.lines) && review.lines.length === lines.length, 'full coverage');
   lines.forEach((line, i) => {
-    const run = summaries.get(line);
-    // Supplemental prose must not silently introduce a second set of statistics or a different build.
-    const text = line.normalize('NFKC').replace(/[\s*_\x60]/gu, '');
-    if (!run) {
-      check(!/全量|偶發|不穩定|單獨執行.{0,8}通過|與(?:本單|本次|此單|本案).{0,6}無關|不影響其他功能|無關聯/.test(text), 'unsupported inference ' + i);
-      check(!/^測試[:：]|前置準備列|[\d,]+(?:列|筆|個情境).{0,16}(?:測試|通過|失敗)|(?:情境|測試).{0,24}\d+(?:列|筆|項)/.test(text), 'unbound counts ' + i);
-      check(!/(?:全數|全部|全都|均|皆)(?:驗證)?(?:通過|成功|正常)|回歸.{0,12}(?:通過|正常|成功)|修正前.{0,16}通過/.test(text),
-        'unbound result ' + i);
-      check(!/(?:測試|回歸|驗證).{0,16}(?:沒有|未見|未發現|無|零|0(?:項|筆|例)?)(?:任何)?失敗/.test(text),
-        'unbound failure count ' + i);
-      if (/受測版本/.test(text)) check(text.includes(draft.version), 'version ' + i);
-      if (!runs.length) check(!/通過|已修正|實測結果|回歸成功/.test(text), 'missing run ' + i);
-    }
+    const text = line.normalize('NFKC').replace(/[\s*_\x60\p{Cf}]/gu, '');
+    check(!/^(?:#{1,6}|[-+>])?其他資訊補充(?:[:#]|$)/.test(text), 'body.chatSection');
+    const reportField = /(?:受測版本|測試版本|驗證版本|測試環境|驗證環境|Git分支|CommitSHA|測試摘要|結果摘要|測試統計|驗證摘要|驗證範圍|測試方式|部署順序|上線注意(?:事項)?|根因分析|通過率|BDD情境)[:=]/i;
+    const extraField = /(?:^|[:。，,])(?:版本|分支|環境|commit|SHA|根因|技術分析|其他資訊補充|測試):/i;
+    const batch = /受測版本[a-z0-9]|(?:本批|整批|整單)(?:驗收|測試|驗證)?通過|(?:BDD)?\d+個情境|通過率\d+%/i;
+    check(!reportField.test(text) && !extraField.test(text) && !batch.test(text), 'body.testSummary');
+    check(!/全量|偶發|不穩定|單獨執行.{0,8}通過|與(?:本單|本次|此單|本案).{0,6}無關|不影響其他功能|無關聯/.test(text), 'unsupported inference ' + i);
+    check(!/^測試[:：]|前置準備列|[\d,]+(?:列|筆|個情境).{0,16}(?:測試|通過|失敗)|(?:情境|測試).{0,24}\d+(?:列|筆|項)/.test(text), 'unbound counts ' + i);
+    check(!/(?:全數|全部|全都|均|皆)(?:驗證)?(?:通過|成功|正常)|回歸.{0,12}(?:通過|正常|成功)|修正前.{0,16}通過/.test(text),
+      'unbound result ' + i);
+    check(!/(?:測試|回歸|驗證).{0,16}(?:沒有|未見|未發現|無|零|0(?:項|筆|例)?)(?:任何)?失敗/.test(text),
+      'unbound failure count ' + i);
+    if (!runs.length) check(!/通過|已修正|實測結果|回歸成功/.test(text), 'missing run ' + i);
     if (!review) return;
     const item = review.lines?.[i];
     check(item?.status === 'PASS' && item.text === line && count(item.source) &&
-      filled(item.location) && filled(item.quote) && sources[item.source]?.includes(item.quote) &&
-      (!run || (item.source === run.output && item.quote === run.excerpt)), 'evidence line ' + i);
+      filled(item.location) && filled(item.quote) && sources[item.source]?.includes(item.quote), 'evidence line ' + i);
   });
 }
 

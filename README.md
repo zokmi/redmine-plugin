@@ -43,7 +43,7 @@
 
 v1.0.2 保留一般開單、留言、更新與附件上傳的參數和回傳格式。既有插件可照常呼叫，無須傳入 `review_key` 或 `general`。
 
-BDD 階段、最終驗收及補充更正依[全文送審與回讀](skills/redmine-issue-writing/references/bdd-draft-review.md)先建立快照。上傳及回覆都必須帶核准的 `review_key`。本機核准程式和新版 MCP 服務須使用同一作業系統帳號。省略鍵、傳入 null 或填 general 都不能解除已登記的 BDD 內容、附件或操作鍵限制。
+BDD 階段、最終驗收及更正依[全文送審與回讀](skills/redmine-issue-writing/references/bdd-draft-review.md)先建立快照。註記直接列逐項修正成果、限制與必要圖片，版本、統計及補充只在對話與本機報告提供。上傳及回覆都必須帶核准的 `review_key`。本機核准程式和新版 MCP 服務須使用同一作業系統帳號。省略鍵、傳入 null 或填 general 都不能解除已登記的 BDD 內容、附件或操作鍵限制。
 
 一般上傳會在本機 `~/.redmine-mcp/bdd-reviews` 記錄站台與 token 組合的雜湊及檔案摘要，需有寫入權限。同一服務內，指向相同 Redmine 網址的站台別名共用攔截檢查。已列入 BDD 草稿的同內容檔案，即使改名、換單或撤銷核准也會被保護。
 

@@ -9,7 +9,7 @@ description: 當使用者要查核、稽核或驗收 Redmine 單號是否由程�
 
 ## BDD 結果回寫
 
-BDD 階段、最終、補充與更正均須另過[全文送審](../redmine-issue-writing/references/bdd-draft-review.md)。要回寫修正／驗收結果、變更狀態或結案，先讀[回寫閘門](references/bdd-write-gate.md)。依 issue 系統、repo 路徑、可用 skill 與本輪證據動態選擇唯讀審核。只有 `PASS` 可以回寫。`FAIL`、`UNVERIFIED` 或 `UNAVAILABLE` 須保留證據並回報原因。一般開單、需求整理與日常更新依寫單 skill 執行。
+BDD 階段、最終與更正均須另過[全文送審](../redmine-issue-writing/references/bdd-draft-review.md)。要回寫修正／驗收結果、變更狀態或結案，先讀[回寫閘門](references/bdd-write-gate.md)。依 issue 系統、repo 路徑、可用 skill 與本輪證據動態選擇唯讀審核。只有 `PASS` 可以回寫。`FAIL`、`UNVERIFIED` 或 `UNAVAILABLE` 須保留證據並回報原因。一般開單、需求整理與日常更新依寫單 skill 執行。
 
 ## 步驟 1：確認查核範圍
 
