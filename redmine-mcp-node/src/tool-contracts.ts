@@ -1,4 +1,4 @@
-import { boolean, defaulted, dictionary, integer, list, nullable, readSite, selectFields, string, writeSite, ToolError, READ_ONLY, WRITE } from './tool-registry.js';
+import { reviewKey, boolean, defaulted, dictionary, integer, list, nullable, readSite, selectFields, string, writeSite, ToolError, READ_ONLY, WRITE } from './tool-registry.js';
 
 export const featureDataLocation = '資料表與關聯寫在資料工作的承辦單概述，未拆則寫在需求主單概述。';
 export const listColumns = ['id', 'subject', 'status', 'tracker', 'assigned_to', 'updated_on'] as const;
@@ -10,6 +10,7 @@ const writeOptions = {
 };
 const editOptions = {
   ...writeOptions,
+  review_key: reviewKey,
   expected_updated_on: nullable(string('送出前比對原單 updated_on，衝突即停止。'), { parseJsonStrings: false }),
 };
 
@@ -188,7 +189,7 @@ export const contracts = {
       start_date: nullable(string('開始日期，格式 YYYY-MM-DD。')),
       due_date: nullable(string('完成期限，格式 YYYY-MM-DD。')),
       custom_fields: nullable(dictionary('欄位 id 字串對應值。查 get_issue 的 custom_fields[名稱].id 或管理員用 list_custom_fields。')),
-      notes: nullable(string('隨這次更新附帶的說明註解。')),
+      notes: nullable(string('隨這次更新附帶的說明註解。BDD 回覆須先依 bdd-draft-review.md 全文送審。')),
       uploads: nullable(list(dictionary('', string()), '每筆含 upload_attachment 的 token，可附 filename、content_type、description。')),
     },
   },
@@ -199,7 +200,7 @@ export const contracts = {
     fields: {
       ...editOptions,
       issue_id: integer('issue 編號。'),
-      notes: string('不可空白。實作／除錯／測試須獲回覆授權，只列實際驗證與未驗證項目，驗收以概述為準。摘要、根因及實作留開發報告。另獲授權的診斷（stage=diagnose）或評估（stage=assess）用對應格式。新需求評估與修正用 update_issue 更新概述。' + featureDataLocation),
+      notes: string('不可空白。BDD 回覆須先依 bdd-draft-review.md 全文送審。實作／除錯／測試須獲回覆授權，只列實際驗證與未驗證項目，驗收以概述為準。摘要、根因及實作留開發報告。另獲授權的診斷（stage=diagnose）或評估（stage=assess）用對應格式。新需求評估與修正用 update_issue 更新概述。' + featureDataLocation),
       site: writeSite,
       private_notes: defaulted(boolean('設為 true 時建立私有註解，僅特定角色可見。'), false),
       uploads: nullable(list(dictionary('', string()), '每筆含 upload_attachment 的 token，可附 filename、content_type、description。')),

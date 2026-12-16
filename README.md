@@ -1,6 +1,6 @@
 # Redmine Plugin
 
-目前版本為 [v1.0.1 正式版](docs/v1.0.1.md)。升級前請先閱讀 [寫入保護與回復限制](docs/v1.0.0.md)。
+[v1.0.2](docs/v1.0.2.md) 加入 [BDD 全文送審與回讀](skills/redmine-issue-writing/references/bdd-draft-review.md)，需同步更新 skill 和 Node 服務才能核對預覽摘要。上一版見 [v1.0.1](docs/v1.0.1.md)。升級前請先閱讀 [寫入保護與回復限制](docs/v1.0.0.md)。
 
 同一服務內，每個站台預設一次送出一筆 JSON GET，不同站台可並行。站台可承受更多並行查詢時，在對應的 `[sites.代號]` 下加入 `max_concurrent_queries = 2`（1 至 4），重新載入服務後生效。排隊計入工具逾時，取消的查詢不會送出。
 
@@ -40,6 +40,12 @@
 批次限定單一站台，重複編號會拒絕整批。每張單獨立驗證。停止時保留已完成的修改，尚未派送的項目標為 not_sent。重試須指定已排除問題且確認未寫入的編號，先重新預覽。批次檔包含站台、工單編號、欄位差異及操作鍵，請存放於私人目錄。
 
 ## 工單安全寫入
+
+v1.0.2 保留一般開單、留言、更新與附件上傳的參數和回傳格式。既有插件可照常呼叫，無須傳入 `review_key` 或 `general`。
+
+BDD 階段、最終驗收及補充更正依[全文送審與回讀](skills/redmine-issue-writing/references/bdd-draft-review.md)先建立快照。上傳及回覆都必須帶核准的 `review_key`。本機核准程式和新版 MCP 服務須使用同一作業系統帳號。省略鍵、傳入 null 或填 general 都不能解除已登記的 BDD 內容、附件或操作鍵限制。
+
+一般上傳會在本機 `~/.redmine-mcp/bdd-reviews` 記錄站台與 token 組合的雜湊及檔案摘要，需有寫入權限。同一服務內，指向相同 Redmine 網址的站台別名共用攔截檢查。已列入 BDD 草稿的同內容檔案，即使改名、換單或撤銷核准也會被保護。
 
 升級後先重新連線，透過 MCP `tools/list` 核對服務支援的參數。三個工單寫入工具都應提供 `dry_run` 和 `idempotency_key`，更新與留言另有 `expected_updated_on`。舊服務可能忽略未知參數而直接寫入，切勿用送出請求的方式測試預覽支援性。
 
@@ -161,7 +167,7 @@ Claude Code 可在 `/plugin` 的 Installed 管理更新與移除；Codex 使用 
 發布前同步更新三個 plugin manifest、`redmine-mcp-node/package.json` 及 `redmine-mcp-node/package-lock.json`。正式版標籤採 `vMAJOR.MINOR.PATCH`，候選版採 `vMAJOR.MINOR.PATCH-rc.N`，N 從 1 開始。以下指令僅檢查本機檔案。
 
 ```sh
-node scripts/check-plugin-release.mjs v1.0.1
+node scripts/check-plugin-release.mjs v1.0.2
 ```
 
 推送版本標籤後，Release workflow 檢查目標提交是否已合併至 `main`、版本及資源是否一致，通過跨平台測試後才建立 GitHub Release。有相應的 `docs/<標籤>.md` 時一併附上版本說明。候選版標示為預發布，且不設為 Latest。兩個市集來源均追蹤 `main`，合併到該分支仍會影響從市集更新的使用者。

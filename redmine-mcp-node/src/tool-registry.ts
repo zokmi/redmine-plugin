@@ -124,6 +124,7 @@ export function dictionary(description: string, item?: Field<unknown>): Field<Js
   };
 }
 
+export const reviewKey = nullable(string('一般操作可省略。BDD 回覆及附件必填 bdd-review.mjs upload 核發的 review_key，不得以 general 取代。'), { parseJsonStrings:false });
 export const readSite = nullable(string('省略查全站。代號見 list_sites。'));
 export const writeSite = nullable(string('多站必填。代號見 list_sites。'));
 
@@ -214,12 +215,14 @@ export function bindToolRegistry(mcp: McpServer, redact: (text: string) => strin
           // discard a misspelled safety control and proceed with a real write.
           if (Object.hasOwn(fields, 'dry_run')) {
             for (const key of Object.keys(args)) {
-              if (!Object.hasOwn(fields, key) && /^(dryrun|expectedupdatedon|idempotencykey|preview)$/.test(
+              if (!Object.hasOwn(fields, key) && /^(dryrun|expectedupdatedon|idempotencykey|reviewkey|preview)$/.test(
                 key.replace(/[-_\s]/g, '').toLowerCase())) {
                 throw new ToolError('寫入保護參數不正確，請依工具欄位使用 dry_run、expected_updated_on 或 idempotency_key');
               }
             }
           }
+          if (Object.hasOwn(fields,'review_key') && Object.keys(args).some(k => !Object.hasOwn(fields,k) &&
+            ((args.review_key != null && args.review_key !== 'general') || /^reviewkey$/i.test(k.replace(/[-_\s]/g,''))))) throw new ToolError('未知寫入參數，請檢查 review_key。');
           const parsed: JsonObject = { ...defaults };
           for (const { key, field, reuse } of inputs) {
             const supplied = Object.hasOwn(args, key);

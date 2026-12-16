@@ -54,6 +54,6 @@ test('the five reading routes resolve deployed instructions, evidence requiremen
   assert.match(doctor, /前次寫入未收到結果，先查是否已寫入/);
   assert.match(doctor, /服務已停止、埠空閒且使用者授權時/);
   assert.match(audit, /只有 .PASS. 可以回寫/);
-  assert.match(writer, /已有明確寫入授權就執行，否則取得確認/);
+  assert.match(writer, /已有明確寫入授權且通過適用審核就執行，否則取得確認/);
   assert.match(release, /每次過版仍須全數檢核/);
 });

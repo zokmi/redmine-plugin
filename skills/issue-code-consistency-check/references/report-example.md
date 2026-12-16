@@ -20,4 +20,4 @@ Repo、基準與目標、單數、提交數、未涵蓋的 repo 或版本。
 
 列無單號 commit 的 hash 與標題、非指定單號、指定但查無異動的單號。彙總一致、部分不一致與無法查核的單數，以及優先處理事項。
 
-BDD 回寫另記選用 skill 與原因、審核結果、證據位置。僅 `PASS` 放行；`FAIL`、`UNVERIFIED`、`UNAVAILABLE` 停止回寫並保存證據。
+BDD 回寫另記選用 skill 與原因、審核結果、證據位置。一致性 `PASS` 後仍須依全文送審規則核對草稿及附件；`FAIL`、`UNVERIFIED`、`UNAVAILABLE` 停止回寫並保存證據。

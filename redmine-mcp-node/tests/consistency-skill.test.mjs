@@ -51,9 +51,19 @@ test('consistency selection and evidence gates retain their documented decisions
   assert.deepEqual(select_skill({ needsCodeConsistency: true, issueSystem: 'Redmine', availableSkills: candidates }),
     { status: 'SELECTED', skill: 'issue-code-consistency-check' });
   const evidence = { consistency: 'PASS', screenshots: { allMasked: true, attachmentsVerified: true } };
+  assert.equal(can_update_redmine(evidence), false);
+  evidence.draftReview = 'PASS';
+  assert.equal(can_update_redmine(evidence), false);
+  const review_key = 'a'.repeat(64), requestDigest = 'b'.repeat(64);
+  evidence.draftReview = { status:'PASS', phase:'send', kind:'final', closeable:true, review_key, requestDigest };
+  evidence.readback = { status:'PASS', journal_id:1, review_key, request_sha256:requestDigest };
+  assert.equal(can_update_redmine(evidence), false);
+  evidence.bdd = { passed:2, failed:0, blocked:0, notRun:0 };
+  assert.equal(can_update_redmine({...evidence, draftReview:{...evidence.draftReview,phase:'upload'}}), false);
+  assert.equal(can_update_redmine({...evidence, readback:{...evidence.readback,review_key:'c'.repeat(64)}}), false);
   assert.equal(can_update_redmine(evidence), true);
   for (const key of ['failed', 'blocked', 'notRun']) {
-    assert.equal(can_update_redmine({ ...evidence, bdd: { [key]: 1 } }), false);
+    assert.equal(can_update_redmine({ ...evidence, bdd: { ...evidence.bdd, [key]: 1 } }), false);
   }
   assert.equal(can_update_redmine({ ...evidence, screenshots: {} }), false);
   assert.equal(can_update_redmine({ ...evidence, consistency: 'UNVERIFIED' }), false);

@@ -37,6 +37,9 @@ for (const skill of ['redmine-issue-writing', 'redmine-batch-update', 'redmine-d
   await readFile(new URL(`skills/${skill}/SKILL.md`, root));
 }
 for (const file of [
+  'skills/redmine-issue-writing/scripts/bdd-review.mjs',
+  'skills/redmine-issue-writing/references/bdd-draft-review.md',
+  'skills/redmine-issue-writing/references/bdd-verification-note.md',
   'skills/redmine-batch-update/scripts/batch.mjs',
   'scripts/install-local-service.ps1', 'scripts/validate-service-config.mjs',
   'scripts/validate-service-config.py', 'scripts/doctor.ps1', 'scripts/token-inheritance.ps1',
