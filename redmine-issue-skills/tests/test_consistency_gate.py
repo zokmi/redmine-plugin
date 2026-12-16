@@ -52,10 +52,16 @@ def test_no_matching_skill_returns_unavailable():
 def test_only_complete_pass_evidence_can_write_issue():
     base = {
         "bdd": {"passed": 2, "failed": 0, "blocked": 0, "notRun": 0},
+        "draftReview": {"phase":"send", "kind":"final", "status":"PASS", "closeable":True,
+                        "review_key":"a"*64, "requestDigest":"b"*64},
+        "readback": {"status":"PASS", "journal_id":1, "review_key":"a"*64, "request_sha256":"b"*64},
         "consistency": "PASS",
         "screenshots": {"allMasked": True, "attachmentsVerified": True},
     }
 
     assert MODULE.can_update_redmine(base) is True
+    for invalid in ({"bdd":{}}, {"draftReview":"PASS"}, {"readback":{}},
+                    {"readback":{**base["readback"], "request_sha256":"c"*64}}):
+        assert MODULE.can_update_redmine({**base, **invalid}) is False
     assert MODULE.can_update_redmine({**base, "consistency": "UNVERIFIED"}) is False
     assert MODULE.can_update_redmine({**base, "screenshots": {"allMasked": False, "attachmentsVerified": True}}) is False

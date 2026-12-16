@@ -1,3 +1,4 @@
+import { guardUpload } from '../bdd-guard.js';
 import { basename, extname } from 'node:path';
 import { createRequire } from 'node:module';
 import { finished } from 'node:stream/promises';
@@ -217,7 +218,7 @@ export function registerAttachments(tools: ToolRegistry, sites: SiteRegistry, st
       return { site: name, attachment_id, filename: neutralizeUntrustedMarkers(basename(path)), path, bytes, ...(errors && { site_errors: Object.fromEntries(errors) }) };
     } catch (error) { await store.discard(staged); throw error; }
   });
-  tools.register(attachmentContracts.upload_attachment, async ({ file_path, content_base64, site, filename: requested }, signal) => {
+  tools.register(attachmentContracts.upload_attachment, async ({ review_key, file_path, content_base64, site, filename: requested }, signal) => {
     const [name, target] = sites.resolveForWrite(site);
     if (file_path && content_base64) throw new ToolError('file_path 與 content_base64 只能給一個');
     let bytes: Uint8Array, contentType: string, display: string;
@@ -230,9 +231,12 @@ export function registerAttachments(tools: ToolRegistry, sites: SiteRegistry, st
       if (!bytes.length || bytes.length > target.settings.maxAttachmentBytes) throw new ToolError('檔案內容為空或超過大小上限');
       display = filename(requested || file_path); contentType = mime(display);
     } else throw new ToolError('請給 file_path 或 content_base64 其中一個');
+    const approval = guardUpload(review_key, name, display, bytes, contentType, undefined, target.reviewAliases,
+      file_path && requested ? basename(file_path) : undefined);
     const response = await target.transport.upload(display, bytes, signal); const token = object(object(response.data).upload).token;
     if (!token) throw new ToolError('Redmine 未回傳 upload token，請確認站台是否允許附件上傳');
+    approval.receipt(token);
     const reference = /[\s()<>]/.test(display) ? `![](<${display}>)` : `![](${display})`;
-    return { site: name, token, filename: display, content_type: contentType, bytes: bytes.length, ...(contentType.startsWith('image/') ? { markdown: reference } : {}) };
+    return { site: name, token, filename: display, content_type: contentType, bytes: bytes.length, ...(approval.reviewed && {sha256: approval.sha256, review_key}), ...(contentType.startsWith('image/') ? { markdown: reference } : {}) };
   });
 }

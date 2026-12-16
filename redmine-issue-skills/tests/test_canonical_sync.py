@@ -7,6 +7,8 @@ def test_historical_guides_match_canonical_source():
     canonical = legacy.parent / "skills" / "redmine-issue-writing"
     note = Path("references/bdd-verification-note.md")
 
+    review = Path("references/bdd-draft-review.md")
+    assert (canonical / review).is_file() and not (legacy / review).exists()
     assert (canonical / note).is_file()
     assert not (legacy / note).exists()
 
@@ -14,10 +16,12 @@ def test_historical_guides_match_canonical_source():
     legacy_link = b"](../skills/redmine-issue-writing/references/bdd-verification-note.md"
     canonical_skill = (canonical / "SKILL.md").read_bytes()
     assert canonical_link in canonical_skill
-    assert (legacy / "SKILL.md").read_bytes() == canonical_skill.replace(canonical_link, legacy_link)
+    assert (legacy / "SKILL.md").read_bytes() == canonical_skill.replace(canonical_link, legacy_link).replace(
+        b"](references/bdd-draft-review.md", b"](../skills/redmine-issue-writing/references/bdd-draft-review.md"
+    )
 
     for source in (canonical / "references").rglob("*.md"):
         relative = source.relative_to(canonical)
-        if relative != note:
+        if relative not in (note, review):
             target = legacy / relative
             assert target.read_bytes() == source.read_bytes(), str(target)

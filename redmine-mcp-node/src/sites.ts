@@ -11,6 +11,7 @@ const BATCH_TIMEOUT_MS = 25_000;
 export type TransportFactory = (site: SiteSettings) => RedmineTransport;
 
 export interface Site {
+  readonly reviewAliases?: readonly string[];
   readonly settings: SiteSettings;
   readonly transport: RedmineTransport;
   readonly queries?: QueryLimiter;
@@ -24,6 +25,18 @@ export interface SiteRegistry {
 }
 
 export function createSiteRegistry(settings: Settings, factory: TransportFactory = createTransport): SiteRegistry {
+  // Site selection stays exact. Only the checks for bypassing BDD review span aliases.
+  const aliases = new Map<string,string[]>();
+  for (const [name, settingsForSite] of settings.sites) {
+    if (!URL.canParse(settingsForSite.url)) continue;
+    const url = new URL(settingsForSite.url);
+    const endpoint = url.origin + url.pathname.replace(/\/+$/, '');
+    const group = aliases.get(endpoint) ?? [];
+    group.push(name);
+    aliases.set(endpoint,group);
+  }
+  const reviewAliases = new Map<string,readonly string[]>();
+  for (const group of aliases.values()) for (const name of group) reviewAliases.set(name,group);
   const sites = new Map<string, Site>();
   let closed = false;
   function close() {
@@ -40,7 +53,7 @@ export function createSiteRegistry(settings: Settings, factory: TransportFactory
   }
   try {
     for (const [name, site] of settings.sites) {
-      sites.set(name, { settings: site, transport: factory(site), queries: new QueryLimiter(site.maxConcurrentQueries) });
+      sites.set(name, { settings: site, reviewAliases:reviewAliases.get(name), transport: factory(site), queries: new QueryLimiter(site.maxConcurrentQueries) });
     }
   } catch (error) {
     close();

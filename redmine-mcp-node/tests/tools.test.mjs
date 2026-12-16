@@ -315,6 +315,14 @@ test('MCP tools/list preserves the sixteen migrated contracts with the current j
   assert.deepEqual(tools.map((tool) => tool.name), expected.map((tool) => tool.name));
   // Check the additional optional inputs separately from the captured fixture.
   const current = withoutSchemaTitles(tools);
+  for (const name of ['update_issue','add_issue_note','upload_attachment']) {
+    const fields = current.find(tool => tool.name === name).inputSchema.properties;
+    assert.match(fields.review_key.description, /一般操作可省略.*BDD.*必填.*review_key.*general/);
+    assert.ok(!current.find(tool => tool.name === name).inputSchema.required?.includes('review_key'));
+    assert.deepEqual(fields.review_key.anyOf, [{type:'string'},{type:'null'}]);
+    assert.equal(fields.review_key.default, null);
+    delete fields.review_key;
+  }
   for (const name of ['create_issue','update_issue','add_issue_note']) {
     const props = current.find(tool => tool.name === name).inputSchema.properties;
     assert.equal(props.dry_run.default, false);

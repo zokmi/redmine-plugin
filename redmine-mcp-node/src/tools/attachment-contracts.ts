@@ -1,4 +1,4 @@
-import { defaulted, integer, ToolError, nullable, readSite, selectFields, string, writeSite, type ToolRegistry } from '../tool-registry.js';
+import { reviewKey, defaulted, integer, ToolError, nullable, readSite, selectFields, string, writeSite, type ToolRegistry } from '../tool-registry.js';
 export const attachmentFields = ['id', 'filename', 'filesize', 'author', 'created_on'] as const;
 export const attachmentContracts = {
   list_attachments: { name: "list_attachments", description: "列出指定 issue 的附件清單，包含附件 id、檔名、大小、上傳者與時間。", annotations: {"readOnlyHint":true}, fields: {
@@ -20,7 +20,8 @@ export const attachmentContracts = {
     attachment_id: integer("附件編號，可用 list_attachments 取得。"),
     site: nullable(string("站台代號；省略時會跨站尋找該附件，但多個站台都有時會拒絕下載並要求指定。")),
   } },
-  upload_attachment: { name: "upload_attachment", description: "把圖片或檔案上傳到 Redmine，取得 upload token。token 要再帶進 create_issue／update_issue／add_issue_note 的 uploads 參數，才會真正掛到 issue 上。file_path 僅接受受管理附件或目標站台上傳目錄內的檔案。上傳不修改原始檔，下載的管理暫存有保存期限；只有圖片內容而沒有合法路徑時用 content_base64，僅接受 PNG／JPEG／GIF／WebP。回傳的 filename 是上傳後使用的檔名，帶進 uploads 時用它，寫入工具會據此自動把圖片內嵌到內文；markdown 欄位是現成語法，想自己決定位置時直接寫進內文。", annotations: {"destructiveHint":false,"idempotentHint":false,"readOnlyHint":false}, fields: {
+  upload_attachment: { name: "upload_attachment", description: "BDD 附件須先依 bdd-draft-review.md 全文審核 PASS。把圖片或檔案上傳到 Redmine，取得 upload token。token 要再帶進 create_issue／update_issue／add_issue_note 的 uploads 參數，才會真正掛到 issue 上。file_path 僅接受受管理附件或目標站台上傳目錄內的檔案。上傳不修改原始檔，下載的管理暫存有保存期限；只有圖片內容而沒有合法路徑時用 content_base64，僅接受 PNG／JPEG／GIF／WebP。回傳的 filename 是上傳後使用的檔名，帶進 uploads 時用它，寫入工具會據此自動把圖片內嵌到內文；markdown 欄位是現成語法，想自己決定位置時直接寫進內文。", annotations: {"destructiveHint":false,"idempotentHint":false,"readOnlyHint":false}, fields: {
+    review_key: reviewKey,
     file_path: nullable(string("受管理附件或站台允許的上傳目錄內的檔案路徑；與 content_base64 二者其一必填。")),
     content_base64: nullable(string("圖片內容的 base64，可含 data URI 前綴；只接受 PNG／JPEG／GIF／WebP，與 file_path 互斥。")),
     site: writeSite,

@@ -4,6 +4,7 @@
     "write": "多站必填。代號見 list_sites。"
   },
   "tools": {
+    "upload_attachment": "BDD 附件須先依 bdd-draft-review.md 全文審核 PASS。把圖片或檔案上傳到 Redmine，取得 upload token。token 要再帶進 create_issue／update_issue／add_issue_note 的 uploads 參數，才會真正掛到 issue 上。file_path 僅接受受管理附件或目標站台上傳目錄內的檔案。上傳不修改原始檔，下載的管理暫存有保存期限；只有圖片內容而沒有合法路徑時用 content_base64，僅接受 PNG／JPEG／GIF／WebP。回傳的 filename 是上傳後使用的檔名，帶進 uploads 時用它，寫入工具會據此自動把圖片內嵌到內文；markdown 欄位是現成語法，想自己決定位置時直接寫進內文。",
     "list_projects": "列出各站專案 id、名稱與 identifier，供 project_id 使用。",
     "list_trackers": "各站追蹤標籤名稱與站內 id。",
     "list_issue_statuses": "各站工單狀態名稱與站內 id。",
@@ -38,6 +39,7 @@
     "create_project.tracker_ids": "啟用的追蹤標籤 id，見 list_trackers。",
     "create_project.enabled_module_names": "啟用模組，如 issue_tracking、wiki，省略用站台預設。",
     "update_issue.description": "依骨架填完整 Markdown 概述：bug 用 stage=report，change／feature 省略 stage。經授權的 bug 診斷（stage=diagnose）、change 評估（stage=assess）用 add_issue_note。新需求修正與查證事實寫回概述。資料表與關聯寫在資料工作的承辦單概述，未拆則寫在需求主單概述。",
-    "add_issue_note.notes": "不可空白。實作／除錯／測試須獲回覆授權，只列實際驗證與未驗證項目，驗收以概述為準。摘要、根因及實作留開發報告。另獲授權的診斷（stage=diagnose）或評估（stage=assess）用對應格式。新需求評估與修正用 update_issue 更新概述。資料表與關聯寫在資料工作的承辦單概述，未拆則寫在需求主單概述。"
+    "update_issue.notes": "隨這次更新附帶的說明註解。BDD 回覆須先依 bdd-draft-review.md 全文送審。",
+    "add_issue_note.notes": "不可空白。BDD 回覆須先依 bdd-draft-review.md 全文送審。實作／除錯／測試須獲回覆授權，只列實際驗證與未驗證項目，驗收以概述為準。摘要、根因及實作留開發報告。另獲授權的診斷（stage=diagnose）或評估（stage=assess）用對應格式。新需求評估與修正用 update_issue 更新概述。資料表與關聯寫在資料工作的承辦單概述，未拆則寫在需求主單概述。"
   }
 }

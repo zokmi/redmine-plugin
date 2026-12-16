@@ -6,6 +6,7 @@ Redmine mutation is performed here.
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 
@@ -37,14 +38,25 @@ def select_skill(context: dict[str, Any]) -> dict[str, Any]:
 
 
 def can_update_redmine(evidence: dict[str, Any]) -> bool:
-    """Return whether every required closeout gate is satisfied."""
-    bdd = evidence.get("bdd", {})
-    screenshots = evidence.get("screenshots", {})
+    """Require a complete final review and matching journal readback."""
+    bdd = evidence.get("bdd")
+    review = evidence.get("draftReview")
+    readback = evidence.get("readback")
+    screenshots = evidence.get("screenshots")
+    if not all(isinstance(item, dict) for item in (bdd, review, readback, screenshots)):
+        return False
     return (
-        evidence.get("consistency") == "PASS"
-        and bdd.get("failed", 0) == 0
-        and bdd.get("blocked", 0) == 0
-        and bdd.get("notRun", 0) == 0
+        review.get("status") == "PASS" and review.get("phase") == "send"
+        and review.get("kind") == "final" and review.get("closeable") is True
+        and readback.get("status") == "PASS"
+        and type(readback.get("journal_id")) is int and readback["journal_id"] > 0
+        and all(isinstance(review.get(k), str) and re.fullmatch("[a-f0-9]{64}", review[k])
+                for k in ("review_key", "requestDigest"))
+        and review["review_key"] == readback.get("review_key")
+        and review["requestDigest"] == readback.get("request_sha256")
+        and evidence.get("consistency") == "PASS"
+        and type(bdd.get("passed")) is int and bdd["passed"] > 0
+        and all(type(bdd.get(k)) is int and bdd[k] == 0 for k in ("failed", "blocked", "notRun"))
         and screenshots.get("allMasked") is True
         and screenshots.get("attachmentsVerified") is True
     )

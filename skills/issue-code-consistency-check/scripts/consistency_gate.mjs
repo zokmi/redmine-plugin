@@ -19,9 +19,12 @@ export function select_skill(context) {
 
 /** Require complete BDD, screenshot and consistency evidence before a Redmine update. */
 export function can_update_redmine(evidence) {
-  const bdd = evidence.bdd ?? {};
-  const screenshots = evidence.screenshots ?? {};
-  return evidence.consistency === 'PASS' &&
-    ['failed', 'blocked', 'notRun'].every((key) => !Object.hasOwn(bdd, key) || bdd[key] === 0 || bdd[key] === false) &&
-    screenshots.allMasked === true && screenshots.attachmentsVerified === true;
+  const { bdd, draftReview:review, readback, screenshots } = evidence;
+  return review?.status === 'PASS' && review.phase === 'send' && review.kind === 'final' &&
+    review.closeable === true && readback?.status === 'PASS' && Number.isSafeInteger(readback.journal_id) &&
+    readback.journal_id > 0 && [review.review_key, review.requestDigest].every(v => /^[a-f0-9]{64}$/.test(v)) &&
+    review.review_key === readback.review_key && review.requestDigest === readback.request_sha256 &&
+    evidence.consistency === 'PASS' && Number.isSafeInteger(bdd?.passed) && bdd.passed > 0 &&
+    ['failed','blocked','notRun'].every(k => bdd[k] === 0) &&
+    screenshots?.allMasked === true && screenshots.attachmentsVerified === true;
 }

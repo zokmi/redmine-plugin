@@ -1,8 +1,22 @@
-import { test } from 'node:test';
+import { test, after } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createServer } from '../dist/server.js';
+
+// Never write the mocked upload receipts into a developer's service directory.
+const home = mkdtempSync(join(tmpdir(),'attachment-receipts-'));
+const previous = {HOME:process.env.HOME, USERPROFILE:process.env.USERPROFILE};
+process.env.HOME = process.env.USERPROFILE = home;
+after(() => {
+  for (const [key,value] of Object.entries(previous)) {
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+  rmSync(home,{recursive:true,force:true});
+});
 
 test('tools/call reports the known Windows cache owner issue and hides other storage errors', async (t) => {
   const { AdministratorsOwnedItemError } = await import('../dist/storage/store.js');
@@ -320,7 +334,8 @@ test('large base64 blocks preserve bytes across raw and normalized boundaries', 
   const image=bytes.toString('base64'), signal=new AbortController().signal;
   for(const cut of [0,65535,65536,65537,131071]) {
     const wrapped=image.slice(0,cut)+'\u0085'+image.slice(cut);
-    await handlers.get('upload_attachment')({content_base64:wrapped},signal);
+    const receipt = await handlers.get('upload_attachment')({content_base64:wrapped},signal);
+    assert.equal('sha256' in receipt, false);
   }
   assert.equal(uploaded,5);
   await assert.rejects(handlers.get('upload_attachment')({content_base64:'data:;base64,data:;base64,'+image.slice(0,12)},signal),/base64/);
