@@ -1,5 +1,7 @@
 # Redmine Plugin
 
+[v1.0.3](docs/v1.0.3.md) 的 BDD 註記直接呈現逐項修正成果與必要證據。版本、統計和補充留在使用者對話與本機報告。
+
 [v1.0.2](docs/v1.0.2.md) 加入 [BDD 全文送審與回讀](skills/redmine-issue-writing/references/bdd-draft-review.md)，需同步更新 skill 和 Node 服務才能核對預覽摘要。上一版見 [v1.0.1](docs/v1.0.1.md)。升級前請先閱讀 [寫入保護與回復限制](docs/v1.0.0.md)。
 
 同一服務內，每個站台預設一次送出一筆 JSON GET，不同站台可並行。站台可承受更多並行查詢時，在對應的 `[sites.代號]` 下加入 `max_concurrent_queries = 2`（1 至 4），重新載入服務後生效。排隊計入工具逾時，取消的查詢不會送出。
