@@ -614,7 +614,7 @@ catch { throw 'The service is running, but installing the doctor helper failed.'
 # Persisting a new user variable already sends the Windows notification.
 if (-not $persistToken -and [string](Get-UserToken) -ceq $token) {
     $notice = Repair-RedmineTokenInheritance $token
-    if ($notice -eq 'ENV_REFRESH_SENT') { Write-Warning 'ENV_REFRESH_SENT. Fully exit and reopen the MCP host from Start.' }
+    if ($notice -eq 'ENV_REFRESH_SENT') { Write-Warning 'ENV_REFRESH_SENT. Claude Code: reconnect via /mcp. Codex and other hosts: fully exit and reopen from Start.' }
     if ($notice -eq 'ENV_REFRESH_FAILED') { Write-Warning 'ENV_REFRESH_FAILED. Save work and sign out and back in.' }
     if ($notice -eq 'TOKEN_OVERRIDE') { Write-Warning 'TOKEN_OVERRIDE. Check the host token override. No changes made to it.' }
 }
