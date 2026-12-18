@@ -1,5 +1,7 @@
 # Redmine Plugin
 
+[v1.0.4](docs/v1.0.4.md) 讓 Claude Code 每次連線時從 Windows 使用者登錄檔讀取本機服務權杖，權杖建立或更換後重連即可，不必重開宿主。
+
 [v1.0.3](docs/v1.0.3.md) 的 BDD 註記直接呈現逐項修正成果與必要證據。版本、統計和補充留在使用者對話與本機報告。
 
 [v1.0.2](docs/v1.0.2.md) 加入 [BDD 全文送審與回讀](skills/redmine-issue-writing/references/bdd-draft-review.md)，需同步更新 skill 和 Node 服務才能核對預覽摘要。上一版見 [v1.0.1](docs/v1.0.1.md)。升級前請先閱讀 [寫入保護與回復限制](docs/v1.0.0.md)。
@@ -118,9 +120,11 @@ Windows 附件目錄與其中的檔案必須由執行服務的使用者擁有。
 
 Windows 安裝、重啟或 Doctor 驗證服務成功後，會比對使用者與呼叫行程的 Redmine 本機權杖。首次寫入權杖由 Windows 通知。服務顯示 `HEALTHY` 或 `RECOVERED` 時仍請查看附註。
 
-- `ENV_REFRESH_SENT` 表示使用者權杖有效，但行程缺值。外掛已廣播一次 `WM_SETTINGCHANGE`（Environment）。這無法更新執行中的 Orca，也無法確認 Explorer 已重載。請完全退出 Orca，從開始功能表再開啟並重連。
+- `ENV_REFRESH_SENT` 表示使用者權杖有效，但行程缺值。外掛已廣播一次 `WM_SETTINGCHANGE`（Environment）。Claude Code 經由 `headersHelper` 在每次連線時讀取 `HKCU\Environment`，用 `/mcp` 重連即可。Codex 等只讀環境變數的宿主無法由廣播更新，請完全退出後從開始功能表再開啟並重連。
 - `ENV_REFRESH_FAILED` 表示廣播失敗或逾時。請儲存工作後登出 Windows 再登入。
-- `TOKEN_OVERRIDE` 表示行程已有不同值。請檢查宿主啟動設定。外掛不廣播，也不覆寫該值。
+- `TOKEN_OVERRIDE` 表示行程已有不同值。請檢查宿主啟動設定。外掛不廣播，也不覆寫該值。Windows 上的 Claude Code 以 `headersHelper` 讀到的使用者登錄檔權杖為準（與共用服務啟動時採用的值相同），行程值只影響 Codex 等宿主。
+
+Claude Code 設定同時保留靜態 `headers`（展開 `${REDMINE_MCP_LOCAL_TOKEN}`）與 `headersHelper`（`scripts/mcp-auth-header.mjs`）。Claude Code 執行 plugin helper 時會移除名稱含 `TOKEN` 的環境變數，因此 helper 只讀 Windows 使用者登錄檔；讀不到或非 Windows 時輸出空物件，改由靜態 `headers` 提供權杖。helper 以系統目錄的 `reg.exe` 讀取登錄檔，並需要 Claude Code 行程 `PATH` 上的 `node`；找不到 `node` 時 helper 無法啟動，請先執行 `node --version` 確認。
 
 繼承檢查不會重建權杖或改寫登錄。Doctor 找不到有效使用者權杖時仍回報 `TOKEN_UNAVAILABLE`。
 

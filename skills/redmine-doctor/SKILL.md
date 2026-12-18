@@ -9,7 +9,7 @@ Windows 發生本機連線錯誤時，從實際載入的 SKILL.md 解析 plugin 
 
 Doctor 可自動啟動同一份已安裝服務。已確認身分的程序未監聽或持續回 502／503 時，核對設定後可例行重啟。它暫用同一 Windows 使用者的加密快照還原啟動環境，保留權杖並核對設定，最後恢復呼叫端環境。
 
-- 即使服務健康，也要看附註。ENV_REFRESH_SENT 表示已廣播，請使用者完全退出 Orca 再從開始功能表開啟。ENV_REFRESH_FAILED 提示儲存後登出再登入。TOKEN_OVERRIDE 檢查宿主覆寫，不改權杖。
+- 即使服務健康，也要看附註。ENV_REFRESH_SENT：Claude Code 用 `/mcp` 重連；Codex 須完全退出再從開始功能表開啟。ENV_REFRESH_FAILED 提示儲存後登出再登入。TOKEN_OVERRIDE 檢查宿主覆寫，不改權杖。
 - 成功時重連 MCP，以 `get_current_user` 驗證（多站明寫 site），繼續原任務。前次寫入未收到結果，先查是否已寫入，再決定是否補送。
 - 自動修復限一次。埠占用、程序身分不符、權杖／設定不相容或缺少部署，保留現場資訊、回報診斷，按需用 redmine-setup。
 - 舊 manifest 缺少快照且回報 `ENVIRONMENT_CHANGED`，說明原因，勿重試或猜原 shell。僅在服務已停止、埠空閒且使用者授權時，用 `install-local-service.ps1 -Restart -AdoptEnvironment` 驗證及採用目前環境；不得繞過設定或權杖核對。

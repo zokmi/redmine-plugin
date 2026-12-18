@@ -70,6 +70,7 @@ jobs:
         if: runner.os == 'Linux' && github.ref_type != 'tag' && github.event_name != 'workflow_dispatch'
         run: |
           node --check scripts/local-service.mjs
+          node --check scripts/mcp-auth-header.mjs
           version=$(node -p 'require("./redmine-mcp-node/package.json").version')
           node scripts/check-plugin-release.mjs "v$version"
 
@@ -92,7 +93,9 @@ jobs:
           node-version: '22'
 
       - name: Check Node.js launcher syntax
-        run: node --check scripts/local-service.mjs
+        run: |
+          node --check scripts/local-service.mjs
+          node --check scripts/mcp-auth-header.mjs
 
       - name: Verify tag and main ancestry
         run: |
