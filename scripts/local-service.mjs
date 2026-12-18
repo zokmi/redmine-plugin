@@ -1,3 +1,4 @@
+import {readToken} from './mcp-auth-header.mjs';
 import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, request } from 'node:http';
@@ -6,10 +7,18 @@ import { createInterface } from 'node:readline';
 const host = '127.0.0.1';
 const [python, portArgument = '18765'] = process.argv.slice(2);
 const port = Number(portArgument);
-import {readToken} from './mcp-auth-header.mjs';
-const localToken = process.argv.at(-1) === '--token-stdin'
-  ? (await createInterface({input: process.stdin})[Symbol.asyncIterator]().next()).value
-  : readToken();
+// The supervisor consumes one line. Leaving stdin active prevents POSIX shutdown
+// when the launcher keeps its end of the pipe open.
+async function readStartupToken() {
+  const lines = createInterface({input: process.stdin});
+  try {
+    return (await lines[Symbol.asyncIterator]().next()).value;
+  } finally {
+    lines.close();
+    process.stdin.destroy();
+  }
+}
+const localToken = process.argv.at(-1) === '--token-stdin' ? await readStartupToken() : readToken();
 if (!python || !Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error('Usage: node local-service.mjs <python executable> [port]');
 }

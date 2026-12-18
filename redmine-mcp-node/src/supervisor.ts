@@ -1,4 +1,5 @@
 // @ts-nocheck
+import {serviceToken as readToken} from './local-token.mjs';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { forwardedHeaders, hasBearer } from './proxy-headers.js';
@@ -9,10 +10,18 @@ import { fileURLToPath } from 'node:url';
 const host = '127.0.0.1';
 const portArgument = process.argv[4] ?? '18765';
 const port = Number(portArgument);
-import {serviceToken as readToken} from './local-token.mjs';
-const localToken = process.argv.at(-1) === '--token-stdin'
-  ? (await createInterface({input: process.stdin})[Symbol.asyncIterator]().next()).value
-  : readToken();
+// The supervisor consumes one line. Leaving stdin active prevents POSIX shutdown
+// when the launcher keeps its end of the pipe open.
+async function readStartupToken() {
+  const lines = createInterface({input: process.stdin});
+  try {
+    return (await lines[Symbol.asyncIterator]().next()).value;
+  } finally {
+    lines.close();
+    process.stdin.destroy();
+  }
+}
+const localToken = process.argv.at(-1) === '--token-stdin' ? await readStartupToken() : readToken();
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error('Usage: redmine-mcp serve [--port PORT]');
 }

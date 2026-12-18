@@ -46,6 +46,20 @@ test('stdio works with existing configuration', {timeout: 30000}, async t => {
   const result = await c.callTool({name:'list_sites', arguments:{}});
   assert.equal(result.structuredContent.configured_sites[0].url, 'https://example.invalid');
 });
+test('supervisor exits on SIGTERM with the launch pipe still open', {timeout: 30000}, async t => {
+  const port = await freePort();
+  const code = "process.argv[1] = " + JSON.stringify(cli) + "; await import(" +
+    JSON.stringify(pathToFileURL(cli).href) + "); process.on('message', () => process.emit('SIGTERM'));";
+  const proc = launch(['--input-type=module', '-e', code, cli, 'serve', '--port', String(port), '--token-stdin'],
+    {env, stdio:['pipe', 'pipe', 'pipe', 'ipc']});
+  t.after(() => { if (proc.exitCode === null) proc.kill('SIGKILL'); });
+  await ready(proc);
+  const exited = once(proc, 'exit');
+  proc.send('stop', () => proc.disconnect());
+  const [status] = await exited;
+  assert.equal(status, 0);
+});
+
 test('serve authenticates and accepts concurrent SDK sessions', {timeout: 30000}, async t => {
   const port = await freePort();
   const proc = launch([cli, 'serve', '--port', String(port), '--token-stdin'], {env:{...env}, stdio:['pipe','pipe','pipe']});
