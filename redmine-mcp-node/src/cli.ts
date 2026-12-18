@@ -26,7 +26,7 @@ async function main() {
     await (await import('./config-cli.js')).showConfig(process.env);
   } else if (args[0] === 'config' && args.length >= 2) {
     await (await import('./config-cli.js')).editConfig(args.slice(1), process.env);
-  } else if (args[0] === 'serve' && (args.length === 1 || (args.length === 3 && args[1] === '--port'))) {
+  } else if (args[0] === 'serve' && (args.length === 1 || (args[1] === '--port' && (args.length === 3 || (args.length === 4 && args[3] === '--token-stdin'))))) {
     await import('./supervisor.js');
   } else throw new Error('Usage: redmine-mcp [setup | config <command> | doctor | serve [--port PORT]]');
 }

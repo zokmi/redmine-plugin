@@ -1,6 +1,6 @@
 {
   "name": "redmine",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "description": "Redmine MCP 支援每日摘要、開單前查重、寫入預覽、批次更新、工單與程式異動查核及版更項目整理。",
   "author": {
     "name": "zokmi"

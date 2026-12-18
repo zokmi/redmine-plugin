@@ -10,4 +10,4 @@ description: 當使用者首次設定 Redmine plugin、設定站台與 API 金�
 3. 建置成功後，請使用者在自己的互動終端機執行 `node '<絕對路徑>/dist/cli.js' setup`，輸入網址、站台代號與 API 金鑰。引用路徑須保留空白及特殊字元。金鑰不可貼進對話、命令列參數或工具輸出。
 4. 精靈與共用服務須用同一設定檔。預設為 Windows `%APPDATA%/redmine-mcp/config.toml` 或其他平台 `~/.config/redmine-mcp/config.toml`（遵循 `XDG_CONFIG_HOME`），可用 `REDMINE_CONFIG` 覆寫。僅查看精靈結果或遮罩後的 `config show`。維護沿用同一 CLI，只做使用者要求的 `config show`、`config set-site` 或 `config remove-site`。
 5. 依[共用服務指引](../../README.md#啟動本機共用服務)啟動。Windows 安裝、升級及舊 Python 遷移均用 `scripts/install-local-service.ps1` 無視窗啟動 Node.js 服務。`-Restart` 沿用已安裝引擎；設定變更於下次啟動載入。埠被占用先核對監聽程序身分，再依指引切換。
-6. 讓 Codex 與 Claude 繼承同一權杖，重連後以 `get_current_user` 驗證，多站明寫 site。未驗證標「待驗證」。本機拒絕連線（ECONNREFUSED）、重連失敗或啟動逾時，先用 redmine-doctor；恢復後重連、驗證並繼續原任務。
+6. 確認兩個外掛可讀取本機權杖，重連後以 `get_current_user` 驗證，多站明寫 site。未驗證標「待驗證」。本機拒絕連線（ECONNREFUSED）、重連失敗或啟動逾時，先用 redmine-doctor；恢復後重連、驗證並繼續原任務。

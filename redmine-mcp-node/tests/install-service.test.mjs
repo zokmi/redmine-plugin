@@ -110,7 +110,7 @@ watchFixtureClose.unref();
     await copyFile(resolve('../scripts', name), join(root, 'scripts', name));
   }
   const original = await readFile(sourceScript, 'utf8');
-  let fixtureScript = original.replace("[Environment]::GetEnvironmentVariable($tokenName, 'User')", '$env:INSTALL_FIXTURE_USER_TOKEN');
+  let fixtureScript = original.replace("$token = [BitConverter]::ToString($bytes).Replace('-', '')", "$token = 'a' * 32");
   assert.notEqual(fixtureScript, original);
   const beforeInjection = fixtureScript;
   fixtureScript = fixtureScript.replace('    $started = Start-ServiceDeployment $item', "    if ($env:INSTALL_FIXTURE_FAIL) { throw 'fixture startup failure' }\n    $started = Start-ServiceDeployment $item");
@@ -139,9 +139,6 @@ function npm.cmd {
     }
 }`);
   await writeFile(script, fixtureScript);
-  const inheritance = await readFile(resolve('../scripts/token-inheritance.ps1'), 'utf8');
-  await writeFile(join(root, 'scripts', 'token-inheritance.ps1'), inheritance +
-    '\nfunction Send-RedmineEnvironmentChange { return $true }\n');
   await copyFile(resolve('../scripts/doctor.ps1'), join(root, 'scripts', 'doctor.ps1'));
   const s = createServer().listen(0, '127.0.0.1'); await once(s, 'listening'); const port = s.address().port; await new Promise(r => s.close(r));
   const config = join(root, '使用者設定.toml'); const fixture = 'download_dir = "unused-legacy-setting"\n[sites.test]\nurl = "https://example.invalid"\napi_key = "fixture-key"\n'; await writeFile(config, fixture);
@@ -152,7 +149,7 @@ function npm.cmd {
   const systemPath = [join(process.env.SystemRoot, 'System32'), process.env.SystemRoot].join(';');
   env.INSTALL_FIXTURE_BUILD_HELPER = resolve('test-support/installer-build.mjs');
   const buildEvents = [];
-  Object.assign(env, {PATH:[dirname(process.execPath), systemPath].join(';'), LOCALAPPDATA:root, INSTALL_FIXTURE_USER_TOKEN:'a'.repeat(32), INSTALL_FIXTURE_NODE_MODULES:join(sourceNode, 'node_modules'), REDMINE_CONFIG:config});
+  Object.assign(env, {PATH:[dirname(process.execPath), systemPath].join(';'), LOCALAPPDATA:root, INSTALL_FIXTURE_NODE_MODULES:join(sourceNode, 'node_modules'), REDMINE_CONFIG:config});
   let step = 0;
   const run = async (program, args, expected = 0, extra = {}) => {
     t.signal.throwIfAborted();
@@ -216,7 +213,12 @@ function npm.cmd {
   await invoke(['-Restart', '-Port', String(port)], 1);
   assert.equal((await fetch(`http://127.0.0.1:${port}/mcp`)).status, 401);
   await writeFile(manifest, JSON.stringify(state));
-  await invoke(['-Restart'], 1, {INSTALL_FIXTURE_USER_TOKEN:'b'.repeat(32)});
+  const credential = join(dirname(manifest), 'claude-token.dpapi');
+  const encrypted = await readFile(credential);
+  assert.ok(!encrypted.includes('a'.repeat(32)));
+  await writeFile(credential, 'invalid');
+  await invoke(['-Restart'], 1);
+  await writeFile(credential, encrypted);
   await invoke(['-Restart'], 1, {PYTHONPATH:join(root, 'different-python-path')});
   await writeFile(config, '[sites.broken\n');
   await invoke(['-Restart'], 1);
@@ -294,9 +296,11 @@ await import('./dist/cli.js');
   };
   await doctorTest('doctor verifies an owned listener with an authenticated MCP initialize', async () => {
     const doctor = (expected, extra) => run(process.execPath, [join(sourceNode, 'dist', 'cli.js'), 'doctor'], expected, extra);
-    assert.match(await doctor(0), /^HEALTHY\b.*ENV_REFRESH_SENT/);
-    assert.match(await doctor(0, {REDMINE_MCP_LOCAL_TOKEN:'b'.repeat(32)}), /^HEALTHY\b.*TOKEN_OVERRIDE/);
-    assert.match(await doctor(1, {INSTALL_FIXTURE_USER_TOKEN:'b'.repeat(32)}), /^AUTHENTICATED_PROBE_FAILED\b/);
+    assert.match(await doctor(0), /^HEALTHY\b/);
+    assert.match(await doctor(0, {REDMINE_MCP_LOCAL_TOKEN:'b'.repeat(32)}), /^HEALTHY\b/);
+    await writeFile(credential, 'invalid');
+    assert.match(await doctor(1), /^TOKEN_UNAVAILABLE/);
+    await writeFile(credential, encrypted);
     const {envHash, ...beforeMigration} = state;
     await writeFile(manifest, JSON.stringify(beforeMigration));
     assert.match(await doctor(0), /^HEALTHY\b/);
@@ -375,7 +379,9 @@ await import('./dist/cli.js');
     await writeFile(manifest, JSON.stringify(beforeMigration));
     assert.match(await doctor(1), /^LEGACY_MANIFEST\b.*-Restart/);
     await writeFile(manifest, JSON.stringify(state));
-    assert.match(await doctor(1, {INSTALL_FIXTURE_USER_TOKEN:undefined}), /^TOKEN_UNAVAILABLE\b/);
+    await rm(credential);
+    assert.match(await doctor(1), /^TOKEN_UNAVAILABLE/);
+    await writeFile(credential, encrypted);
     const {environmentSnapshot, ...withoutSnapshot} = state;
     await writeFile(manifest, JSON.stringify(withoutSnapshot));
     assert.match(await doctor(1, {PYTHONPATH:join(root, 'different-python-path')}), /^ENVIRONMENT_CHANGED\b/);

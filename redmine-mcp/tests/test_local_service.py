@@ -36,6 +36,7 @@ from pathlib import Path
 from threading import Thread
 
 def watch_parent():
+    sys.stdin.buffer.readline()
     os.read(sys.stdin.fileno(), 1)
     os._exit(0)
 
@@ -80,15 +81,18 @@ server.serve_forever()
     token = "x" * 32
     script = Path(__file__).resolve().parents[2] / "scripts" / "local-service.mjs"
     with subprocess.Popen(
-        [node, str(script), sys.executable, str(port)],
+        [node, str(script), sys.executable, str(port), "--token-stdin"],
+        stdin=subprocess.PIPE,
         cwd=tmp_path,
-        env={**os.environ, "REDMINE_MCP_LOCAL_TOKEN": token, "PYTHONPATH": str(tmp_path)},
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
     ) as service, httpx.Client(
         base_url=f"http://127.0.0.1:{port}",
         headers={"Authorization": f"Bearer {token}"},
         trust_env=False,
         timeout=1,
     ) as http:
+        service.stdin.write((token + "\n").encode())
+        service.stdin.flush()
         try:
             def wait_for_worker() -> None:
                 for _ in range(100):
@@ -154,7 +158,6 @@ async def test_parallel_sessions_share_one_service(tmp_path: Path, runtime: str)
     env = {
         **os.environ,
         "REDMINE_CONFIG": str(config),
-        "REDMINE_MCP_LOCAL_TOKEN": token,
         "LOCALAPPDATA": str(tmp_path),
         "XDG_DATA_HOME": str(tmp_path),
         "PYTHONUTF8": "1",
@@ -188,7 +191,9 @@ async def test_parallel_sessions_share_one_service(tmp_path: Path, runtime: str)
             await asyncio.wait_for(ready.wait(), timeout=10)
 
     with (tmp_path / "service.log").open("w+b") as log:
-        service = subprocess.Popen(command, env=env, stdout=log, stderr=log)
+        service = subprocess.Popen([*command, "--token-stdin"], env=env, stdin=subprocess.PIPE, stdout=log, stderr=log)
+        service.stdin.write((token + "\n").encode())
+        service.stdin.flush()
         try:
             async with httpx.AsyncClient(trust_env=False, timeout=1) as http:
                 for _ in range(150):
@@ -210,7 +215,7 @@ async def test_parallel_sessions_share_one_service(tmp_path: Path, runtime: str)
                 assert denied.status_code == 403
 
             duplicate = await asyncio.to_thread(
-                subprocess.run, command, env=env, capture_output=True, timeout=15, check=False,
+                subprocess.run, [*command, "--token-stdin"], input=(token + "\n").encode(), env=env, capture_output=True, timeout=45, check=False,
             )
             assert duplicate.returncode != 0
             assert "無法監聽" in duplicate.stderr.decode()

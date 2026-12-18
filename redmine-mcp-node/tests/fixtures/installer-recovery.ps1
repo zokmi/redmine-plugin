@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 . (& (Join-Path $PSScriptRoot 'installer-functions.ps1') $Installer @(
     'Get-ProcessEnvironmentEntry','Restore-ProcessEnvironmentVariable','Get-ServiceEnvironment',
     'Protect-ServiceEnvironment','Enter-ServiceEnvironment','Exit-ServiceEnvironment',
-    'Get-ServicePaths','Get-LaunchOverrides','Context-Fingerprint','New-LaunchContext','Listener-Owned','Assert-DoctorContext','Invoke-ServiceDoctor'
+    'Get-ServicePaths','Context-Fingerprint','New-LaunchContext','Listener-Owned','Assert-DoctorContext','Invoke-ServiceDoctor'
 ))
 $env:REDMINE_TEST_SECRET = 'private-test-value'
 Restore-ProcessEnvironmentVariable 'REDMINE_TEST_EMPTY' ([pscustomobject]@{Value=''})
@@ -106,23 +106,6 @@ if ($script:singleReads -ne 0) { throw "Bulk environment checks repeated $script
     $prior = Enter-ServiceEnvironment $context.environmentSnapshot
     try { if ($env:REDMINE_TEST_SECRET -cne $savedValue) { throw 'Snapshot did not capture launch values.' } }
     finally { Exit-ServiceEnvironment $prior; $env:REDMINE_TEST_SECRET = $savedValue }
-}
-
-# Preserving empty and absent launch overrides matters on Windows PowerShell.
-& {
-    $priorRoot = Get-ProcessEnvironmentEntry 'REDMINE_MCP_STORAGE_ROOT'
-    $priorToken = Get-ProcessEnvironmentEntry $tokenName
-    try {
-        Restore-ProcessEnvironmentVariable 'REDMINE_MCP_STORAGE_ROOT' ([pscustomobject]@{Value=''})
-        Restore-ProcessEnvironmentVariable $tokenName $null
-        $pair = Get-LaunchOverrides $tokenName
-        if ($null -eq $pair.Root -or $pair.Root.Value -cne '' -or $null -ne $pair.Token) { throw 'Launch override presence changed.' }
-        $env:REDMINE_MCP_LOCAL_TOKEN = 'fixture'
-        if ((Get-LaunchOverrides $tokenName).Token.Value -cne 'fixture') { throw 'Launch token value changed.' }
-    } finally {
-        Restore-ProcessEnvironmentVariable $tokenName $priorToken
-        Restore-ProcessEnvironmentVariable 'REDMINE_MCP_STORAGE_ROOT' $priorRoot
-    }
 }
 
 # An unrelated environment variable named Keys must not hide the dictionary's key collection.

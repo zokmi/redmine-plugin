@@ -1,6 +1,6 @@
 # Redmine Plugin
 
-[v1.0.4](docs/v1.0.4.md) 讓 Claude Code 每次連線時從 Windows 使用者登錄檔讀取本機服務權杖，權杖建立或更換後重連即可，不必重開宿主。
+[v1.1.0](docs/v1.1.0.md) 的 Claude Code 與 Codex 共用本機服務憑證。Windows 更新外掛時請一併升級共用服務。
 
 [v1.0.3](docs/v1.0.3.md) 的 BDD 註記直接呈現逐項修正成果與必要證據。版本、統計和補充留在使用者對話與本機報告。
 
@@ -112,21 +112,37 @@ Windows 附件目錄與其中的檔案必須由執行服務的使用者擁有。
 
 服務安裝於目前使用者的 `%LOCALAPPDATA%\redmine-mcp\service`。Node.js worker 退出後，共用端點會在兩秒後重啟 worker。復原期間端點回傳 HTTP 503。既有自動化可繼續使用 `-UseNode`。`-Restart` 會重啟已安裝的引擎；從 Python 升級時請執行不加參數的安裝命令。
 
-當 agent 發現 MCP 缺少 `REDMINE_MCP_LOCAL_TOKEN`、`ECONNREFUSED`、重連失敗或啟動逾時時，使用 `redmine-doctor` skill 執行診斷。Windows 請從發生問題的宿主執行，另開的終端可能繼承不同的環境。
+連線失敗、401 或啟動逾時時，請執行 redmine-doctor。
 
 ```powershell
 & '<已安裝 plugin 根目錄>/scripts/doctor.ps1'
 ```
 
-Windows 安裝、重啟或 Doctor 驗證服務成功後，會比對使用者與呼叫行程的 Redmine 本機權杖。首次寫入權杖由 Windows 通知。服務顯示 `HEALTHY` 或 `RECOVERED` 時仍請查看附註。
+Windows 安裝時以目前使用者的 DPAPI 加密保存服務權杖。沿用原有檔名 `redmine-mcp/service/claude-token.dpapi`。Claude Code 透過 `headersHelper` 解密，Codex 透過 stdio 啟動已安裝的 `dist/bridge.js` 轉送 MCP 訊息。兩者都需要 Node.js。工作程序的短期權杖僅經由父程序的私有管線傳遞。
 
-- `ENV_REFRESH_SENT` 表示使用者權杖有效，但行程缺值。外掛已廣播一次 `WM_SETTINGCHANGE`（Environment）。Claude Code 經由 `headersHelper` 在每次連線時讀取 `HKCU\Environment`，用 `/mcp` 重連即可。Codex 等只讀環境變數的宿主無法由廣播更新，請完全退出後從開始功能表再開啟並重連。
-- `ENV_REFRESH_FAILED` 表示廣播失敗或逾時。請儲存工作後登出 Windows 再登入。
-- `TOKEN_OVERRIDE` 表示行程已有不同值。請檢查宿主啟動設定。外掛不廣播，也不覆寫該值。Windows 上的 Claude Code 以 `headersHelper` 讀到的使用者登錄檔權杖為準（與共用服務啟動時採用的值相同），行程值只影響 Codex 等宿主。
+新安裝會產生專用權杖。已有部署若缺少加密檔或解密失敗，請先恢復同一使用者的原始憑證。Doctor 回報 `TOKEN_UNAVAILABLE` 時不會自動更換權杖。安裝後重新載入兩個外掛。
 
-Claude Code 設定同時保留靜態 `headers`（展開 `${REDMINE_MCP_LOCAL_TOKEN}`）與 `headersHelper`（`scripts/mcp-auth-header.mjs`）。Claude Code 執行 plugin helper 時會移除名稱含 `TOKEN` 的環境變數，因此 helper 只讀 Windows 使用者登錄檔；讀不到或非 Windows 時輸出空物件，改由靜態 `headers` 提供權杖。helper 以系統目錄的 `reg.exe` 讀取登錄檔，並需要 Claude Code 行程 `PATH` 上的 `node`；找不到 `node` 時 helper 無法啟動，請先執行 `node --version` 確認。
+### 從舊版移轉本機權杖
 
-繼承檢查不會重建權杖或改寫登錄。Doctor 找不到有效使用者權杖時仍回報 `TOKEN_UNAVAILABLE`。
+僅在已有部署且尚無加密檔時執行。備妥原本的本機服務權杖，使用同一 Windows 帳號在自己的 PowerShell 終端機輸入。請勿將權杖貼到聊天、命令列參數或版本庫。以下指令會拒絕覆寫既有檔案。
+
+```powershell
+$root = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'redmine-mcp/service'
+if (!(Test-Path -LiteralPath (Join-Path $root 'active.json'))) { throw '找不到既有部署' }
+$secret = Read-Host '原本的本機服務權杖' -AsSecureString
+try {
+    $cipher = ConvertFrom-SecureString $secret
+    $file = [IO.File]::Open((Join-Path $root 'claude-token.dpapi'), 'CreateNew', 'Write', 'None')
+    try {
+        $bytes = [Text.Encoding]::ASCII.GetBytes($cipher)
+        $file.Write($bytes, 0, $bytes.Length)
+    } finally { $file.Dispose() }
+} finally { $secret.Dispose() }
+```
+
+接著執行新版 `scripts/doctor.ps1` 核對仍在運行的服務。確認 `HEALTHY` 後執行新版 `scripts/install-local-service.ps1` 完整升級。驗證失敗時請保留原服務，核對輸入的權杖及使用者身分。
+
+### 服務診斷
 
 Node CLI 也提供 `node '<套件絕對路徑>/dist/cli.js' doctor`。Doctor 會檢查部署紀錄、程序身分、監聽連接埠及 MCP 授權初始化。服務已健康時回報結果；確認已安裝服務停止且連接埠空閒時，自動啟動同一份服務並驗證。已登錄程序仍在，但未監聽或持續回應 502／503 時，doctor 會核對啟動身分及設定後重啟同一部署。遇到外部程序占用、PID 重用、權杖或設定不相容時，回報具體原因並結束。Agent 在成功後重新連線，以 `get_current_user` 驗證再接續任務。
 
@@ -144,7 +160,7 @@ v0.18.5 起，安裝或成功重啟會以 Windows 目前使用者的 DPAPI 加�
 
 舊版狀態檔沒有可驗證的環境指紋，不能直接用 `-UseNode` 升級；請先在與既有服務相同的設定環境中執行 `-Restart`，確認服務正常後再切換。舊版未記錄啟動時環境，因此首次採用無法證明環境完全相同。早期 Node 候選版使用混合指紋；若當時的設定已修改，請先恢復服務啟動時的設定並重啟一次，以採用新指紋格式。
 
-腳本沿用使用者的 `REDMINE_MCP_LOCAL_TOKEN`，首次安裝才在缺少權杖時建立。首次建立後請完整重開兩個客戶端，必要時重新登入 Windows，讓客戶端取得權杖。權杖與 Redmine API 金鑰分開。
+本機權杖與 Redmine 站台 API 金鑰分開保存。
 
 ### macOS／Linux
 
@@ -158,7 +174,15 @@ npm --prefix "$runtime" run build
 node "$runtime/dist/cli.js" setup
 ```
 
-將同一個 `REDMINE_MCP_LOCAL_TOKEN` 設定到服務、Codex 和 Claude 的環境。升級時沿用現有權杖。首次啟用時可用 `node -p "require('node:crypto').randomBytes(32).toString('base64url')"` 在自己的終端機產生權杖。停止舊服務後，在上述終端機執行 `node "$runtime/dist/cli.js" serve`。若使用系統的使用者服務管理器，將它的啟動命令改為 Node 與 `dist/cli.js serve` 的絕對路徑。
+在 `~/.config/redmine-mcp` 建立本人專用的權杖檔，並將 `runtime` 連結至已建置的套件。下列首次安裝指令會保留既有檔案。更新後請確認連結仍指向目前的套件。
+
+```sh
+mkdir -p "$HOME/.config/redmine-mcp"
+(umask 077; set -C; node -p "require('node:crypto').randomBytes(32).toString('base64url')" > "$HOME/.config/redmine-mcp/local-token")
+ln -s "$runtime" "$HOME/.config/redmine-mcp/runtime"
+```
+
+停止舊服務後，在上述終端機執行 `node "$runtime/dist/cli.js" serve`。若使用系統的使用者服務管理器，將它的啟動命令改為 Node 與 `dist/cli.js serve` 的絕對路徑。
 
 ## 更新與移除
 

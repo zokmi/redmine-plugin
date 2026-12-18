@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 Installs or upgrades the local Redmine MCP service using Node.js.
 .PARAMETER UseNode
@@ -47,37 +47,40 @@ function Assert-NodeVersion {
 }
 if (-not $Doctor) { Assert-NodeVersion }
 $tokenName = 'REDMINE_MCP_LOCAL_TOKEN'
-function Get-UserToken { return [Environment]::GetEnvironmentVariable($tokenName, 'User') }
+# Load the matching DPAPI cmdlets even when Node inherited PowerShell 7's module path.
+Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
+# Keep the original DPAPI filename so previously provisioned clients can upgrade in place.
+$tokenPath = Join-Path $serviceRoot 'claude-token.dpapi'
+function Get-UserToken {
+    if (-not [IO.File]::Exists($tokenPath)) { return $null }
+    try {
+        $secret = ConvertTo-SecureString ([IO.File]::ReadAllText($tokenPath))
+        $value = [Net.NetworkCredential]::new('', $secret).Password
+        if ($value -cnotmatch '\A[A-Za-z0-9_-]{32,}\z') { throw 'Invalid credential' }
+        return $value
+    } catch { throw 'TOKEN_UNAVAILABLE' }
+}
 $token = Get-UserToken
-$originalUserToken = $token
-$persistToken = $false
-if ($Doctor -and $token -cnotmatch '\A[A-Za-z0-9_-]{32,}\z') { throw 'TOKEN_UNAVAILABLE' }
-if (-not $token) { $token = [Environment]::GetEnvironmentVariable($tokenName, 'Process'); if ($token -cmatch '\A[A-Za-z0-9_-]{32,}\z') { $persistToken = $true } }
 if (-not $token) {
-    $bytes = New-Object byte[] 32; $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    if ($Doctor -or $old) { throw 'TOKEN_UNAVAILABLE' }
+    $bytes = New-Object byte[] 32
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
     try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
     $token = [BitConverter]::ToString($bytes).Replace('-', '')
-    $persistToken = $true
+    $temporary = "$tokenPath.$([Guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $encrypted = ConvertFrom-SecureString (ConvertTo-SecureString $token -AsPlainText -Force)
+        [IO.File]::WriteAllText($temporary, $encrypted)
+        [IO.File]::Move($temporary, $tokenPath)
+    } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }
 }
-if ($token -cnotmatch '\A[A-Za-z0-9_-]{32,}\z') { throw "$tokenName must contain at least 32 URL-safe characters." }
+$originalUserToken = $token
 function Get-ProcessEnvironmentEntry([string]$name) {
     # The provider preserves an inherited empty value even on Windows PowerShell 5.1.
     if ([Environment]::GetEnvironmentVariables('Process').psbase.Keys -match '[^\x20-\x7e]') {
         return Get-ChildItem Env: | Where-Object Name -eq $name | Select-Object -First 1
     }
     Get-Item -LiteralPath "Env:$name" -ErrorAction Ignore
-}
-function Get-LaunchOverrides([string]$tokenKey) {
-    $rootKey = 'REDMINE_MCP_STORAGE_ROOT'
-    $result = [pscustomobject]@{Root=$null; Token=$null}
-    $entries = if ([Environment]::GetEnvironmentVariables('Process').psbase.Keys -match '[^\x20-\x7e]') {
-        Get-ChildItem Env:
-    } else { Get-Item -LiteralPath "Env:$rootKey","Env:$tokenKey" -ErrorAction Ignore }
-    foreach ($entry in $entries) {
-        if ($entry.Name -eq $rootKey -and $null -eq $result.Root) { $result.Root = $entry }
-        if ($entry.Name -eq $tokenKey -and $null -eq $result.Token) { $result.Token = $entry }
-    }
-    return $result
 }
 function Restore-ProcessEnvironmentVariable([string]$name, $previous) {
     if ($null -eq $previous) {
@@ -179,13 +182,13 @@ function Get-ServiceEnvironment([bool]$legacyCombined = $false, [bool]$forceProv
     $names = if ($null -eq $provider) {
         # PowerShell wildcards follow the current culture. Preserve that behavior
         # for REDMINE_* and invariant equality for the fixed printable ASCII names.
-        @($keys -like 'REDMINE_*') -ne $tokenName
+        @($keys -like 'REDMINE_*') -ne $tokenName -ne 'REDMINE_MCP_WORKER_TOKEN'
         $pattern = '^(?:' + ($included -join '|') + ')$'
         $regex = [regex]::new($pattern, [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
         $keys -match $regex
     } else {
         foreach ($name in $keys) {
-            if (($name -like 'REDMINE_*' -and $name -ne $tokenName) -or $name -in $included) { $name }
+            if (($name -like 'REDMINE_*' -and $name -ne $tokenName -and $name -ne 'REDMINE_MCP_WORKER_TOKEN') -or $name -in $included) { $name }
         }
     }
     $names = @($names | Sort-Object -Unique)
@@ -213,7 +216,7 @@ function Enter-ServiceEnvironment([string]$encrypted) {
     $environment = $snapshot.Selected
     $names = @(@($environment.psbase.Keys) + $savedNames | Sort-Object -Unique)
     foreach ($name in $names) {
-        if ($name -eq $tokenName -or ($name -notlike 'REDMINE_*' -and $name -notin @('APPDATA','LOCALAPPDATA','USERPROFILE','HOME','HOMEDRIVE','HOMEPATH','XDG_CONFIG_HOME','PYTHONPATH','PYTHONHOME','NODE_OPTIONS','NODE_PATH','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','SSL_CERT_DIR','REQUESTS_CA_BUNDLE','CURL_CA_BUNDLE','HTTPS_PROXY','HTTP_PROXY','ALL_PROXY','NO_PROXY'))) { throw 'Invalid service environment snapshot.' }
+        if ($name -eq $tokenName -or $name -eq 'REDMINE_MCP_WORKER_TOKEN' -or ($name -notlike 'REDMINE_*' -and $name -notin @('APPDATA','LOCALAPPDATA','USERPROFILE','HOME','HOMEDRIVE','HOMEPATH','XDG_CONFIG_HOME','PYTHONPATH','PYTHONHOME','NODE_OPTIONS','NODE_PATH','NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','SSL_CERT_DIR','REQUESTS_CA_BUNDLE','CURL_CA_BUNDLE','HTTPS_PROXY','HTTP_PROXY','ALL_PROXY','NO_PROXY'))) { throw 'Invalid service environment snapshot.' }
         $previous[$name] = if ($null -ne $snapshot.Provider) { $snapshot.Provider[$name] }
                            elseif ($environment.Contains($name)) { [pscustomobject]@{Value=$environment[$name]} }
                            else { $null }
@@ -400,9 +403,7 @@ function Start-ServiceDeployment($item, [ref]$processRef) {
     $dir = Join-Path $serviceRoot $item.deployment
     $out = Join-Path $dir 'service.log'; $err = Join-Path $dir 'service.err.log'
     $args = if ($item.engine -eq 'node') { '"{0}" serve --port {1}' -f (Join-Path $dir 'dist/cli.js'), $Port } else { '"{0}" "{1}" {2}' -f (Join-Path $dir 'local-service.mjs'), (Join-Path $dir '.venv/Scripts/python.exe'), $Port }
-    $overrides = Get-LaunchOverrides $tokenName
-    $previousRoot = $overrides.Root
-    $previousToken = $overrides.Token
+    $previousRoot = Get-ProcessEnvironmentEntry 'REDMINE_MCP_STORAGE_ROOT'
     $useDefaultStorage = $item.engine -eq 'node' -and ($null -eq $previousRoot -or -not $previousRoot.Value)
     $p = $null
     try {
@@ -410,11 +411,9 @@ function Start-ServiceDeployment($item, [ref]$processRef) {
             if ($useDefaultStorage) {
                 [Environment]::SetEnvironmentVariable('REDMINE_MCP_STORAGE_ROOT', (Join-Path $env:LOCALAPPDATA 'redmine-mcp/attachments'), 'Process')
             }
-            [Environment]::SetEnvironmentVariable($tokenName, $token, 'Process')
             $p = Start-Process -FilePath $node -WindowStyle Hidden -PassThru -WorkingDirectory $dir -ArgumentList $args -RedirectStandardOutput $out -RedirectStandardError $err
         } finally {
-            try { Restore-ProcessEnvironmentVariable $tokenName $previousToken }
-            finally { if ($useDefaultStorage) { Restore-ProcessEnvironmentVariable 'REDMINE_MCP_STORAGE_ROOT' $previousRoot } }
+            if ($useDefaultStorage) { Restore-ProcessEnvironmentVariable 'REDMINE_MCP_STORAGE_ROOT' $previousRoot }
         }
         $deadline = [datetime]::UtcNow.AddSeconds(100)
         $listening = $false
@@ -531,7 +530,7 @@ function Invoke-ServiceDoctor($item) {
 function Install-DoctorHelper {
     $doctorRoot = Join-Path $serviceRoot 'doctor'
     $null = New-Item -ItemType Directory -Path $doctorRoot -Force
-    $helpers = @('validate-service-config.mjs','token-inheritance.ps1','install-local-service.ps1','doctor.ps1')
+    $helpers = @('validate-service-config.mjs','install-local-service.ps1','doctor.ps1')
     if ($engine -eq 'python') { $helpers += 'validate-service-config.py' }
     foreach ($name in $helpers) {
         $source = Join-Path $PSScriptRoot $name
@@ -546,13 +545,10 @@ function Install-DoctorHelper {
         }
     }
 }
-. (Join-Path $PSScriptRoot 'token-inheritance.ps1')
 if ($Doctor) {
     $health = Invoke-ServiceDoctor $old
+    if ([string](Get-UserToken) -cne $token) { throw 'TOKEN_UNAVAILABLE' }
     Write-Output $health
-    if ($health -in @('HEALTHY','RECOVERED') -and [string](Get-UserToken) -ceq $token) {
-        Repair-RedmineTokenInheritance $token
-    }
     return
 }
 if (-not $Restart) {
@@ -573,7 +569,7 @@ if ($old) {
     if (-not $old.engine) { $old | Add-Member -NotePropertyName engine -NotePropertyValue 'python' }
     if (-not $Restart) { Validate-Runtime $old }
 }
-$stopped = $false; $started = $null; $persisted = $false
+$stopped = $false; $started = $null
 try {
     $currentUserToken = Get-UserToken
     if ([string]$currentUserToken -cne [string]$originalUserToken) { throw 'User service token changed; refusing to stop the existing deployment.' }
@@ -599,22 +595,14 @@ try {
     if ($Restart -and -not $stopped -and @(Get-PortListeners $Port).Count) { throw 'Service port is occupied by an unrecorded listener.' }
     $started = Start-ServiceDeployment $item
     if ((Context-Fingerprint $candidateSalt $item) -cne $candidateHash -or [string](Get-UserToken) -cne [string]$originalUserToken) { throw 'Service environment changed during startup.' }
-    if ($persistToken) { [Environment]::SetEnvironmentVariable($tokenName, $token, 'User'); $persisted = $true }
     Save-State $started
     Write-Output "Redmine MCP started (PID $($started.pid)). Logs: $deployment"
 } catch {
     $failure = $_
     if ($started) { $null = Stop-Owned $started }
-    if ($stopped) { try { if ($oldConfigChanged) { throw 'The previous running configuration was changed and is unavailable; the file was preserved and the previous service was not restored.' }; $expectedUserToken = if ($persisted) { $token } else { $originalUserToken }; if ((Context-Fingerprint $rollbackSalt $old) -cne $rollbackHash -or [string](Get-UserToken) -cne [string]$expectedUserToken) { throw 'Prior environment changed; automatic rollback is unsafe.' }; if ($old.port) { $Port = [int]$old.port }; $restored = Start-ServiceDeployment $old; Save-State $restored; Write-Warning 'Previous deployment restored.' } catch { throw "Startup failed and rollback failed: $failure; $_" } }
+    if ($stopped) { try { if ($oldConfigChanged) { throw 'The previous running configuration was changed and is unavailable; the file was preserved and the previous service was not restored.' }; if ((Context-Fingerprint $rollbackSalt $old) -cne $rollbackHash -or [string](Get-UserToken) -cne [string]$originalUserToken) { throw 'Prior environment changed; automatic rollback is unsafe.' }; if ($old.port) { $Port = [int]$old.port }; $restored = Start-ServiceDeployment $old; Save-State $restored; Write-Warning 'Previous deployment restored.' } catch { throw "Startup failed and rollback failed: $failure; $_" } }
     throw $failure
 }
 try { Install-DoctorHelper }
 catch { throw 'The service is running, but installing the doctor helper failed.' }
 } finally { $installLock.Dispose() }
-# Persisting a new user variable already sends the Windows notification.
-if (-not $persistToken -and [string](Get-UserToken) -ceq $token) {
-    $notice = Repair-RedmineTokenInheritance $token
-    if ($notice -eq 'ENV_REFRESH_SENT') { Write-Warning 'ENV_REFRESH_SENT. Claude Code: reconnect via /mcp. Codex and other hosts: fully exit and reopen from Start.' }
-    if ($notice -eq 'ENV_REFRESH_FAILED') { Write-Warning 'ENV_REFRESH_FAILED. Save work and sign out and back in.' }
-    if ($notice -eq 'TOKEN_OVERRIDE') { Write-Warning 'TOKEN_OVERRIDE. Check the host token override. No changes made to it.' }
-}

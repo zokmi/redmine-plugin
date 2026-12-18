@@ -3,9 +3,6 @@
     "redmine": {
       "type": "http",
       "url": "http://127.0.0.1:18765/mcp",
-      "headers": {
-        "Authorization": "Bearer ${REDMINE_MCP_LOCAL_TOKEN}"
-      },
       "headersHelper": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/mcp-auth-header.mjs\""
     }
   }

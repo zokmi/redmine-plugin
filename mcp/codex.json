@@ -1,8 +1,11 @@
 {
   "mcpServers": {
     "redmine": {
-      "url": "http://127.0.0.1:18765/mcp",
-      "bearer_token_env_var": "REDMINE_MCP_LOCAL_TOKEN"
+      "command": "node",
+      "args": [
+        "-e",
+        "const p=require('node:path'),h=require('node:os').homedir();let d=p.join(h,'.config','redmine-mcp','runtime');if(process.platform==='win32'){const root=p.join(process.env.LOCALAPPDATA||p.join(h,'AppData','Local'),'redmine-mcp','service');const {deployment}=JSON.parse(require('node:fs').readFileSync(p.join(root,'active.json'),'utf8').replace(/^\\uFEFF/,''));if(!/^[a-f0-9]{32}$/.test(deployment))throw Error('Invalid deployment');d=p.join(root,deployment)}import(require('node:url').pathToFileURL(p.join(d,'dist','bridge.js')).href)"
+      ]
     }
   }
 }

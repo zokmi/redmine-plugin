@@ -9,12 +9,15 @@ import { fileURLToPath } from 'node:url';
 const host = '127.0.0.1';
 const portArgument = process.argv[4] ?? '18765';
 const port = Number(portArgument);
-const localToken = process.env.REDMINE_MCP_LOCAL_TOKEN ?? '';
+import {serviceToken as readToken} from './local-token.mjs';
+const localToken = process.argv.at(-1) === '--token-stdin'
+  ? (await createInterface({input: process.stdin})[Symbol.asyncIterator]().next()).value
+  : readToken();
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error('Usage: redmine-mcp serve [--port PORT]');
 }
 if (!/^[A-Za-z0-9_-]{32,}$/.test(localToken)) {
-  throw new Error('REDMINE_MCP_LOCAL_TOKEN must contain at least 32 URL-safe characters.');
+  throw new Error('Local credential must contain at least 32 URL-safe characters.');
 }
 
 const expected = Buffer.from(`Bearer ${localToken}`);
@@ -92,11 +95,14 @@ process.on('SIGINT', () => stop());
 process.on('SIGTERM', () => stop());
 server.on('error', error => stop(`無法監聽 ${host}:${port} (${error.code})`));
 function startWorker() {
-  const env = { ...process.env, REDMINE_MCP_WORKER_TOKEN: workerToken };
+  const env = {...process.env};
   delete env.REDMINE_MCP_LOCAL_TOKEN;
+  delete env.REDMINE_MCP_WORKER_TOKEN;
   worker = spawn(process.execPath, [fileURLToPath(new URL('./worker.js', import.meta.url))], {
     env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'],
   });
+  worker.stdin.on('error', () => {}); // A failed spawn or early exit also closes the pipe.
+  worker.stdin.write(workerToken + '\n');
   worker.on('error', error => console.error(`Redmine worker 錯誤 (${error.code})`));
   worker.on('exit', () => {
     workerPort = undefined;

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from typing import Annotated
 
 import typer
@@ -22,13 +23,13 @@ def _root() -> None:
 
 
 @app.command()
-def serve(port: Annotated[int, typer.Option(min=1, max=65535)] = LOCAL_PORT) -> None:
+def serve(port: Annotated[int, typer.Option(min=1, max=65535)] = LOCAL_PORT, token_stdin: bool = False) -> None:
     """啟動 Codex 與 Claude 共用的本機 MCP 服務。"""
     from redmine_mcp.__main__ import main
 
-    token = os.environ.get("REDMINE_MCP_LOCAL_TOKEN", "")
+    token = sys.stdin.readline(4096).strip() if token_stdin else ""
     if re.fullmatch(r"[A-Za-z0-9_-]{32,}", token) is None:
-        raise typer.BadParameter("REDMINE_MCP_LOCAL_TOKEN 需要至少 32 字元的 URL 安全權杖。")
+        raise typer.BadParameter("--token-stdin 需要至少 32 字元的 URL 安全權杖。")
     main(local_token=token, port=port)
 
 

@@ -28,8 +28,13 @@ test.before(async () => {
 test.after(() => rm(sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const token = 'a'.repeat(32);
+function launch(args, options) {
+  const child = spawn(process.execPath, args, options);
+  child.stdin.write(token + '\n');
+  return child;
+}
 async function freePort() { const server = createServer(); server.listen(0, '127.0.0.1'); await once(server, 'listening'); const port = server.address().port; await new Promise(r => server.close(r)); return port; }
-async function ready(child) { let output = ''; for await (const chunk of child.stdout) { output += chunk; if (output.includes('\n')) return output; } throw new Error('process exited before ready: ' + output); }
+async function ready(child) { let output = ''; for await (const chunk of child.stdout.iterator({destroyOnReturn: false})) { output += chunk; if (output.includes('\n')) return output; } throw new Error('process exited before ready: ' + output); }
 function client() { return new Client({name:'runtime-test', version:'1'}); }
 test('stdio works with existing configuration', {timeout: 30000}, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'redmine-cli-test-'));
@@ -43,7 +48,7 @@ test('stdio works with existing configuration', {timeout: 30000}, async t => {
 });
 test('serve authenticates and accepts concurrent SDK sessions', {timeout: 30000}, async t => {
   const port = await freePort();
-  const proc = spawn(process.execPath, [cli, 'serve', '--port', String(port)], {env:{...env, REDMINE_MCP_LOCAL_TOKEN:token}, stdio:['pipe','pipe','pipe']});
+  const proc = launch([cli, 'serve', '--port', String(port), '--token-stdin'], {env:{...env}, stdio:['pipe','pipe','pipe']});
   t.after(() => proc.kill()); await ready(proc);
   const url = new URL(`http://127.0.0.1:${port}/mcp`);
   assert.equal((await fetch(url)).status, 401);
@@ -89,9 +94,9 @@ test('Windows cold start serves authenticated MCP while scanning 220 attachment 
   } finally { for (const handle of handles.reverse()) native.closeHandle(handle); }
 
   const port = await freePort();
-  const proc = spawn(process.execPath, [cli, 'serve', '--port', String(port)], {
-    env: { ...serviceEnvironment(home), REDMINE_MCP_STORAGE_ROOT: root, REDMINE_MCP_LOCAL_TOKEN: token },
-    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  const proc = launch([cli, 'serve', '--port', String(port), '--token-stdin'], {
+    env: { ...serviceEnvironment(home), REDMINE_MCP_STORAGE_ROOT: root },
+    stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
   });
   const c = client();
   t.after(async () => {
@@ -194,8 +199,8 @@ test('stdio and HTTP download into the existing attachment root and reuse each o
 
   const stdio = client(), http = client();
   const port = await freePort();
-  const proc = spawn(process.execPath, [cli, 'serve', '--port', String(port)], {
-    env: {...runtimeEnv, REDMINE_MCP_LOCAL_TOKEN: token}, stdio: ['pipe', 'pipe', 'pipe'],
+  const proc = launch([cli, 'serve', '--port', String(port), '--token-stdin'], {
+    env: {...runtimeEnv}, stdio: ['pipe', 'pipe', 'pipe'],
   });
   t.after(async () => {
     try { await Promise.all([stdio.close(), http.close()]); } finally {
@@ -239,7 +244,7 @@ test('stdio and HTTP download into the existing attachment root and reuse each o
 
 test('private worker rejects other tokens, limits body and exits on parent pipe EOF', {timeout: 30000}, async t => {
   const worker = fileURLToPath(new URL('../dist/worker.js', import.meta.url));
-  const proc = spawn(process.execPath, [worker], {env:{...env, REDMINE_MCP_WORKER_TOKEN:token, REDMINE_MAX_ATTACHMENT_MB:'1'}, stdio:['pipe','pipe','pipe']});
+  const proc = launch([worker], {env:{...env, REDMINE_MAX_ATTACHMENT_MB:'1'}, stdio:['pipe','pipe','pipe']});
   t.after(() => proc.kill());
   const port = Number((await ready(proc)).trim());
   const url = `http://127.0.0.1:${port}/mcp`;
@@ -301,8 +306,8 @@ if (basename(process.argv[1]) === 'worker.js') {
   writeFileSync(${JSON.stringify(identity)}, JSON.stringify({pid:process.pid, parent:process.ppid}));
 }`);
   const port = await freePort();
-  const proc = spawn(process.execPath, [cli, 'serve', '--port', String(port)], {
-    env:{...env, NODE_OPTIONS:'--import=' + pathToFileURL(recorder).href, REDMINE_MCP_LOCAL_TOKEN:token}, stdio:['pipe','pipe','pipe'],
+  const proc = launch([cli, 'serve', '--port', String(port), '--token-stdin'], {
+    env:{...env, NODE_OPTIONS:'--import=' + pathToFileURL(recorder).href}, stdio:['pipe','pipe','pipe'],
   });
   t.after(() => proc.kill()); await ready(proc);
   const child = JSON.parse(await readFile(identity, 'utf8'));
@@ -376,7 +381,7 @@ test('worker bounds sessions and evicts idle sessions without evicting active st
 
 test('supervisor survives a client disconnect during request body', {timeout: 30000}, async t => {
   const port = await freePort();
-  const proc = spawn(process.execPath, [cli, 'serve', '--port', String(port)], {env:{...env, REDMINE_MCP_LOCAL_TOKEN:token}, stdio:['pipe','pipe','pipe']});
+  const proc = launch([cli, 'serve', '--port', String(port), '--token-stdin'], {env:{...env}, stdio:['pipe','pipe','pipe']});
   t.after(() => proc.kill()); await ready(proc);
   const socket = connectSocket(port, '127.0.0.1'); await once(socket, 'connect');
   socket.write(`POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${token}\r\nContent-Length: 10000\r\nContent-Type: application/json\r\n\r\n{`);

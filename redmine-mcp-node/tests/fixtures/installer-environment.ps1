@@ -1,7 +1,7 @@
 param([string]$Installer)
 $ErrorActionPreference = 'Stop'
 . (& (Join-Path $PSScriptRoot 'installer-functions.ps1') $Installer @(
-    'Get-ProcessEnvironmentEntry','Get-LaunchOverrides','Restore-ProcessEnvironmentVariable','Resolve-ServiceConfig',
+    'Get-ProcessEnvironmentEntry','Restore-ProcessEnvironmentVariable','Resolve-ServiceConfig',
     'Invoke-ConfigProbe','Validate-Configuration','Validate-Runtime','Start-ServiceDeployment'
 ))
 
@@ -87,18 +87,18 @@ function Invoke-InstallerProbe([string]$Scenario) {
         $restore = (Get-Command Restore-ProcessEnvironmentVariable).ScriptBlock
         function Restore-ProcessEnvironmentVariable([string]$name, $previous) {
             & $restore $name $previous
-            if ($name -eq $tokenName) { throw 'fixture token restoration failure' }
+            if ($name -eq 'REDMINE_MCP_STORAGE_ROOT') { throw 'fixture storage restoration failure' }
         }
 
         $failure = try { Start-ServiceDeployment @{ engine='node'; deployment='fixture' } } catch { $_.Exception.Message }
-        if ($failure -cne 'fixture token restoration failure' -or -not $script:fixtureLaunched) {
+        if ($failure -cne 'fixture storage restoration failure' -or -not $script:fixtureLaunched) {
             throw 'The test did not reach restoration after process launch.'
         }
         if (-not $script:fixtureStopped -or -not $script:fixtureWaited) {
             throw 'The installer did not stop and wait for a process after restoration failed.'
         }
         if (Test-Path -LiteralPath Env:REDMINE_MCP_STORAGE_ROOT) {
-            throw 'The installer did not try to remove the temporary storage root after token restoration failed.'
+            throw 'Temporary storage root was not removed.'
         }
         return
     }

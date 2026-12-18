@@ -59,13 +59,9 @@ uvx --python 3.13 --from "<已安裝 plugin 根目錄>/redmine-mcp" redmine-mcp 
 
 Windows 請從 PowerShell 執行已安裝 plugin 內的 `scripts/install-local-service.ps1`。腳本會無視窗啟動 Node.js 共用服務並顯示 PID 和日誌位置。Python worker 退出時會自動重啟。若 Node.js 已退出或需要重啟，執行同一腳本並加上 `-Restart`。安裝與更新步驟請見 [共用服務指引](../README.md#啟動本機共用服務)。
 
-服務與兩個客戶端需取得同一份 `REDMINE_MCP_LOCAL_TOKEN`。服務固定監聽本機 loopback，兩個 plugin 的預設連接埠為 `18765`。前景診斷命令如下：
+服務及兩個客戶端共用同一份本機憑證。請依專案 README 安裝 Node.js 服務。舊 Python CLI 的 `serve --token-stdin` 僅供透過私有管線傳入權杖的啟動器使用。
 
-```powershell
-uvx --python 3.13 --from "<已安裝 plugin 根目錄>/redmine-mcp" redmine-mcp serve
-```
-
-若顯示設定錯誤，確認參數檔存在、TOML 語法正確，且每個站台都有 `url` 與 `api_key`。新站台設定在共用服務下次啟動時載入。若遇到 401，確認服務和客戶端都繼承了相同權杖。若連接埠已被占用，先確認監聽程序的身分，再依共用服務指引切換。
+若顯示設定錯誤，確認參數檔存在、TOML 語法正確，且每個站台都有 `url` 與 `api_key`。新站台設定在共用服務下次啟動時載入。若遇到 401，執行 doctor 檢查加密憑證。若連接埠已被占用，先確認監聽程序的身分，再依共用服務指引切換。
 
 ## 更新與移除
 
