@@ -1,6 +1,6 @@
 # Redmine Plugin
 
-[v1.1.0](docs/v1.1.0.md) 的 Claude Code 與 Codex 共用本機服務憑證。Windows 更新外掛時請一併升級共用服務。
+[v1.1.1](docs/v1.1.1.md) 修正 Claude Code 的 Redmine MCP 連線問題。已安裝 v1.1.0 共用服務的使用者只需更新外掛並重新啟動工作階段。
 
 [v1.0.3](docs/v1.0.3.md) 的 BDD 註記直接呈現逐項修正成果與必要證據。版本、統計和補充留在使用者對話與本機報告。
 
@@ -118,7 +118,7 @@ Windows 附件目錄與其中的檔案必須由執行服務的使用者擁有。
 & '<已安裝 plugin 根目錄>/scripts/doctor.ps1'
 ```
 
-Windows 安裝時以目前使用者的 DPAPI 加密保存服務權杖。沿用原有檔名 `redmine-mcp/service/claude-token.dpapi`。Claude Code 透過 `headersHelper` 解密，Codex 透過 stdio 啟動已安裝的 `dist/bridge.js` 轉送 MCP 訊息。兩者都需要 Node.js。工作程序的短期權杖僅經由父程序的私有管線傳遞。
+Windows 安裝時以目前使用者的 DPAPI 加密保存服務權杖。沿用原有檔名 `redmine-mcp/service/claude-token.dpapi`。Claude Code 與 Codex 均透過 stdio 啟動已安裝的 `dist/bridge.js` 轉送 MCP 訊息。兩者都需要 Node.js。工作程序的短期權杖僅經由父程序的私有管線傳遞。
 
 新安裝會產生專用權杖。已有部署若缺少加密檔或解密失敗，請先恢復同一使用者的原始憑證。Doctor 回報 `TOKEN_UNAVAILABLE` 時不會自動更換權杖。安裝後重新載入兩個外掛。
 

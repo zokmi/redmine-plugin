@@ -39,15 +39,9 @@ def test_plugin_manifests_and_marketplaces():
         path = manifest["mcpServers"]
         config = json.loads((ROOT / path).read_text(encoding="utf-8"))
         server = config["mcpServers"]["redmine"]
-        if Path(path).as_posix() == "mcp/claude.json":
-            assert server["url"] == "http://127.0.0.1:18765/mcp"
-            assert server["type"] == "http"
-            assert "headers" not in server
-            assert server["headersHelper"] == 'node "${CLAUDE_PLUGIN_ROOT}/scripts/mcp-auth-header.mjs"'
-        else:
-            assert server["command"] == "node"
-            assert "bridge.js" in server["args"][1]
-            assert "bearer_token_env_var" not in server
+        assert set(server) == {"command", "args"}
+        assert server["command"] == "node"
+        assert "bridge.js" in server["args"][1]
 
 
 def test_setup_skill_uses_installed_root_and_private_terminal_input():

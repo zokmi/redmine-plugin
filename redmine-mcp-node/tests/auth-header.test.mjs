@@ -7,11 +7,15 @@ import {fileURLToPath} from 'node:url';
 import test from 'node:test';
 import {main, readToken} from '../../scripts/mcp-auth-header.mjs';
 
-test('Claude uses only the dynamic header', async () => {
+test('Claude and Codex use the same stdio bridge', async () => {
   const config = JSON.parse(await readFile(new URL('../../mcp/claude.json', import.meta.url), 'utf8'));
   const server = config.mcpServers.redmine;
-  assert.equal(server.headers, undefined);
-  assert.equal(server.headersHelper, 'node "${CLAUDE_PLUGIN_ROOT}/scripts/mcp-auth-header.mjs"');
+  const codex = JSON.parse(await readFile(new URL('../../mcp/codex.json', import.meta.url), 'utf8'));
+  assert.deepEqual(config, codex);
+  assert.deepEqual(Object.keys(server).sort(), ['args', 'command']);
+  assert.equal(server.command, 'node');
+  assert.equal(server.args[0], '-e');
+  assert.ok(server.args[1].includes('bridge.js'));
 });
 
 test('Windows reads fresh encrypted credentials and fails closed on error', () => {

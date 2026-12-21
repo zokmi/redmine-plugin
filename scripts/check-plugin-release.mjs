@@ -14,17 +14,11 @@ for (const path of ['plugin.json', '.claude-plugin/plugin.json', '.codex-plugin/
   if (manifest.mcpServers) {
     const config = await readJson(manifest.mcpServers);
     const service = config.mcpServers?.redmine;
-    if (path === '.claude-plugin/plugin.json') {
-      assert.equal(service.url, 'http://127.0.0.1:18765/mcp', path);
-      assert.equal(service.type, 'http', path);
-      assert.equal(service.headers, undefined, path);
-      assert.equal(service.headersHelper, 'node "${CLAUDE_PLUGIN_ROOT}/scripts/mcp-auth-header.mjs"', path);
-    }
-    if (path === '.codex-plugin/plugin.json') {
-      assert.equal(service.command, 'node', path);
-      assert.ok(service.args[1].includes('bridge.js'));
-      assert.equal(service.bearer_token_env_var, undefined);
-    }
+    assert.deepEqual(Object.keys(service).sort(), ['args', 'command'], path);
+    assert.equal(service.command, 'node', path);
+    assert.equal(service.args[0], '-e', path);
+    assert.ok(service.args[1].includes('bridge.js'), path);
+    assert.deepEqual(config, await readJson('mcp/codex.json'), path);
   } else {
     assert.equal(path, 'plugin.json', 'Missing MCP configuration in ' + path);
   }
