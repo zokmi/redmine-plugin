@@ -1,6 +1,6 @@
 # Redmine Plugin
 
-[v1.1.1](docs/v1.1.1.md) 修正 Claude Code 的 Redmine MCP 連線問題。已安裝 v1.1.0 共用服務的使用者只需更新外掛並重新啟動工作階段。
+[v1.1.2](docs/v1.1.2.md) 支援暫時斷線後重新握手，並顯示版本及驗證結果。請同時更新外掛和本機共用服務，再開新工作階段。
 
 [v1.0.3](docs/v1.0.3.md) 的 BDD 註記直接呈現逐項修正成果與必要證據。版本、統計和補充留在使用者對話與本機報告。
 
@@ -112,7 +112,7 @@ Windows 附件目錄與其中的檔案必須由執行服務的使用者擁有。
 
 服務安裝於目前使用者的 `%LOCALAPPDATA%\redmine-mcp\service`。Node.js worker 退出後，共用端點會在兩秒後重啟 worker。復原期間端點回傳 HTTP 503。既有自動化可繼續使用 `-UseNode`。`-Restart` 會重啟已安裝的引擎；從 Python 升級時請執行不加參數的安裝命令。
 
-連線失敗、401 或啟動逾時時，請執行 redmine-doctor。
+連線失敗、401 或啟動逾時時，請執行 redmine-doctor。請以本次執行結果判斷。HEALTHY 代表已通過本機服務的授權初始化，還需在受影響的工作階段實際呼叫 `get_current_user` 確認工具可用。版本及恢復限制見 [v1.1.2](docs/v1.1.2.md)。
 
 ```powershell
 & '<已安裝 plugin 根目錄>/scripts/doctor.ps1'

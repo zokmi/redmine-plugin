@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
 $messages = @{
@@ -29,6 +29,44 @@ try {
     $status = $_.Exception.Message
 }
 if ($status -isnot [string] -or -not $messages.ContainsKey($status)) { $status = 'DOCTOR_FAILED' }
-Write-Output "$($status): $($messages[$status])"
+# 僅輸出符合格式的版本號，避免把設定內容或解析錯誤寫入診斷。
+function Get-SafeVersion($value) {
+    if ($value -is [string] -and $value -cmatch '\A[0-9]{1,8}\.[0-9]{1,8}\.[0-9]{1,8}(-rc\.[0-9]{1,8})?\z') { return $value }
+    return 'unknown'
+}
+
+# 診斷資料缺失時保留原有握手結果，避免將快取推測為執行中的版本。
+function Get-BridgeSummary {
+    $plugin = $claude = $codex = $service = $bridge = $compatibility = 'unknown'
+    $bundle = Split-Path -Parent $PSScriptRoot
+    try {
+        $plugin = Get-SafeVersion (Get-Content -LiteralPath (Join-Path $bundle 'plugin.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
+        $cache = Join-Path $env:USERPROFILE '.codex/plugins/cache/redmine-plugins/redmine'
+        if ($plugin -ne 'unknown' -and $bundle -ieq (Join-Path $cache $plugin)) { $codex = "bundled-$plugin" }
+    } catch {}
+    try {
+        $registry = Join-Path $env:USERPROFILE '.claude/plugins/installed_plugins.json'
+        $entries = (Get-Content -LiteralPath $registry -Raw -Encoding UTF8 | ConvertFrom-Json).plugins.'redmine@redmine-plugins'
+        $userEntries = @($entries | Where-Object { $_.scope -eq 'user' })
+        if ($userEntries.Count -eq 1) { $claude = Get-SafeVersion $userEntries[0].version }
+    } catch {}
+    try {
+        $root = Join-Path $env:LOCALAPPDATA 'redmine-mcp/service'
+        $active = Get-Content -LiteralPath (Join-Path $root 'active.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($active.deployment -is [string] -and $active.deployment -cmatch '\A[a-f0-9]{32}\z') {
+            $dir = Join-Path $root $active.deployment
+            $bridge = if (Test-Path -LiteralPath (Join-Path $dir 'dist/bridge.js') -PathType Leaf) { 'present' } else { 'missing' }
+            if ($bridge -eq 'missing') { $compatibility = 'upgrade-required' }
+            $service = Get-SafeVersion (Get-Content -LiteralPath (Join-Path $dir 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
+            if ($bridge -eq 'present' -and $plugin -ne 'unknown' -and $service -ne 'unknown') {
+                $compatibility = if ($plugin -ne $service -or ($claude -ne 'unknown' -and $claude -ne $plugin)) { 'version-drift' } else { 'matched' }
+            }
+        }
+    } catch {}
+    return "plugin=$plugin claude-user=$claude codex=$codex service=$service stdio-bridge=$bridge compatibility=$compatibility authenticated-initialize=ok"
+}
+
+$details = if ($status -in @('HEALTHY','RECOVERED')) { ' ' + (Get-BridgeSummary) } else { '' }
+Write-Output "$($status): $($messages[$status])$details"
 if ($status -in @('HEALTHY','RECOVERED')) { exit 0 }
 exit 1
