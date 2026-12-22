@@ -4,6 +4,31 @@ import {copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
+import {pathToFileURL} from 'node:url';
+import {resolve} from 'node:path';
+
+test('Windows 橋接使用已安裝的 Doctor，診斷結果不混入 MCP stdout', {skip:process.platform !== 'win32'}, t => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-doctor-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const dir = join(root, 'redmine-mcp', 'service', 'doctor');
+  mkdirSync(dir, {recursive:true});
+  writeFileSync(join(dir, 'doctor.ps1'), "Write-Output 'RECOVERED: test diagnostic'\nexit 0");
+  const moduleUrl = pathToFileURL(resolve('dist/doctor.js')).href;
+  /** 以獨立程序確認橋接不會將診斷內容輸出至標準輸出。 */
+  const run = () => spawnSync(process.execPath, ['--input-type=module', '-e',
+    `import {recoverInstalledService} from ${JSON.stringify(moduleUrl)}; await recoverInstalledService();`],
+  {env:{...process.env, LOCALAPPDATA:root}, encoding:'utf8', timeout:20000});
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
+  for (const outcome of ["'PORT_OCCUPIED: private'", "'HEALTHY: private'\nexit 1"]) {
+    writeFileSync(join(dir, 'doctor.ps1'), 'Write-Output ' + outcome);
+    const failed = run();
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr, /Service unavailable/);
+    assert.doesNotMatch(failed.stdout + failed.stderr, /private/);
+  }
+});
 
 test('doctor reports safe version evidence without claiming client connectivity', {skip:process.platform !== 'win32'}, t => {
   const root = mkdtempSync(join(tmpdir(), 'doctor-status-'));

@@ -1,6 +1,6 @@
 # Redmine Plugin
 
-[v1.1.2](docs/v1.1.2.md) 支援暫時斷線後重新握手，並顯示版本及驗證結果。請同時更新外掛和本機共用服務，再開新工作階段。
+[v1.1.3](docs/v1.1.3.md) 在 Windows 本機服務拒絕連線時自動執行 Doctor。請同時更新外掛和共用服務，再開新工作階段。
 
 [v1.0.3](docs/v1.0.3.md) 的 BDD 註記直接呈現逐項修正成果與必要證據。版本、統計和補充留在使用者對話與本機報告。
 
@@ -96,6 +96,8 @@ codex plugin add redmine@redmine-plugins
 
 ## 啟動本機共用服務
 
+Windows 登入後，共用服務可能尚未啟動。更新套件後請完整執行安裝腳本並重開用戶端工作階段，讓橋接載入新版本。初始化或允許重試的唯讀操作遇到本機連線被拒時，橋接會呼叫已安裝的 Doctor 驗證並嘗試恢復原部署。同一橋接的並行請求共用一次修復，每次最多等待 12 秒。若診斷未通過，30 秒內停止轉送請求。若仍失敗，請執行 `scripts/doctor.ps1` 查看原因。寫入與未知操作不會觸發修復或自動重送。
+
 Codex 與 Claude 的 Redmine plugin 都連到 `http://127.0.0.1:18765/mcp`。服務啟動一次後，可同時開啟兩個工具的多個工作階段。升級時先將兩邊的 plugin 更新到支援共用服務的版本，並結束舊工作階段，讓原有 stdio 程序退出。
 
 ### Windows
@@ -112,7 +114,7 @@ Windows 附件目錄與其中的檔案必須由執行服務的使用者擁有。
 
 服務安裝於目前使用者的 `%LOCALAPPDATA%\redmine-mcp\service`。Node.js worker 退出後，共用端點會在兩秒後重啟 worker。復原期間端點回傳 HTTP 503。既有自動化可繼續使用 `-UseNode`。`-Restart` 會重啟已安裝的引擎；從 Python 升級時請執行不加參數的安裝命令。
 
-連線失敗、401 或啟動逾時時，請執行 redmine-doctor。請以本次執行結果判斷。HEALTHY 代表已通過本機服務的授權初始化，還需在受影響的工作階段實際呼叫 `get_current_user` 確認工具可用。版本及恢復限制見 [v1.1.2](docs/v1.1.2.md)。
+連線失敗、401 或啟動逾時時，請執行 redmine-doctor。請以本次執行結果判斷。HEALTHY 代表已通過本機服務的授權初始化，還需在受影響的工作階段實際呼叫 `get_current_user` 確認工具可用。版本及恢復限制見 [v1.1.3](docs/v1.1.3.md)。
 
 ```powershell
 & '<已安裝 plugin 根目錄>/scripts/doctor.ps1'

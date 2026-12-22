@@ -2,6 +2,7 @@ import {StdioServerTransport} from '@modelcontextprotocol/sdk/server/stdio.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {serviceToken} from './local-token.mjs';
 import {createForwarder} from './bridge-recovery.js';
+import {recoverInstalledService} from './doctor.js';
 
 // Forward MCP messages without registering a second Redmine server or opening another port.
 const token = serviceToken();
@@ -9,7 +10,8 @@ if (!token || !/^[A-Za-z0-9_-]{32,}$/.test(token)) throw new Error('Missing loca
 const local = new StdioServerTransport();
 const forward = createForwarder(() => new StreamableHTTPClientTransport(new URL('http://127.0.0.1:18765/mcp'), {
   requestInit: {headers: {Authorization: 'Bearer ' + token}, redirect: 'error'},
-}), message => { void local.send(message).catch(() => stop(true)); });
+}), message => { void local.send(message).catch(() => stop(true)); },
+undefined, process.platform === 'win32' ? recoverInstalledService : undefined);
 let isClosing = false;
 /** 關閉目前使用中的遠端工作階段及本機管線。 */
 async function stop(failed = false) {

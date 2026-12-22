@@ -40,7 +40,23 @@ async function handshake(next: Remote, init: JSONRPCMessage) {
 }
 
 /** 將訊息轉送到本機服務；並行請求遇到過期工作階段時共用一次重新握手。 */
-export function createForwarder(create: () => Remote, reply: (message: JSONRPCMessage) => void, wait = delay) {
+export function createForwarder(create: () => Remote, reply: (message: JSONRPCMessage) => void, wait = delay,
+  repair?: () => Promise<void>, repairTimeout = 12000) {
+  let repairing: Promise<boolean> | undefined;
+  let blockedUntil = 0;
+
+  /** 共用執行中的診斷，失敗時暫停送出，避免向身分不明的程序傳送權杖。 */
+  async function verifyService() {
+    if (Date.now() < blockedUntil) return false;
+    if (!repairing) {
+      repairing = Promise.resolve().then(repair).then(() => true, () => false);
+      void repairing.then(ok => {
+        blockedUntil = ok ? 0 : Date.now() + 30000;
+        repairing = undefined;
+      });
+    }
+    return Promise.race([repairing, delay(repairTimeout, false, {ref: false})]);
+  }
   let remote = create();
   remote.onmessage = reply;
   let init: JSONRPCMessage | undefined;
@@ -64,10 +80,15 @@ export function createForwarder(create: () => Remote, reply: (message: JSONRPCMe
   async function forward(message: JSONRPCMessage) {
     if ('method' in message && message.method === 'initialize') init = message;
     let retries = 0;
+    let hasAttemptedRepair = false;
     let hasRenewed = false;
     while (true) {
       const current = remote;
       try {
+        if (repairing || blockedUntil) {
+          if (!replayable(message) || !(await verifyService())) break;
+          hasAttemptedRepair = true;
+        }
         await current.send(message);
         return;
       } catch (error) {
@@ -81,6 +102,10 @@ export function createForwarder(create: () => Remote, reply: (message: JSONRPCMe
           }
           if ('method' in message && message.method === 'notifications/initialized') return;
         } else if (retries < 2 && [502, 503, 504, 'ECONNREFUSED', 'ECONNRESET', 'UND_ERR_SOCKET'].includes(code ?? '')) {
+          if (code === 'ECONNREFUSED' && repair && !hasAttemptedRepair) {
+            hasAttemptedRepair = true;
+            if (!(await verifyService())) break;
+          }
           await wait(retries === 0 ? 500 : 2000);
           retries++;
         } else break;

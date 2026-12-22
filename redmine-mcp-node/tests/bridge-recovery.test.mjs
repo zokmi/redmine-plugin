@@ -43,7 +43,7 @@ test('SDK 收到 404 後等待非同步 SSE 握手，再使用新工作階段', 
 });
 
 /** 模擬各次 HTTP 送出結果並記錄握手與回覆。 */
-function fixture(errors) {
+function fixture(errors, repair, timeout) {
   const sent = [], replies = [];
   const forward = createForwarder(() => ({
     async start() {},
@@ -54,7 +54,7 @@ function fixture(errors) {
       if (code) throw Object.assign(new Error('sensitive'), {code});
       if ('id' in message) this.onmessage({jsonrpc: '2.0', id: message.id, result: {}});
     },
-  }), msg => replies.push(msg), async () => {});
+  }), msg => replies.push(msg), async () => {}, repair, timeout);
   return {forward, sent, replies};
 }
 
@@ -95,4 +95,74 @@ test('兩次 503 後仍可更新過期工作階段，連續 404 最多更新一�
     assert.deepEqual(sent, [init, ready, read, read, read, init, ready, read]);
     assert.equal(Boolean(replies[1].error), code === 404);
   }
+});
+
+test('服務拒絕連線時並行唯讀共用一次修復，舊 session 重新握手', async () => {
+  let calls = 0;
+  const {forward, sent, replies} = fixture([0, 0, 'ECONNREFUSED', 'ECONNREFUSED', 404, 404],
+    async () => { calls++; });
+  await forward(init);
+  await forward(ready);
+  await Promise.all([forward(read), forward({...read, id: 2})]);
+  assert.equal(calls, 1);
+  assert.equal(sent.filter(m => m === init).length, 2);
+  assert.deepEqual(replies.map(r => r.id), [0, 1, 2]);
+});
+
+test('初始化修復失敗後冷卻期間不再送出且不洩漏原因', async () => {
+  let calls = 0;
+  const {forward, sent, replies} = fixture(Array(3).fill('ECONNREFUSED'),
+    async () => { calls++; throw new Error('private diagnostic'); });
+  await forward(init);
+  await forward(read);
+  assert.equal(calls, 1);
+  assert.equal(sent.length, 1);
+  assert.equal(replies.length, 2);
+  assert.equal(replies[0].error.code, -32000);
+  assert.doesNotMatch(JSON.stringify(replies), /private diagnostic/);
+});
+
+test('診斷卡住時並行請求限時失敗，不重複啟動', async () => {
+  let calls = 0;
+  const {forward, sent, replies} = fixture(['ECONNREFUSED'], () => {
+    calls++;
+    return new Promise(() => {});
+  }, 10);
+  const guard = setTimeout(() => {}, 1000);
+  try {
+    await forward(init);
+    await Promise.all([forward(read), forward({...read, id: 2})]);
+    assert.equal(calls, 1);
+    assert.equal(sent.length, 1);
+    assert.equal(replies.filter(m => m.error).length, 3);
+  } finally { clearTimeout(guard); }
+});
+
+test('寫入、未知操作及授權錯誤不啟動修復', async () => {
+  let calls = 0;
+  const {forward, sent} = fixture(['ECONNREFUSED', 'ECONNREFUSED', 401, 403], async () => { calls++; });
+  for (const name of ['update_issue', 'other', 'get_issue', 'get_issue']) await forward({...read, params: {name}});
+  assert.equal(calls, 0);
+  assert.equal(sent.length, 4);
+});
+
+test('冷卻後寫入不能觸發診斷，唯讀須先驗證成功才恢復送出', async t => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  let calls = 0;
+  const {forward, sent, replies} = fixture(['ECONNREFUSED'], async () => {
+    if (++calls < 3) throw new Error('PORT_OCCUPIED');
+  });
+  await forward(init);
+  now += 30000;
+  await forward({...read, params: {name: 'update_issue'}});
+  assert.equal(calls, 1);
+  await forward(read);
+  assert.equal(calls, 2);
+  assert.deepEqual(sent, [init]);
+  now += 30000;
+  await forward(init);
+  assert.equal(calls, 3);
+  assert.deepEqual(sent, [init, init]);
+  assert.ok(replies.at(-1).result);
 });
