@@ -13,7 +13,7 @@
 ## 內容
 
 - `redmine-mcp-node/` 提供正式的 Node.js MCP 服務、16 個工具、多站台查詢與附件功能。
-- `skills/redmine-issue-writing/` 提供公司標準 Redmine 單子格式。[新需求模板](skills/redmine-issue-writing/references/feature_request/feature.md)預設用一張單記錄需求與驗收，有可獨立交付、需要分開追蹤的成果時再拆子單。
+- `skills/redmine-issue-writing/` 提供公司標準 Redmine 單子格式。臭蟲回報與診斷、功能調整與影響評估、新需求與資料評估優先採用 `agent-workflows:issue-writing` 的對應草稿。缺少該範本時仍可使用內建骨架，查重、欄位、寫入位置及授權依[本包規範](skills/redmine-issue-writing/SKILL.md)。[新需求模板](skills/redmine-issue-writing/references/feature_request/feature.md)預設用一張單記錄需求與驗收，有可獨立交付、需要分開追蹤的成果時再拆子單。
 - `skills/issue-code-consistency-check/`：需求與程式異動一致性查核。
 - `skills/release-change-items/`：版更項目與重大功能檢核彙整。
 
@@ -46,6 +46,8 @@
 ## 工單安全寫入
 
 v1.0.2 保留一般開單、留言、更新與附件上傳的參數和回傳格式。既有插件可照常呼叫，無須傳入 `review_key` 或 `general`。
+
+撰寫 BDD 驗收註記時，優先使用 `agent-workflows:issue-writing` 的[共用草稿格式與 Redmine 適用規則](skills/redmine-issue-writing/references/bdd-verification-note.md)。未安裝或格式不相容時可直接使用 Redmine 內建範本。共用技能只負責草稿，定稿、審核及寫入仍走原流程。
 
 BDD 階段、最終驗收及更正依[全文送審與回讀](skills/redmine-issue-writing/references/bdd-draft-review.md)先建立快照。註記直接列逐項修正成果、限制與必要圖片，版本、統計及補充只在對話與本機報告提供。上傳及回覆都必須帶核准的 `review_key`。本機核准程式和新版 MCP 服務須使用同一作業系統帳號。省略鍵、傳入 null 或填 general 都不能解除已登記的 BDD 內容、附件或操作鍵限制。
 

@@ -58,3 +58,43 @@ test('the five reading routes resolve deployed instructions, evidence requiremen
   assert.match(writer, /已有明確寫入授權且通過適用審核就執行，否則取得確認/);
   assert.match(release, /每次過版仍須全數檢核/);
 });
+
+test('BDD drafts use the shared format when available and keep local review and fallback', async () => {
+  const base = 'skills/redmine-issue-writing/';
+  const writer = await read(base + 'SKILL.md');
+  const template = await read(base + 'references/bdd-verification-note.md');
+  const gate = await read(base + 'references/bdd-draft-review.md');
+  assert.ok(writer.includes('references/bdd-verification-note.md'));
+  assert.ok(writer.includes('references/bdd-draft-review.md'));
+  assert.ok(template.includes('agent-workflows:issue-writing'));
+  assert.ok(template.includes('references/verification.md'));
+  assert.match(template, /未安裝.*內建/);
+  assert.match(template, /不再.*叫用/);
+  assert.match(template, /## 修正結果\s+### 修正項目/);
+  assert.match(template, /## 修正結果\s+- 修正項目/);
+  for (const required of ['review_key', 'snapshot', '獨立唯讀', '回讀']) {
+    assert.ok(gate.includes(required), required);
+  }
+});
+
+test('six shared draft routes retain Redmine destinations and standalone templates', async () => {
+  const base = 'skills/redmine-issue-writing/';
+  const writer = await read(base + 'SKILL.md');
+  const routes = writer.slice(writer.indexOf('先判單別'), writer.indexOf('## 判別與落點'));
+  assert.ok(routes.includes('agent-workflows:issue-writing'));
+  assert.match(routes, /未安裝.*內建/);
+  for (const [kind, file, destination] of [
+    ['bug+report', 'bug_report/report', '概述'],
+    ['bug+diagnose', 'bug_report/diagnose', '明確要求發布診斷時新增註記'],
+    ['change', 'change_request/change', '概述'],
+    ['change+assess', 'change_request/assess', '新增註記'],
+    ['feature', 'feature_request/feature', '概述'],
+    ['feature+assess', 'feature_request/assess', '承辦資料異動的工單概述'],
+  ]) {
+    const row = routes.split('\n').find(line => line.startsWith('| `' + kind + '`'));
+    assert.ok(row?.includes('references/' + file + '.md') && row.includes(destination), kind);
+    assert.ok((await read(base + 'references/' + file + '.md')).includes('## 內文骨架'));
+  }
+  for (const guard of ['similar_to', 'due_date', 'parent_issue_id', 'description_only',
+    'review_key', 'dry_run', 'expected_updated_on', 'idempotency_key']) assert.ok(writer.includes(guard), guard);
+});
